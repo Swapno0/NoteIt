@@ -10,13 +10,17 @@ import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
+import android.graphics.RenderNode
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
+import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -38,6 +42,7 @@ import com.noteit.app.model.ToolType
 import java.io.File
 import java.util.UUID
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -88,13 +93,23 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var blockGestureMoved = false
     private var blockGestureDownTarget: CanvasBlock? = null
 
-    // Dual offscreen bitmap layers for buttery 120Hz writing:
-    // - committedBitmap: permanent page background + committed strokes
-    // - liveStrokeBitmap: ONLY the single active stroke being drawn (cleared on UP)
-    private var committedBitmap: Bitmap? = null
-    private var committedCanvas: Canvas? = null
-    private var liveStrokeBitmap: Bitmap? = null
-    private var liveStrokeCanvas: Canvas? = null
+    // Pure-vector GPU rendering layers — razor sharp at ANY zoom level (up to 500%+) and silky 120Hz:
+    // - pageRenderNode: hardware-accelerated vector display list (no compositing bitmap!) on API 29+
+    // - liveVectorPath: resolution-independent live active stroke Path updated in O(1)
+    private val pageRenderNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        RenderNode("NoteItPage")
+    } else null
+    private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val liveVectorPath = Path()
+    private val liveVectorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private var liveSmoothX = 0f
+    private var liveSmoothY = 0f
+    private var liveSmoothPressure = 0.5f
+    private var liveSmoothVel = 0f
+    private var liveSmoothRadius = 2f
+    private var liveSegmentCount = 0
+    private var liveStrokeIsMultiply = false
+    private var liveStrokeIsCenterline = false
     private var cacheDirty = true
     private var hasLiveLayerInk = false
     private var lastLivePoint: StrokePoint? = null
@@ -252,7 +267,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     )
 
     init {
-        setLayerType(LAYER_TYPE_HARDWARE, null)
+        // Default LAYER_TYPE_NONE keeps GPU vector rendering crisp at every zoom level with zero extra surface copy
         motionPredictor = runCatching { MotionEventPredictor.newInstance(this) }.getOrNull()
     }
 
@@ -274,7 +289,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         imageDir = imagesDir
         if (sizeChanged) {
             recomputeFitTransform(resetZoom = true)
-            allocateOffscreenBuffers()
         }
         if (sizeChanged || styleChanged) {
             cacheDirty = true
@@ -283,7 +297,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setContent(content: PageContent, version: Long) {
-        // Avoid redundant full-page bitmap rebuild when EditorViewModel echoes back the stroke we just incrementally drew
+        // Avoid redundant rebuild when EditorViewModel echoes back the stroke we just rendered
         if (content == pageContent) {
             contentVersion = version
             return
@@ -328,56 +342,42 @@ class HandwritingCanvasView(context: Context) : View(context) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
             recomputeFitTransform(resetZoom = oldw == 0 || oldh == 0)
-            allocateOffscreenBuffers()
             cacheDirty = true
-        }
-    }
-
-    private fun allocateOffscreenBuffers() {
-        val targetW = pageWidth.toInt().coerceIn(300, 1600)
-        val targetH = pageHeight.toInt().coerceIn(300, 2200)
-        if (committedBitmap?.width != targetW || committedBitmap?.height != targetH) {
-            committedBitmap?.recycle()
-            committedBitmap = runCatching {
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            }.getOrNull()
-            committedCanvas = committedBitmap?.let { Canvas(it) }
-            cacheDirty = true
-        }
-        if (liveStrokeBitmap?.width != targetW || liveStrokeBitmap?.height != targetH) {
-            liveStrokeBitmap?.recycle()
-            liveStrokeBitmap = runCatching {
-                Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888)
-            }.getOrNull()
-            liveStrokeCanvas = liveStrokeBitmap?.let { Canvas(it) }
         }
     }
 
     private fun clearLiveLayer() {
-        liveStrokeCanvas?.drawColor(Color.TRANSPARENT, PorterDuff.Mode.CLEAR)
+        liveVectorPath.rewind()
         hasLiveLayerInk = false
         lastLivePoint = null
+        liveSegmentCount = 0
+        liveSmoothVel = 0f
     }
 
-    private fun commitSingleStrokeToCache(stroke: InkStroke) {
-        if (cacheDirty) return
-        val bmp = committedBitmap ?: run { cacheDirty = true; return }
-        val c = committedCanvas ?: run { cacheDirty = true; return }
-        val isDark = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
-        c.save()
-        c.scale(bmp.width / pageWidth, bmp.height / pageHeight)
-        StrokeCanvasRenderer.drawStroke(c, stroke, isDark)
-        c.restore()
-    }
+    private fun configureLivePaint(tool: ToolType, isDarkPaper: Boolean) {
+        val effectiveOpacity = if (tool == ToolType.PENCIL) toolConfig.opacity * 0.86f else toolConfig.opacity
+        val baseArgb = toolConfig.colorArgb.toInt()
+        val baseAlpha = (baseArgb ushr 24) and 0xFF
+        val combinedAlpha = (baseAlpha * effectiveOpacity.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
+        val colorInt = (combinedAlpha shl 24) or (baseArgb and 0x00FFFFFF)
 
-    private fun commitSingleShapeToCache(shape: CanvasShape) {
-        if (cacheDirty) return
-        val bmp = committedBitmap ?: run { cacheDirty = true; return }
-        val c = committedCanvas ?: run { cacheDirty = true; return }
-        c.save()
-        c.scale(bmp.width / pageWidth, bmp.height / pageHeight)
-        StrokeCanvasRenderer.drawShape(c, shape)
-        c.restore()
+        liveStrokeIsCenterline = tool == ToolType.BALLPOINT || tool == ToolType.HIGHLIGHTER
+        liveStrokeIsMultiply = tool == ToolType.HIGHLIGHTER && !isDarkPaper
+
+        liveVectorPaint.reset()
+        liveVectorPaint.isAntiAlias = true
+        liveVectorPaint.color = colorInt
+        if (liveStrokeIsMultiply) {
+            liveVectorPaint.xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+        }
+        if (liveStrokeIsCenterline) {
+            liveVectorPaint.style = Paint.Style.STROKE
+            liveVectorPaint.strokeWidth = toolConfig.strokeWidth
+            liveVectorPaint.strokeCap = Paint.Cap.ROUND
+            liveVectorPaint.strokeJoin = Paint.Join.ROUND
+        } else {
+            liveVectorPaint.style = Paint.Style.FILL
+        }
     }
 
     private fun recomputeFitTransform(resetZoom: Boolean) {
@@ -410,35 +410,37 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return pts[0] to pts[1]
     }
 
-    private fun rebuildOffscreenCache() {
-        val bmp = committedBitmap ?: return
-        val c = committedCanvas ?: return
-        c.save()
-        c.scale(bmp.width / pageWidth, bmp.height / pageHeight)
-
+    private fun renderCommittedPageVector(canvas: Canvas, isDarkPaper: Boolean) {
         val pdf = pdfBackgroundBitmap
         if (pdf != null && !pdf.isRecycled) {
-            c.drawColor(Color.WHITE)
-            c.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), null)
+            canvas.drawColor(Color.WHITE)
+            canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
         } else {
-            PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex)
+            PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
         }
+        StrokeCanvasRenderer.renderPageContent(canvas, pageContent, imageDir, isDarkPaper)
+    }
 
-        val isDark = pdf == null && PaperColorPalette.isDarkPaper(paperColorHex)
-        StrokeCanvasRenderer.renderPageContent(c, pageContent, imageDir, isDark)
-        c.restore()
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun rebuildRenderNode(node: RenderNode, isDarkPaper: Boolean) {
+        val w = ceil(pageWidth).toInt().coerceAtLeast(1)
+        val h = ceil(pageHeight).toInt().coerceAtLeast(1)
+        node.setPosition(0, 0, w, h)
+        node.clipToBounds = true
+        val recordingCanvas = node.beginRecording(w, h)
+        try {
+            // Pure vector display list — never call setUseCompositingLayer(true, ...) so zoom stays razor sharp!
+            renderCommittedPageVector(recordingCanvas, isDarkPaper)
+        } finally {
+            node.endRecording()
+        }
         cacheDirty = false
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (cacheDirty) {
-            rebuildOffscreenCache()
-        }
-
         updateMatrices()
         val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
-        val pageDest = RectF(0f, 0f, pageWidth, pageHeight)
 
         canvas.save()
         canvas.concat(drawMatrix)
@@ -451,23 +453,32 @@ class HandwritingCanvasView(context: Context) : View(context) {
             pageShadowPaint
         )
 
-        // Draw cached committed page
-        val bmp = committedBitmap
-        if (bmp != null) {
-            canvas.drawBitmap(bmp, null, pageDest, null)
+        // Draw committed page as pure vectors (GPU RenderNode display list on API 29+, direct vector fallback on API 26-28)
+        val node = pageRenderNode
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated && node != null) {
+            if (cacheDirty || !node.hasDisplayList()) {
+                rebuildRenderNode(node, isDarkPaper)
+            }
+            canvas.drawRenderNode(node)
         } else {
-            PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
-            StrokeCanvasRenderer.renderPageContent(canvas, pageContent, imageDir, isDarkPaper)
+            renderCommittedPageVector(canvas, isDarkPaper)
+            cacheDirty = false
         }
 
-        // Draw incremental live stroke layer (super fast 120Hz!)
+        // Draw resolution-independent pure-vector live ink layer (silky 120Hz at any zoom!)
         val snapPreview = snappedPreviewShape
         if (snapPreview != null) {
             StrokeCanvasRenderer.drawShape(canvas, snapPreview)
         } else {
-            val liveBmp = liveStrokeBitmap
-            if (hasLiveLayerInk && liveBmp != null) {
-                canvas.drawBitmap(liveBmp, null, pageDest, null)
+            if (hasLiveLayerInk) {
+                if (liveStrokeIsCenterline && liveSegmentCount == 0) {
+                    val prevStyle = liveVectorPaint.style
+                    liveVectorPaint.style = Paint.Style.FILL
+                    canvas.drawCircle(liveSmoothX, liveSmoothY, toolConfig.strokeWidth * 0.5f, liveVectorPaint)
+                    liveVectorPaint.style = prevStyle
+                } else {
+                    canvas.drawPath(liveVectorPath, liveVectorPaint)
+                }
             }
             // Draw ONLY the tiny 1-2 predicted tip segments from MotionEventPredictor
             val tipStart = lastLivePoint
@@ -982,6 +993,51 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun appendLiveSample(pt: StrokePoint, effectiveTool: ToolType) {
+        val alpha = (1f - toolConfig.smoothing * 0.45f).coerceIn(0.45f, 0.92f)
+        val prevX = liveSmoothX
+        val prevY = liveSmoothY
+        val sx = prevX + (pt.x - prevX) * alpha
+        val sy = prevY + (pt.y - prevY) * alpha
+        val sp = liveSmoothPressure + (pt.pressure - liveSmoothPressure) * max(alpha, 0.5f)
+        val dx = sx - prevX
+        val dy = sy - prevY
+        val dist = hypot(dx, dy)
+        if (dist < 0.45f) return
+
+        val prevPt = lastLivePoint ?: StrokePoint(prevX, prevY, liveSmoothPressure, pt.timestampMs)
+        val smoothPt = StrokePoint(sx, sy, sp.coerceIn(0.05f, 1f), pt.timestampMs)
+
+        if (liveStrokeIsCenterline) {
+            val mx = (prevX + sx) * 0.5f
+            val my = (prevY + sy) * 0.5f
+            liveVectorPath.quadTo(prevX, prevY, mx, my)
+        } else {
+            val dt = max(1L, pt.timestampMs - prevPt.timestampMs).toFloat()
+            val instVel = dist / dt
+            liveSmoothVel = liveSmoothVel * 0.65f + instVel * 0.35f
+            val targetR = StrokeSmoother.computeSegmentRadius(
+                baseWidth = toolConfig.strokeWidth,
+                toolType = effectiveTool,
+                pressure = smoothPt.pressure,
+                velocityPxPerMs = liveSmoothVel,
+                pressureSensitivity = toolConfig.pressureSensitivity,
+                dx = dx,
+                dy = dy
+            )
+            val nextR = liveSmoothRadius * 0.55f + targetR * 0.45f
+            StrokeCanvasRenderer.appendLiveRibbonSegment(liveVectorPath, prevPt, smoothPt, liveSmoothRadius, nextR)
+            liveSmoothRadius = nextR
+        }
+
+        liveSmoothX = sx
+        liveSmoothY = sy
+        liveSmoothPressure = smoothPt.pressure
+        lastLivePoint = smoothPt
+        liveSegmentCount++
+        hasLiveLayerInk = true
+    }
+
     private fun handleInkTool(
         event: MotionEvent,
         pointerIndex: Int,
@@ -991,8 +1047,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         effectiveTool: ToolType
     ) {
         val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
-        val liveCanvas = liveStrokeCanvas
-        val liveBmp = liveStrokeBitmap
 
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -1006,57 +1060,49 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastLivePoint = firstPt
                 lastSnapCheckX = px
                 lastSnapCheckY = py
-                if (liveCanvas != null && liveBmp != null) {
-                    liveCanvas.save()
-                    liveCanvas.scale(liveBmp.width / pageWidth, liveBmp.height / pageHeight)
-                    StrokeCanvasRenderer.drawLiveSegment(
-                        liveCanvas, firstPt, firstPt, toolConfig.strokeWidth, toolConfig.colorArgb,
-                        toolConfig.opacity, effectiveTool, toolConfig.pressureSensitivity, isDarkPaper
+
+                configureLivePaint(effectiveTool, isDarkPaper)
+                liveSmoothX = px
+                liveSmoothY = py
+                liveSmoothPressure = pressure
+                liveSmoothVel = 0f
+                liveSegmentCount = 0
+                if (liveStrokeIsCenterline) {
+                    liveVectorPath.moveTo(px, py)
+                } else {
+                    liveSmoothRadius = StrokeSmoother.computeSegmentRadius(
+                        baseWidth = toolConfig.strokeWidth,
+                        toolType = effectiveTool,
+                        pressure = pressure,
+                        velocityPxPerMs = 0f,
+                        pressureSensitivity = toolConfig.pressureSensitivity
                     )
-                    liveCanvas.restore()
-                    hasLiveLayerInk = true
+                    liveVectorPath.addCircle(px, py, max(0.8f, liveSmoothRadius), Path.Direction.CW)
                 }
+                hasLiveLayerInk = true
+
                 scheduleSnapTimer()
                 invalidate()
             }
 
             MotionEvent.ACTION_MOVE -> {
-                var prev = lastLivePoint ?: activePoints.lastOrNull()
-                if (liveCanvas != null && liveBmp != null) {
-                    liveCanvas.save()
-                    liveCanvas.scale(liveBmp.width / pageWidth, liveBmp.height / pageHeight)
-                }
-
-                // Ingest batched high-frequency historical events directly onto liveStrokeCanvas
+                // Ingest batched high-frequency historical events directly into the pure-vector live Path
                 for (h in 0 until event.historySize) {
                     val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
                     val hp = extractHistoricalPressure(event, pointerIndex, h)
                     val pt = StrokePoint(hx, hy, hp, event.getHistoricalEventTime(h))
                     activePoints.add(pt)
-                    if (prev != null && liveCanvas != null && snappedPreviewShape == null) {
-                        StrokeCanvasRenderer.drawLiveSegment(
-                            liveCanvas, prev, pt, toolConfig.strokeWidth, toolConfig.colorArgb,
-                            toolConfig.opacity, effectiveTool, toolConfig.pressureSensitivity, isDarkPaper
-                        )
-                        hasLiveLayerInk = true
+                    if (snappedPreviewShape == null) {
+                        appendLiveSample(pt, effectiveTool)
                     }
-                    prev = pt
                 }
 
                 val pressure = extractPressure(event, pointerIndex)
                 val curr = StrokePoint(px, py, pressure, event.eventTime)
                 activePoints.add(curr)
-                if (prev != null && liveCanvas != null && snappedPreviewShape == null) {
-                    StrokeCanvasRenderer.drawLiveSegment(
-                        liveCanvas, prev, curr, toolConfig.strokeWidth, toolConfig.colorArgb,
-                        toolConfig.opacity, effectiveTool, toolConfig.pressureSensitivity, isDarkPaper
-                    )
-                    hasLiveLayerInk = true
+                if (snappedPreviewShape == null) {
+                    appendLiveSample(curr, effectiveTool)
                 }
-                if (liveCanvas != null && liveBmp != null) {
-                    liveCanvas.restore()
-                }
-                lastLivePoint = curr
 
                 if (hypot(px - lastSnapCheckX, py - lastSnapCheckY) > 14f) {
                     if (snappedPreviewShape != null) {
@@ -1093,7 +1139,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 snappedPreviewShape = null
 
                 val updated = if (snapped != null) {
-                    commitSingleShapeToCache(snapped)
                     previous.copy(shapes = previous.shapes + snapped)
                 } else if (activePoints.isNotEmpty()) {
                     val committed = InkStroke(
@@ -1106,12 +1151,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         smoothing = toolConfig.smoothing,
                         points = activePoints.toList()
                     )
-                    if (effectiveTool == ToolType.HIGHLIGHTER) {
-                        // Keep highlighters ordered beneath dark ink
-                        cacheDirty = true
-                    } else {
-                        commitSingleStrokeToCache(committed)
-                    }
+                    // Pre-warm vector Path cache so the next frame draws instantly with zero jank
+                    StrokeCanvasRenderer.getOrBuildStrokeGeometry(committed, isDarkPaper)
                     previous.copy(strokes = previous.strokes + committed)
                 } else {
                     previous
@@ -1120,6 +1161,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 activePoints.clear()
                 if (updated !== previous) {
                     pageContent = updated
+                    cacheDirty = true
                     onContentMutated?.invoke(previous, updated)
                 }
                 invalidate()
@@ -1332,9 +1374,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         opacity = toolConfig.opacity,
                         dashed = toolConfig.shapeDashed
                     )
-                    commitSingleShapeToCache(shape)
                     val updated = previous.copy(shapes = previous.shapes + shape)
                     pageContent = updated
+                    cacheDirty = true
                     onContentMutated?.invoke(previous, updated)
                 }
                 invalidate()
@@ -1423,12 +1465,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         snapHandler.removeCallbacks(snapRunnable)
-        committedBitmap?.recycle()
-        committedBitmap = null
-        committedCanvas = null
-        liveStrokeBitmap?.recycle()
-        liveStrokeBitmap = null
-        liveStrokeCanvas = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            pageRenderNode?.discardDisplayList()
+        }
         super.onDetachedFromWindow()
     }
 }

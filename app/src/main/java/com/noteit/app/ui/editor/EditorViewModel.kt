@@ -182,7 +182,7 @@ class EditorViewModel(
             return
         }
         viewModelScope.launch {
-            val bmp = container.pdfPageCache.renderPage(repo.pdfFile(pdfFileName), pdfIdx, targetWidthPx = 1400)
+            val bmp = container.pdfPageCache.renderPage(repo.pdfFile(pdfFileName), pdfIdx, targetWidthPx = 2000)
             if (currentPage()?.id == page.id) {
                 _state.value = _state.value.copy(currentPdfBitmap = bmp)
             }

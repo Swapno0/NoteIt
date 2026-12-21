@@ -94,4 +94,39 @@ class StrokeSmootherTest {
         assertTrue("Fountain downstroke ($fountainDown) should be much thicker than edge ($fountainEdge)", fountainDown > fountainEdge * 1.4f)
         assertEquals("Ballpoint should stay uniform regardless of stroke angle", ballDown, ballEdge, 0.01f)
     }
+
+    @Test
+    fun filterNearDuplicatesDropsMicroJitterAndPreservesEndpoints() {
+        val raw = listOf(
+            StrokePoint(10f, 10f, 0.5f, 0L),
+            StrokePoint(10.1f, 10.1f, 0.5f, 4L),
+            StrokePoint(10.2f, 10.0f, 0.5f, 8L),
+            StrokePoint(15f, 12f, 0.6f, 16L),
+            StrokePoint(15.05f, 12.1f, 0.6f, 20L),
+            StrokePoint(25f, 20f, 0.7f, 32L)
+        )
+        val filtered = StrokeSmoother.filterNearDuplicates(raw, minDistance = 0.45f)
+        assertEquals(3, filtered.size)
+        assertEquals(10f, filtered.first().x, 0.001f)
+        assertEquals(25f, filtered.last().x, 0.001f)
+    }
+
+    @Test
+    fun ribbonPolygonSmoothsSingleSamplePressureSpike() {
+        val pts = listOf(
+            StrokePoint(0f, 0f, 0.4f, 0L),
+            StrokePoint(10f, 0f, 0.4f, 10L),
+            StrokePoint(20f, 0f, 1.0f, 20L), // sudden glitch spike
+            StrokePoint(30f, 0f, 0.4f, 30L),
+            StrokePoint(40f, 0f, 0.4f, 40L)
+        )
+        val unspiked = pts.map { it.copy(pressure = 0.4f) }
+        val rSpike = StrokeSmoother.buildRibbonPolygon(pts, 8f, ToolType.FOUNTAIN, 0.85f)
+        val rBase = StrokeSmoother.buildRibbonPolygon(unspiked, 8f, ToolType.FOUNTAIN, 0.85f)
+
+        val spikeHalfW = kotlin.math.hypot(rSpike.left[2].x - rSpike.right[2].x, rSpike.left[2].y - rSpike.right[2].y) * 0.5f
+        val baseHalfW = kotlin.math.hypot(rBase.left[2].x - rBase.right[2].x, rBase.left[2].y - rBase.right[2].y) * 0.5f
+        // After 2-pass smoothing, the spike should be significantly damped rather than jumping straight to full 1.0 pressure
+        assertTrue("Expected smoothed spike ($spikeHalfW) to stay well under 2x baseline ($baseHalfW)", spikeHalfW < baseHalfW * 1.65f)
+    }
 }

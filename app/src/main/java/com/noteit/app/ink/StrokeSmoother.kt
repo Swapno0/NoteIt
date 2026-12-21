@@ -27,42 +27,70 @@ object StrokeSmoother {
     private const val FOUNTAIN_NIB_ANGLE_RAD = 38.0 * PI / 180.0
 
     /**
-     * Smooths raw stylus/touch points using an exponential moving average blended
-     * according to [smoothing] (0..1). Endpoints are always preserved exactly so
-     * strokes start and terminate precisely where the pen touched down and lifted.
+     * Smooths raw stylus/touch points using a 2-pass zero-phase symmetric Gaussian filter
+     * blended according to [smoothing] (0..1). Endpoints are always preserved exactly and
+     * list length is unchanged, eliminating both forward EMA phase lag and high-frequency jitter.
      */
     fun smoothPoints(raw: List<StrokePoint>, smoothing: Float): List<StrokePoint> {
         if (raw.size <= 2) return raw
         val clamped = smoothing.coerceIn(0f, 0.92f)
         if (clamped < 0.02f) return raw
 
-        val alpha = (1f - clamped * 0.65f).coerceIn(0.24f, 1f)
-        val result = ArrayList<StrokePoint>(raw.size)
-        result.add(raw.first())
-
-        var prevX = raw.first().x
-        var prevY = raw.first().y
-        var prevP = raw.first().pressure
-
-        for (i in 1 until raw.lastIndex) {
-            val pt = raw[i]
-            val sx = prevX + (pt.x - prevX) * alpha
-            val sy = prevY + (pt.y - prevY) * alpha
-            val sp = prevP + (pt.pressure - prevP) * max(alpha, 0.55f)
-            result.add(StrokePoint(sx, sy, sp.coerceIn(0.05f, 1f), pt.timestampMs))
-            prevX = sx
-            prevY = sy
-            prevP = sp
+        val w = (clamped * 0.28f).coerceIn(0f, 0.26f)
+        val centerW = 1f - 2f * w
+        var src = raw
+        repeat(2) {
+            val dst = ArrayList<StrokePoint>(src.size)
+            dst.add(src.first())
+            for (i in 1 until src.lastIndex) {
+                val prev = src[i - 1]
+                val curr = src[i]
+                val next = src[i + 1]
+                val sx = prev.x * w + curr.x * centerW + next.x * w
+                val sy = prev.y * w + curr.y * centerW + next.y * w
+                val sp = prev.pressure * w + curr.pressure * centerW + next.pressure * w
+                dst.add(StrokePoint(sx, sy, sp.coerceIn(0.05f, 1f), curr.timestampMs))
+            }
+            dst.add(src.last())
+            src = dst
         }
-
-        result.add(raw.last())
-        return result
+        return src
     }
 
     /**
-     * Interpolates sparse points using Catmull-Rom splines so fast curves stay silky smooth.
+     * Drops near-duplicate overlapping micro-jitter samples while keeping the exact start and end points.
+     * Prevents degenerate tangent spikes and pinched ribbon polygons on tight cursive loops.
      */
-    fun interpolateCatmullRom(points: List<StrokePoint>, maxSegmentLength: Float = 8f): List<StrokePoint> {
+    fun filterNearDuplicates(points: List<StrokePoint>, minDistance: Float = 0.45f): List<StrokePoint> {
+        if (points.size <= 2) return points
+        val minDistSq = minDistance * minDistance
+        val out = ArrayList<StrokePoint>(points.size)
+        out.add(points.first())
+        for (i in 1 until points.lastIndex) {
+            val last = out.last()
+            val curr = points[i]
+            val dx = curr.x - last.x
+            val dy = curr.y - last.y
+            if (dx * dx + dy * dy >= minDistSq) {
+                out.add(curr)
+            }
+        }
+        val tail = points.last()
+        val prev = out.last()
+        val dx = tail.x - prev.x
+        val dy = tail.y - prev.y
+        if (dx * dx + dy * dy < 0.0001f && out.size > 1) {
+            out[out.lastIndex] = tail
+        } else {
+            out.add(tail)
+        }
+        return out
+    }
+
+    /**
+     * Interpolates sparse points using Catmull-Rom splines so fast curves stay silky smooth even at 500% zoom.
+     */
+    fun interpolateCatmullRom(points: List<StrokePoint>, maxSegmentLength: Float = 3f): List<StrokePoint> {
         if (points.size < 3) return points
         val out = ArrayList<StrokePoint>(points.size * 2)
         out.add(points.first())
@@ -74,7 +102,7 @@ object StrokeSmoother {
             val p3 = points[min(points.lastIndex, i + 2)]
 
             val dist = hypot(p2.x - p1.x, p2.y - p1.y)
-            val steps = (dist / maxSegmentLength).toInt().coerceIn(1, 5)
+            val steps = (dist / maxSegmentLength).toInt().coerceIn(1, 8)
 
             for (s in 1..steps) {
                 val t = s.toFloat() / steps.toFloat()
@@ -220,17 +248,44 @@ object StrokeSmoother {
             ) * endTaper
 
             radii[i] = radius
+        }
+
+        // 2-pass 3-tap smoothing on radii so nib angle / pressure transitions flow smoothly with zero saw-tooth edges
+        if (radii.size >= 3) {
+            val temp = FloatArray(radii.size)
+            repeat(2) {
+                temp[0] = radii[0]
+                temp[radii.lastIndex] = radii[radii.lastIndex]
+                for (i in 1 until radii.lastIndex) {
+                    temp[i] = radii[i - 1] * 0.25f + radii[i] * 0.5f + radii[i + 1] * 0.25f
+                }
+                System.arraycopy(temp, 0, radii, 0, radii.size)
+            }
+        }
+
+        var lastNx = 0f
+        var lastNy = 1f
+        for (i in points.indices) {
+            val curr = points[i]
+            val prev = if (i > 0) points[i - 1] else curr
+            val next = if (i < points.lastIndex) points[i + 1] else curr
+            val dx = next.x - prev.x
+            val dy = next.y - prev.y
+            val len = hypot(dx, dy)
 
             val nx: Float
             val ny: Float
             if (len > 0.0001f) {
                 nx = -dy / len
                 ny = dx / len
+                lastNx = nx
+                lastNy = ny
             } else {
-                nx = 0f
-                ny = 1f
+                nx = lastNx
+                ny = lastNy
             }
 
+            val radius = radii[i]
             left.add(PointF2D(curr.x + nx * radius, curr.y + ny * radius))
             right.add(PointF2D(curr.x - nx * radius, curr.y - ny * radius))
         }

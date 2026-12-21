@@ -16,7 +16,7 @@ import java.io.File
  * PdfRenderer permits only one open page at a time, so access is guarded by [mutex].
  */
 class PdfPageCache(
-    private val maxCacheEntries: Int = 12
+    private val maxCacheEntries: Int = 8
 ) {
     private val mutex = Mutex()
     private val cache = LruCache<String, Bitmap>(maxCacheEntries)

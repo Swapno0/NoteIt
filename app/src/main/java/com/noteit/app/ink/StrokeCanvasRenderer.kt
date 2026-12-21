@@ -32,9 +32,25 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
+data class CachedStrokeGeometry(
+    val path: Path,
+    val isFilled: Boolean,
+    val colorInt: Int,
+    val strokeWidth: Float,
+    val multiplyBlend: Boolean,
+    val isSingleDot: Boolean,
+    val startCapX: Float,
+    val startCapY: Float,
+    val startCapRadius: Float,
+    val endCapX: Float,
+    val endCapY: Float,
+    val endCapRadius: Float
+)
+
 object StrokeCanvasRenderer {
 
     private val imageCache = LruCache<String, Bitmap>(24)
+    private val strokePathCache = LruCache<String, CachedStrokeGeometry>(600)
     private val liveFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val liveStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -45,6 +61,38 @@ object StrokeCanvasRenderer {
 
     fun clearImageCache() {
         imageCache.evictAll()
+    }
+
+    fun clearStrokeCache() {
+        strokePathCache.evictAll()
+    }
+
+    /**
+     * Appends a single tapered quad + rounded joint circle directly into a vector live-ink [Path]
+     * for O(1) resolution-independent 120Hz writing.
+     */
+    fun appendLiveRibbonSegment(
+        path: Path,
+        p0: com.noteit.app.model.StrokePoint,
+        p1: com.noteit.app.model.StrokePoint,
+        r0: Float,
+        r1: Float
+    ) {
+        val dx = p1.x - p0.x
+        val dy = p1.y - p0.y
+        val len = kotlin.math.hypot(dx, dy)
+        if (len < 0.01f) {
+            path.addCircle(p1.x, p1.y, max(0.8f, r1), Path.Direction.CW)
+            return
+        }
+        val nx = -dy / len
+        val ny = dx / len
+        path.moveTo(p0.x + nx * r0, p0.y + ny * r0)
+        path.lineTo(p1.x + nx * r1, p1.y + ny * r1)
+        path.lineTo(p1.x - nx * r1, p1.y - ny * r1)
+        path.lineTo(p0.x - nx * r0, p0.y - ny * r0)
+        path.close()
+        path.addCircle(p1.x, p1.y, max(0.6f, r1), Path.Direction.CW)
     }
 
     /**
@@ -153,55 +201,102 @@ object StrokeCanvasRenderer {
         }
     }
 
-    fun drawStroke(canvas: Canvas, stroke: InkStroke, isDarkPaper: Boolean) {
+    fun getOrBuildStrokeGeometry(stroke: InkStroke, isDarkPaper: Boolean): CachedStrokeGeometry {
         val rawPts = stroke.points
-        if (rawPts.isEmpty()) return
+        if (rawPts.isEmpty()) {
+            return CachedStrokeGeometry(
+                path = Path(),
+                isFilled = true,
+                colorInt = 0,
+                strokeWidth = 0f,
+                multiplyBlend = false,
+                isSingleDot = false,
+                startCapX = 0f,
+                startCapY = 0f,
+                startCapRadius = 0f,
+                endCapX = 0f,
+                endCapY = 0f,
+                endCapRadius = 0f
+            )
+        }
+        val first = rawPts.first()
+        val last = rawPts.last()
+        val key = buildString(96) {
+            append(stroke.id).append('|')
+            append(rawPts.size).append('|')
+            append(first.x).append(',').append(first.y).append('|')
+            append(last.x).append(',').append(last.y).append('|')
+            append(stroke.colorArgb).append('|')
+            append(stroke.strokeWidth).append('|')
+            append(stroke.opacity).append('|')
+            append(stroke.smoothing).append('|')
+            append(stroke.pressureSensitivity).append('|')
+            append(stroke.toolType.name).append('|')
+            append(if (isDarkPaper) '1' else '0')
+        }
+        strokePathCache.get(key)?.let { return it }
 
+        val built = buildStrokeGeometry(stroke, isDarkPaper)
+        strokePathCache.put(key, built)
+        return built
+    }
+
+    private fun buildStrokeGeometry(stroke: InkStroke, isDarkPaper: Boolean): CachedStrokeGeometry {
+        val rawPts = stroke.points
         val colorInt = applyOpacity(stroke.colorArgb.toInt(), stroke.opacity)
-        if (stroke.toolType == ToolType.HIGHLIGHTER) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = colorInt
-                style = Paint.Style.STROKE
-                strokeWidth = stroke.strokeWidth
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-                // On dark paper, MULTIPLY turns highlighter dark/invisible; use translucent SRC_OVER instead.
-                xfermode = if (isDarkPaper) null else PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+        val cleaned = StrokeSmoother.filterNearDuplicates(
+            StrokeSmoother.smoothPoints(rawPts, stroke.smoothing),
+            minDistance = 0.45f
+        )
+
+        if (stroke.toolType == ToolType.HIGHLIGHTER || stroke.toolType == ToolType.BALLPOINT) {
+            val isHighlighter = stroke.toolType == ToolType.HIGHLIGHTER
+            val multiply = isHighlighter && !isDarkPaper
+            if (cleaned.size == 1) {
+                val p = cleaned[0]
+                return CachedStrokeGeometry(
+                    path = Path(),
+                    isFilled = false,
+                    colorInt = colorInt,
+                    strokeWidth = stroke.strokeWidth,
+                    multiplyBlend = multiply,
+                    isSingleDot = true,
+                    startCapX = p.x,
+                    startCapY = p.y,
+                    startCapRadius = stroke.strokeWidth * 0.5f,
+                    endCapX = p.x,
+                    endCapY = p.y,
+                    endCapRadius = stroke.strokeWidth * 0.5f
+                )
             }
-            val path = buildSmoothCenterlinePath(StrokeSmoother.smoothPoints(rawPts, stroke.smoothing))
-            if (rawPts.size == 1) {
-                paint.style = Paint.Style.FILL
-                canvas.drawCircle(rawPts[0].x, rawPts[0].y, stroke.strokeWidth * 0.5f, paint)
-            } else {
-                canvas.drawPath(path, paint)
+            val needsInterp = cleaned.size in 3..1200 && (0 until cleaned.lastIndex).any { i ->
+                val dx = cleaned[i + 1].x - cleaned[i].x
+                val dy = cleaned[i + 1].y - cleaned[i].y
+                dx * dx + dy * dy > 400f
             }
-            return
+            val curvePts = if (needsInterp) StrokeSmoother.interpolateCatmullRom(cleaned, maxSegmentLength = 6f) else cleaned
+            val path = buildSmoothCenterlinePath(curvePts)
+            return CachedStrokeGeometry(
+                path = path,
+                isFilled = false,
+                colorInt = colorInt,
+                strokeWidth = stroke.strokeWidth,
+                multiplyBlend = multiply,
+                isSingleDot = false,
+                startCapX = cleaned.first().x,
+                startCapY = cleaned.first().y,
+                startCapRadius = 0f,
+                endCapX = cleaned.last().x,
+                endCapY = cleaned.last().y,
+                endCapRadius = 0f
+            )
         }
 
-        if (stroke.toolType == ToolType.BALLPOINT) {
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = colorInt
-                style = Paint.Style.STROKE
-                strokeWidth = stroke.strokeWidth
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
-            if (rawPts.size == 1) {
-                paint.style = Paint.Style.FILL
-                canvas.drawCircle(rawPts[0].x, rawPts[0].y, stroke.strokeWidth * 0.5f, paint)
-            } else {
-                val path = buildSmoothCenterlinePath(StrokeSmoother.smoothPoints(rawPts, stroke.smoothing))
-                canvas.drawPath(path, paint)
-            }
-            return
-        }
-
-        // Variable-width ribbon fill for FOUNTAIN, BRUSH, and PENCIL
-        val smoothed = StrokeSmoother.smoothPoints(rawPts, stroke.smoothing)
-        val dense = if (smoothed.size in 3..250) {
-            StrokeSmoother.interpolateCatmullRom(smoothed, maxSegmentLength = 7f)
+        // Variable-width calligraphic ribbon fill for FOUNTAIN, BRUSH, and PENCIL
+        val dense = if (cleaned.size in 3..1500) {
+            StrokeSmoother.interpolateCatmullRom(cleaned, maxSegmentLength = 2.5f)
         } else {
-            smoothed
+            cleaned
         }
 
         val ribbon = StrokeSmoother.buildRibbonPolygon(
@@ -211,23 +306,27 @@ object StrokeCanvasRenderer {
             pressureSensitivity = stroke.pressureSensitivity
         )
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (stroke.toolType == ToolType.PENCIL) {
-                applyOpacity(stroke.colorArgb.toInt(), stroke.opacity * 0.86f)
-            } else {
-                colorInt
-            }
-            style = Paint.Style.FILL
+        val fillColor = if (stroke.toolType == ToolType.PENCIL) {
+            applyOpacity(stroke.colorArgb.toInt(), stroke.opacity * 0.86f)
+        } else {
+            colorInt
         }
 
         if (dense.size == 1) {
-            canvas.drawCircle(
-                ribbon.startCapCenter.x,
-                ribbon.startCapCenter.y,
-                max(0.8f, ribbon.startCapRadius),
-                paint
+            return CachedStrokeGeometry(
+                path = Path(),
+                isFilled = true,
+                colorInt = fillColor,
+                strokeWidth = stroke.strokeWidth,
+                multiplyBlend = false,
+                isSingleDot = true,
+                startCapX = ribbon.startCapCenter.x,
+                startCapY = ribbon.startCapCenter.y,
+                startCapRadius = max(0.8f, ribbon.startCapRadius),
+                endCapX = ribbon.endCapCenter.x,
+                endCapY = ribbon.endCapCenter.y,
+                endCapRadius = max(0.8f, ribbon.endCapRadius)
             )
-            return
         }
 
         val path = Path()
@@ -254,9 +353,51 @@ object StrokeCanvasRenderer {
         path.lineTo(ribbon.right[0].x, ribbon.right[0].y)
         path.close()
 
-        canvas.drawPath(path, paint)
-        canvas.drawCircle(ribbon.startCapCenter.x, ribbon.startCapCenter.y, ribbon.startCapRadius, paint)
-        canvas.drawCircle(ribbon.endCapCenter.x, ribbon.endCapCenter.y, ribbon.endCapRadius, paint)
+        return CachedStrokeGeometry(
+            path = path,
+            isFilled = true,
+            colorInt = fillColor,
+            strokeWidth = stroke.strokeWidth,
+            multiplyBlend = false,
+            isSingleDot = false,
+            startCapX = ribbon.startCapCenter.x,
+            startCapY = ribbon.startCapCenter.y,
+            startCapRadius = ribbon.startCapRadius,
+            endCapX = ribbon.endCapCenter.x,
+            endCapY = ribbon.endCapCenter.y,
+            endCapRadius = ribbon.endCapRadius
+        )
+    }
+
+    fun drawStroke(canvas: Canvas, stroke: InkStroke, isDarkPaper: Boolean) {
+        if (stroke.points.isEmpty()) return
+        val geom = getOrBuildStrokeGeometry(stroke, isDarkPaper)
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = geom.colorInt
+            if (geom.multiplyBlend) {
+                xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+            }
+            if (geom.isFilled || geom.isSingleDot) {
+                style = Paint.Style.FILL
+            } else {
+                style = Paint.Style.STROKE
+                strokeWidth = geom.strokeWidth
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+        }
+
+        if (geom.isSingleDot) {
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
+            return
+        }
+
+        canvas.drawPath(geom.path, paint)
+        if (geom.isFilled) {
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
+            canvas.drawCircle(geom.endCapX, geom.endCapY, geom.endCapRadius, paint)
+        }
     }
 
     fun drawShape(canvas: Canvas, shape: CanvasShape) {
