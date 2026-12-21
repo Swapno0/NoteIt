@@ -209,7 +209,7 @@ class EditorViewModel(
 
     fun addPage(template: PaperTemplate? = null, paperColorHex: String? = null) {
         viewModelScope.launch {
-            flushSaveImmediately()
+            flushSaveSuspending()
             val curIdx = _state.value.currentPageIndex
             val created = repo.addPage(notebookId, afterIndex = curIdx, template = template, paperColorHex = paperColorHex)
             pageContentCache[created.id] = PageContent()
@@ -225,7 +225,7 @@ class EditorViewModel(
 
     fun duplicateCurrentPage(pageId: String) {
         viewModelScope.launch {
-            flushSaveImmediately()
+            flushSaveSuspending()
             val copy = repo.duplicatePage(notebookId, pageId)
             if (copy != null) {
                 pageContentCache[copy.id] = PageContentSerializer.decode(copy.contentJson)
@@ -534,7 +534,7 @@ class EditorViewModel(
 
     fun addPageFromNotionTemplate(template: NotionPageTemplate) {
         viewModelScope.launch {
-            flushSaveImmediately()
+            flushSaveSuspending()
             val curIdx = _state.value.currentPageIndex
             val created = repo.addPage(
                 notebookId = notebookId,
@@ -840,8 +840,8 @@ class EditorViewModel(
 
     fun exportPdf(onReady: (File) -> Unit) {
         val nb = _state.value.notebook ?: return
-        flushSaveImmediately()
         viewModelScope.launch {
+            flushSaveSuspending()
             val pages = repo.getPages(nb.id)
             val file = container.pdfExportManager.exportToCacheFile(nb, pages)
             if (file != null) onReady(file) else _state.value = _state.value.copy(statusMessage = "PDF export failed")
@@ -849,8 +849,8 @@ class EditorViewModel(
     }
 
     fun syncNow() {
-        flushSaveImmediately()
         viewModelScope.launch {
+            flushSaveSuspending()
             val ok = container.driveSyncManager.syncNow()
             _state.value = _state.value.copy(
                 statusMessage = if (ok) "Synced with Google Drive" else container.driveSyncManager.uiState.value.lastError ?: "Connect Google Drive in Settings"
@@ -872,14 +872,20 @@ class EditorViewModel(
         }
     }
 
+    private suspend fun flushSaveSuspending() {
+        saveJob?.cancel()
+        val page = currentPage() ?: return
+        val content = pageContentCache[page.id] ?: return
+        lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
+        repo.savePageContent(notebookId, page.id, content)
+    }
+
     fun flushSaveImmediately() {
         saveJob?.cancel()
         val page = currentPage() ?: return
         val content = pageContentCache[page.id] ?: return
         lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
-        viewModelScope.launch {
-            repo.savePageContent(notebookId, page.id, content)
-        }
+        repo.savePageContentDetached(notebookId, page.id, content)
     }
 
     override fun onCleared() {

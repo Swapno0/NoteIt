@@ -91,4 +91,32 @@ class DriveSyncPlannerTest {
         val plan = DriveSyncPlanner.plan(emptyList(), listOf(local), listOf(remote))
         assertTrue(plan.actions.any { it is SyncAction.TrashRemoteNotebook && it.remoteId == "drive-n1" })
     }
+
+    @Test
+    fun restoresFromRemoteWhenLocalNotebookHasZeroPages() {
+        val localDirtyEmpty = LocalNotebookSnapshot(
+            id = "n1",
+            title = "Recovered Note",
+            folderId = null,
+            driveFileId = "drive-n1",
+            isDeleted = false,
+            syncStatus = SyncStatus.DIRTY,
+            updatedAt = 9999L,
+            lastSyncedAt = 1000L,
+            localPageCount = 0
+        )
+        val remote = RemoteDriveItem(
+            id = "drive-n1",
+            name = "Recovered Note.noteit.json",
+            mimeType = DriveSyncPlanner.MIME_JSON,
+            parentId = "root",
+            modifiedTimeMs = 1000L,
+            trashed = false,
+            noteItId = "n1",
+            itemKind = "notebook"
+        )
+        val plan = DriveSyncPlanner.plan(emptyList(), listOf(localDirtyEmpty), listOf(remote))
+        assertTrue(plan.actions.any { it is SyncAction.DownloadNotebook && it.remote.id == "drive-n1" })
+        assertTrue(plan.actions.none { it is SyncAction.UploadNotebook })
+    }
 }

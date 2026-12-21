@@ -23,7 +23,8 @@ data class LocalNotebookSnapshot(
     val isDeleted: Boolean,
     val syncStatus: SyncStatus,
     val updatedAt: Long,
-    val lastSyncedAt: Long
+    val lastSyncedAt: Long,
+    val localPageCount: Int = 1
 )
 
 data class RemoteDriveItem(
@@ -234,6 +235,11 @@ object DriveSyncPlanner {
                     if (remote != null && !remote.trashed) {
                         actions.add(SyncAction.TrashRemoteNotebook(remote.id, nb.id))
                     }
+                }
+                remote != null && !remote.trashed && nb.localPageCount == 0 -> {
+                    // Self-healing recovery: if local pages are missing (e.g., after the old REPLACE cascade bug),
+                    // always restore from Drive instead of overwriting Drive with an empty notebook.
+                    actions.add(SyncAction.DownloadNotebook(remote, nb.id))
                 }
                 remote == null -> {
                     actions.add(SyncAction.UploadNotebook(nb.id, nb.folderId, null, null))

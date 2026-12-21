@@ -151,9 +151,12 @@ class DriveSyncManager(
                 var localNotebooks = repository.getAllNotebooksIncludingDeleted()
 
                 // 2. Clean reinstall handling: drop untouched Welcome sample if user's account already has notes in Drive
+                val initialNbSnapshots = localNotebooks.map { nb ->
+                    nb.toSnapshot(localPageCount = repository.getPages(nb.id).size)
+                }
                 val isFreshStarter = DriveSyncPlanner.isUntouchedFreshStarter(
                     localFolders = localFolders.map { it.toSnapshot() },
-                    localNotebooks = localNotebooks.map { it.toSnapshot() },
+                    localNotebooks = initialNbSnapshots,
                     remoteItems = remoteItems
                 )
                 if (isFreshStarter) {
@@ -170,7 +173,9 @@ class DriveSyncManager(
                 // 3. Plan & execute folder + notebook reconciliation
                 val plan = DriveSyncPlanner.plan(
                     localFolders = localFolders.map { it.toSnapshot() },
-                    localNotebooks = localNotebooks.map { it.toSnapshot() },
+                    localNotebooks = localNotebooks.map { nb ->
+                        nb.toSnapshot(localPageCount = repository.getPages(nb.id).size)
+                    },
                     remoteItems = remoteItems
                 )
 
@@ -354,6 +359,10 @@ class DriveSyncManager(
         currentRemoteParentId: String?,
         exportPdfBackup: Boolean
     ) {
+        // Defensive guard: never overwrite an existing Drive notebook with an empty page list
+        if (pages.isEmpty() && existingDriveFileId != null) {
+            return
+        }
         val embeddedImages = mutableMapOf<String, String>()
         val pageBundles = pages.sortedBy { it.pageIndex }.map { p ->
             val content = PageContentSerializer.decode(p.contentJson)
@@ -691,7 +700,7 @@ class DriveSyncManager(
         iconName = iconName
     )
 
-    private fun NotebookEntity.toSnapshot() = LocalNotebookSnapshot(
+    private fun NotebookEntity.toSnapshot(localPageCount: Int = 1) = LocalNotebookSnapshot(
         id = id,
         title = title,
         folderId = folderId,
@@ -699,7 +708,8 @@ class DriveSyncManager(
         isDeleted = isDeleted,
         syncStatus = parseSyncStatus(syncStatus),
         updatedAt = updatedAt,
-        lastSyncedAt = lastSyncedAt
+        lastSyncedAt = lastSyncedAt,
+        localPageCount = localPageCount
     )
 
     private fun parseSyncStatus(raw: String): SyncStatus {

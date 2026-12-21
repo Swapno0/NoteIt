@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.Query
 import androidx.room.Update
+import androidx.room.Upsert
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -25,7 +26,7 @@ interface FolderDao {
     @Query("SELECT * FROM folders WHERE driveFolderId = :driveFolderId LIMIT 1")
     suspend fun getByDriveId(driveFolderId: String): FolderEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(folder: FolderEntity)
 
     @Update
@@ -61,8 +62,22 @@ interface NotebookDao {
     @Query("SELECT * FROM notebooks WHERE driveFileId = :driveFileId LIMIT 1")
     suspend fun getByDriveFileId(driveFileId: String): NotebookEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(notebook: NotebookEntity)
+
+    @Query(
+        "UPDATE notebooks SET driveFileId = :driveFileId, drivePdfFileId = :drivePdfFileId, " +
+            "driveSourcePdfFileId = :driveSourcePdfFileId, syncStatus = :syncStatus, " +
+            "lastSyncedAt = :lastSyncedAt WHERE id = :id"
+    )
+    suspend fun updateSyncMetadata(
+        id: String,
+        driveFileId: String?,
+        drivePdfFileId: String?,
+        driveSourcePdfFileId: String?,
+        syncStatus: String,
+        lastSyncedAt: Long
+    )
 
     @Update
     suspend fun update(notebook: NotebookEntity)

@@ -19,9 +19,12 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.ToolType
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import java.io.File
@@ -36,6 +39,7 @@ class NoteRepository(
     private val pageDao = db.pageDao()
     private val penPresetDao = db.penPresetDao()
     private val syncedBlockDao = db.syncedBlockDao()
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     var onLocalDataChanged: (() -> Unit)? = null
 
@@ -246,6 +250,16 @@ class NoteRepository(
         notifyChanged()
     }
 
+    /**
+     * Persists page content on a repository-scoped IO coroutine so leaving the editor
+     * or clearing its ViewModel never cancels an in-flight save.
+     */
+    fun savePageContentDetached(notebookId: String, pageId: String, content: PageContent) {
+        persistScope.launch {
+            savePageContent(notebookId, pageId, content)
+        }
+    }
+
     suspend fun updatePageStyle(
         notebookId: String,
         pageId: String,
@@ -443,6 +457,15 @@ class NoteRepository(
         pageDao.deleteByNotebookId(notebook.id)
         pageDao.upsertAll(pages)
     }
-    suspend fun updateNotebookSyncState(notebook: NotebookEntity) = notebookDao.upsert(notebook)
+    suspend fun updateNotebookSyncState(notebook: NotebookEntity) {
+        notebookDao.updateSyncMetadata(
+            id = notebook.id,
+            driveFileId = notebook.driveFileId,
+            drivePdfFileId = notebook.drivePdfFileId,
+            driveSourcePdfFileId = notebook.driveSourcePdfFileId,
+            syncStatus = notebook.syncStatus,
+            lastSyncedAt = notebook.lastSyncedAt
+        )
+    }
     suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
 }
