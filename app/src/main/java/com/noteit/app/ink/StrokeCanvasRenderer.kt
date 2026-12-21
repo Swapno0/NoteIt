@@ -11,6 +11,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Looper
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
@@ -182,7 +183,8 @@ object StrokeCanvasRenderer {
         imageDir: File?,
         isDarkPaper: Boolean,
         strokeToScreenMatrix: Matrix = identityMatrix,
-        viewportBounds: RectF? = null
+        viewportBounds: RectF? = null,
+        useInkRenderer: Boolean = true
     ) {
         // Draw images first (behind blocks, ink & annotations)
         if (imageDir != null) {
@@ -199,7 +201,7 @@ object StrokeCanvasRenderer {
         // Draw highlighters beneath regular ink so black ink stays crisp over yellow highlighter
         content.strokes.forEach { stroke ->
             if (stroke.toolType == ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds)
+                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds, useInkRenderer)
             }
         }
 
@@ -211,7 +213,7 @@ object StrokeCanvasRenderer {
         // Draw ink strokes (Fountain, Ballpoint, Brush, Pencil)
         content.strokes.forEach { stroke ->
             if (stroke.toolType != ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds)
+                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds, useInkRenderer)
             }
         }
 
@@ -394,11 +396,13 @@ object StrokeCanvasRenderer {
         stroke: InkStroke,
         isDarkPaper: Boolean,
         strokeToScreenMatrix: Matrix = identityMatrix,
-        viewportBounds: RectF? = null
+        viewportBounds: RectF? = null,
+        useInkRenderer: Boolean = true
     ) {
         if (stroke.points.isEmpty() && stroke.inkInputBatchBase64.isNullOrBlank()) return
 
-        val renderer = inkStrokeRenderer
+        val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+        val renderer = if (useInkRenderer && isMainThread) inkStrokeRenderer else null
         if (renderer != null) {
             val cached = InkStrokeBridge.getOrCreateNativeStroke(stroke, isDarkPaper)
             if (cached != null) {
@@ -418,30 +422,34 @@ object StrokeCanvasRenderer {
         if (stroke.points.isEmpty()) return
         val geom = getOrBuildStrokeGeometry(stroke, isDarkPaper)
 
-        fallbackStrokePaint.reset()
-        fallbackStrokePaint.isAntiAlias = true
-        fallbackStrokePaint.color = geom.colorInt
+        val paint = if (isMainThread) {
+            fallbackStrokePaint.apply { reset() }
+        } else {
+            Paint(Paint.ANTI_ALIAS_FLAG)
+        }
+        paint.isAntiAlias = true
+        paint.color = geom.colorInt
         if (geom.multiplyBlend) {
-            fallbackStrokePaint.xfermode = multiplyXfermode
+            paint.xfermode = multiplyXfermode
         }
         if (geom.isFilled || geom.isSingleDot) {
-            fallbackStrokePaint.style = Paint.Style.FILL
+            paint.style = Paint.Style.FILL
         } else {
-            fallbackStrokePaint.style = Paint.Style.STROKE
-            fallbackStrokePaint.strokeWidth = geom.strokeWidth
-            fallbackStrokePaint.strokeCap = Paint.Cap.ROUND
-            fallbackStrokePaint.strokeJoin = Paint.Join.ROUND
+            paint.style = Paint.Style.STROKE
+            paint.strokeWidth = geom.strokeWidth
+            paint.strokeCap = Paint.Cap.ROUND
+            paint.strokeJoin = Paint.Join.ROUND
         }
 
         if (geom.isSingleDot) {
-            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, fallbackStrokePaint)
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
             return
         }
 
-        canvas.drawPath(geom.path, fallbackStrokePaint)
+        canvas.drawPath(geom.path, paint)
         if (geom.isFilled) {
-            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, fallbackStrokePaint)
-            canvas.drawCircle(geom.endCapX, geom.endCapY, geom.endCapRadius, fallbackStrokePaint)
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
+            canvas.drawCircle(geom.endCapX, geom.endCapY, geom.endCapRadius, paint)
         }
     }
 

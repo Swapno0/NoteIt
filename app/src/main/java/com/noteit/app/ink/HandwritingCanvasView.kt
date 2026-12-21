@@ -442,8 +442,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             wetView.hasUnfinishedStrokes() || wetView.getFinishedStrokes().isNotEmpty()
         }.getOrDefault(false)
         if (hasWet) {
+            // Non-blocking handoff request only; blocking flush() stalls the UI thread during scroll/pan.
             runCatching { wetView.requestHandoff() }
-            runCatching { wetView.flush(50L, TimeUnit.MILLISECONDS, cancelAllInProgress = false) }
         }
     }
 
@@ -1127,15 +1127,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
                 val (px, py) = screenToPage(event.x, event.y)
+                val nextIsEraser = tt == MotionEvent.TOOL_TYPE_ERASER ||
+                    (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
+                    toolConfig.toolType == ToolType.ERASER
+                val movedEnough = !isStylusHovering ||
+                    nextIsEraser != hoverIsEraser ||
+                    hypot(px - hoverPageX, py - hoverPageY) >= 2.0f
                 hoverPageX = px
                 hoverPageY = py
                 hoverDistance = event.getAxisValue(MotionEvent.AXIS_DISTANCE)
                     .takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
-                hoverIsEraser = tt == MotionEvent.TOOL_TYPE_ERASER ||
-                    (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
-                    toolConfig.toolType == ToolType.ERASER
+                hoverIsEraser = nextIsEraser
                 isStylusHovering = true
-                invalidate()
+                if (movedEnough) {
+                    invalidate()
+                }
                 return true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
@@ -1627,7 +1633,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
                 if (useNativeWet) {
                     updateMatrices()
-                    updateWetMaskPath()
+                    // Leave maskPath null: mutating an INVERSE_WINDING maskPath triggers BlendMode.CLEAR issues on V33/HWUI.
+                    wetView?.maskPath = null
                     val brush = InkBrushFactory.createBrush(
                         toolType = effectiveTool,
                         colorArgb = toolConfig.colorArgb,

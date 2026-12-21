@@ -53,14 +53,19 @@ object InkStrokeBridge {
         pressureSensitivity: Float,
         smoothing: Float,
         isDarkPaper: Boolean,
+        includeEncodedInputs: Boolean = false,
         includeEncodedMesh: Boolean = false,
         overridePoints: List<StrokePoint>? = null,
         baseTimestampMs: Long = System.currentTimeMillis()
     ): InkStroke {
         val points = overridePoints ?: extractPoints(stroke.inputs, baseTimestampMs)
-        val encodedInputs = runCatching {
-            Base64.encodeToString(stroke.inputs.encode(), Base64.NO_WRAP)
-        }.getOrNull()
+        val encodedInputs = if (includeEncodedInputs) {
+            runCatching {
+                Base64.encodeToString(stroke.inputs.encode(), Base64.NO_WRAP)
+            }.getOrNull()
+        } else {
+            null
+        }
         val encodedMesh = if (includeEncodedMesh) {
             runCatching {
                 Base64.encodeToString(stroke.shape.encode(), Base64.NO_WRAP)

@@ -323,9 +323,13 @@ class NoteRepository(
         notebookDao.touchLastOpened(notebookId, System.currentTimeMillis())
     }
 
-    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent) {
+    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent) = withContext(Dispatchers.IO) {
+        savePageContentEncoded(notebookId, pageId, PageContentSerializer.encode(content))
+    }
+
+    suspend fun savePageContentEncoded(notebookId: String, pageId: String, encodedJson: String) = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        pageDao.updateContent(pageId, PageContentSerializer.encode(content), now)
+        pageDao.updateContent(pageId, encodedJson, now)
         notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
         notifyChanged()
     }

@@ -29,6 +29,7 @@ import com.noteit.app.model.ShapeType
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarDockPosition
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -39,6 +40,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
 
@@ -868,13 +870,15 @@ class EditorViewModel(
     }
 
     private fun scheduleDebouncedSave(pageId: String, content: PageContent) {
-        val encoded = PageContentSerializer.encode(content)
-        lastSavedJsonByPage[pageId] = encoded
         dirtyPageIds.add(pageId)
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
-            delay(300L)
-            repo.savePageContent(notebookId, pageId, content)
+            delay(400L)
+            val encoded = withContext(Dispatchers.Default) {
+                PageContentSerializer.encode(content)
+            }
+            lastSavedJsonByPage[pageId] = encoded
+            repo.savePageContentEncoded(notebookId, pageId, encoded)
             dirtyPageIds.remove(pageId)
         }
     }
@@ -884,8 +888,11 @@ class EditorViewModel(
         val page = currentPage() ?: return
         if (!dirtyPageIds.remove(page.id)) return
         val content = pageContentCache[page.id] ?: return
-        lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
-        repo.savePageContent(notebookId, page.id, content)
+        val encoded = withContext(Dispatchers.Default) {
+            PageContentSerializer.encode(content)
+        }
+        lastSavedJsonByPage[page.id] = encoded
+        repo.savePageContentEncoded(notebookId, page.id, encoded)
     }
 
     fun flushSaveImmediately() {
@@ -893,7 +900,6 @@ class EditorViewModel(
         val page = currentPage() ?: return
         if (!dirtyPageIds.remove(page.id)) return
         val content = pageContentCache[page.id] ?: return
-        lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
         repo.savePageContentDetached(notebookId, page.id, content)
     }
 

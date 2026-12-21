@@ -63,14 +63,15 @@ class PdfExportManager(
 
                 val isDark = bgBitmap == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
                 val content = PageContentSerializer.decode(page.contentJson)
-                StrokeCanvasRenderer.renderPageContent(canvas, content, repository.imageDir, isDark)
+                // Always use vector Path rendering for PdfDocument canvases to avoid API 34+ drawMesh OOM blowups.
+                StrokeCanvasRenderer.renderPageContent(canvas, content, repository.imageDir, isDark, useInkRenderer = false)
 
                 canvas.restore()
                 doc.finishPage(pdfPage)
             }
             doc.writeTo(outputStream)
             true
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             false
         } finally {
             doc.close()
