@@ -14,8 +14,8 @@ android {
         applicationId = "com.noteit.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -23,6 +23,18 @@ android {
     buildTypes {
         release {
             isMinifyEnabled = false
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+        }
+        create("benchmark") {
+            initWith(getByName("release"))
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("release")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -53,6 +65,11 @@ android {
     testOptions {
         unitTests.isReturnDefaultValues = true
     }
+
+    lint {
+        // AGP 8.7.3 + Kotlin 2.1.20 crashes inside lifecycle-livedata's lint detector during vital analysis.
+        disable += "NullSafeMutableLiveData"
+    }
 }
 
 dependencies {
@@ -75,6 +92,17 @@ dependencies {
 
     implementation("androidx.navigation:navigation-compose:2.8.9")
     implementation("androidx.input:input-motionprediction:1.0.1")
+
+    // Jetpack Ink (pinned to identical version across all artifacts to prevent JNI/class mismatches)
+    val inkVersion = "1.1.0-alpha14"
+    implementation("androidx.ink:ink-authoring-compose:$inkVersion")
+    implementation("androidx.ink:ink-authoring-android:$inkVersion")
+    implementation("androidx.ink:ink-brush:$inkVersion")
+    implementation("androidx.ink:ink-geometry:$inkVersion")
+    implementation("androidx.ink:ink-rendering:$inkVersion")
+    implementation("androidx.ink:ink-strokes:$inkVersion")
+    implementation("androidx.ink:ink-storage:$inkVersion")
+    implementation("androidx.ink:ink-nativeloader:$inkVersion")
 
     // Room
     implementation("androidx.room:room-runtime:2.7.1")

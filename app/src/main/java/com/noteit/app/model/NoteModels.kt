@@ -106,7 +106,9 @@ data class StrokePoint(
     val x: Float,
     val y: Float,
     val pressure: Float = 0.5f,
-    val timestampMs: Long = 0L
+    val timestampMs: Long = 0L,
+    val tilt: Float = 0f,
+    val orientation: Float = 0f
 )
 
 @Serializable
@@ -118,7 +120,9 @@ data class InkStroke(
     val opacity: Float = 1f,
     val pressureSensitivity: Float = 0.65f,
     val smoothing: Float = 0.45f,
-    val points: List<StrokePoint>
+    val points: List<StrokePoint>,
+    val inkInputBatchBase64: String? = null,
+    val inkMeshBase64: String? = null
 )
 
 @Serializable

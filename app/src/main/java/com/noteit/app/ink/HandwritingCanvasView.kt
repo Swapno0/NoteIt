@@ -22,11 +22,17 @@ import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
+import android.widget.FrameLayout
 import android.widget.OverScroller
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.ink.authoring.ExperimentalInkHandoffApi
+import androidx.ink.authoring.InProgressStrokeId
+import androidx.ink.authoring.InProgressStrokesFinishedListener
+import androidx.ink.authoring.InProgressStrokesView
+import androidx.ink.strokes.Stroke
 import androidx.input.motionprediction.MotionEventPredictor
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasShape
@@ -44,6 +50,9 @@ import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import java.io.File
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
@@ -82,7 +91,106 @@ data class PagePreviewData(
 
 private data class LaserPoint(val x: Float, val y: Float, val createdAtMs: Long)
 
+private data class ActiveInkMeta(
+    val toolType: ToolType,
+    val colorArgb: Long,
+    val strokeWidth: Float,
+    val opacity: Float,
+    val pressureSensitivity: Float,
+    val smoothing: Float,
+    val isDarkPaper: Boolean,
+    val startTimestampMs: Long
+)
+
 class HandwritingCanvasView(context: Context) : View(context) {
+
+    private companion object {
+        const val STYLUS_LIFT_GRACE_MS = 180L
+        const val PALM_TOUCH_MAJOR_DP = 36f
+        const val RENDER_NODE_SCALE_REFRESH_RATIO = 0.35f
+    }
+
+    // Front-buffered Jetpack Ink wet-stroke overlay (owned by HandwritingCanvasContainer)
+    private var inProgressStrokesView: InProgressStrokesView? = null
+    private val activeInkMeta = mutableMapOf<InProgressStrokeId, ActiveInkMeta>()
+    private var activeWetStrokeId: InProgressStrokeId? = null
+    private val pendingFinishedStrokes = LinkedHashMap<String, InkStroke>()
+    private val wetMaskPath = Path()
+    private val renderNodeScaleMatrix = Matrix()
+    private val adjacentScaleMatrix = Matrix()
+    private val visiblePageRect = RectF()
+    private val screenBoundsRect = RectF()
+    private val sheetVisibleRect = RectF()
+    private val identityMatrix = Matrix()
+    private var recordedRenderNodeScale = 1f
+
+    private val wetStrokesFinishedListener = object : InProgressStrokesFinishedListener {
+        override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
+            if (strokes.isEmpty()) return
+            val wetView = inProgressStrokesView
+            val previous = pageContent
+            val finishedModels = ArrayList<InkStroke>(strokes.size)
+            val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
+
+            for ((inProgressId, nativeStroke) in strokes) {
+                val meta = activeInkMeta.remove(inProgressId) ?: ActiveInkMeta(
+                    toolType = toolConfig.toolType.takeIf { it.isDrawingTool } ?: ToolType.FOUNTAIN,
+                    colorArgb = toolConfig.colorArgb,
+                    strokeWidth = toolConfig.strokeWidth,
+                    opacity = toolConfig.opacity,
+                    pressureSensitivity = toolConfig.pressureSensitivity,
+                    smoothing = toolConfig.smoothing,
+                    isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex),
+                    startTimestampMs = System.currentTimeMillis()
+                )
+                val strokeId = UUID.randomUUID().toString()
+                val model = InkStrokeBridge.toInkStrokeModel(
+                    id = strokeId,
+                    stroke = nativeStroke,
+                    toolType = meta.toolType,
+                    colorArgb = meta.colorArgb,
+                    strokeWidth = meta.strokeWidth,
+                    opacity = meta.opacity,
+                    pressureSensitivity = meta.pressureSensitivity,
+                    smoothing = meta.smoothing,
+                    isDarkPaper = meta.isDarkPaper,
+                    includeEncodedMesh = false,
+                    baseTimestampMs = meta.startTimestampMs
+                )
+                if (model.id !in existingIds) {
+                    finishedModels.add(model)
+                    pendingFinishedStrokes[model.id] = model
+                }
+            }
+
+            if (finishedModels.isNotEmpty()) {
+                val updated = previous.copy(strokes = previous.strokes + finishedModels)
+                pageContent = updated
+                cacheDirty = true
+                invalidate()
+                onContentMutated?.invoke(previous, updated)
+            }
+
+            // Remove finished strokes from wet overlay in the exact same UI run loop (zero blink / zero double draw).
+            wetView?.removeFinishedStrokes(strokes.keys)
+        }
+    }
+
+    // Worker-thread executor for ink-geometry hit-testing & partial erasing
+    private val eraserExecutor = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "NoteIt-InkEraser").apply { isDaemon = true }
+    }
+    private val pendingEraseSegments = mutableListOf<EraserSegment>()
+    private var eraseGestureGeneration = 0L
+    private var eraseJobInFlight = false
+    private var eraseFinishPending = false
+
+    // S Pen hover cursor state (driven by onHoverEvent / AXIS_DISTANCE)
+    private var isStylusHovering = false
+    private var hoverPageX = 0f
+    private var hoverPageY = 0f
+    private var hoverDistance = 0f
+    private var hoverIsEraser = false
 
     // Logical page setup
     private var pageWidth = PageSizes.A4_WIDTH
@@ -193,6 +301,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     strokeWidth = toolConfig.strokeWidth,
                     opacity = toolConfig.opacity
                 )
+                activeWetStrokeId?.let { wetId ->
+                    activeInkMeta.remove(wetId)
+                    runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
+                    activeWetStrokeId = null
+                }
                 clearLiveLayer()
                 invalidate()
             }
@@ -264,10 +377,23 @@ class HandwritingCanvasView(context: Context) : View(context) {
         color = Color.argb(36, 239, 68, 68)
         style = Paint.Style.FILL
     }
+    private val hoverOuterPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+    }
+    private val hoverInnerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = 1.6f
+    }
 
     private val scaleDetector = ScaleGestureDetector(
         context,
         object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                flushWetStrokesBeforeTransform()
+                return true
+            }
+
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 val factor = detector.scaleFactor
                 val newScale = (viewScale * factor).coerceIn(0.6f, 5.0f)
@@ -285,6 +411,26 @@ class HandwritingCanvasView(context: Context) : View(context) {
     init {
         // Default LAYER_TYPE_NONE keeps GPU vector rendering crisp at every zoom level with zero extra surface copy
         motionPredictor = runCatching { MotionEventPredictor.newInstance(this) }.getOrNull()
+    }
+
+    fun attachInProgressStrokesView(view: InProgressStrokesView) {
+        if (inProgressStrokesView === view) return
+        inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
+        inProgressStrokesView = view
+        view.addFinishedStrokesListener(wetStrokesFinishedListener)
+    }
+
+    @OptIn(ExperimentalInkHandoffApi::class)
+    private fun flushWetStrokesBeforeTransform() {
+        val wetView = inProgressStrokesView ?: return
+        if (!InkRuntime.isAvailable) return
+        val hasWet = runCatching {
+            wetView.hasUnfinishedStrokes() || wetView.getFinishedStrokes().isNotEmpty()
+        }.getOrDefault(false)
+        if (hasWet) {
+            runCatching { wetView.requestHandoff() }
+            runCatching { wetView.flush(50L, TimeUnit.MILLISECONDS, cancelAllInProgress = false) }
+        }
     }
 
     fun configurePage(
@@ -313,13 +459,35 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setContent(content: PageContent, version: Long) {
+        // Remove any pending strokes once the authoritative ViewModel/DB state includes them.
+        if (pendingFinishedStrokes.isNotEmpty() && content.strokes.isNotEmpty()) {
+            val committedIds = content.strokes.mapTo(HashSet(content.strokes.size)) { it.id }
+            pendingFinishedStrokes.keys.removeAll(committedIds)
+        }
+
+        val resolvedContent = if (pendingFinishedStrokes.isNotEmpty() && version != contentVersion) {
+            // Preserve pending wet-to-dry strokes across intermediate echoes, unless this update
+            // is an explicit shrink (undo/clear/erase) rather than a delayed save echo.
+            val looksLikeUndoOrReset = content.strokes.size < pageContent.strokes.size - pendingFinishedStrokes.size
+            if (looksLikeUndoOrReset) {
+                pendingFinishedStrokes.clear()
+                content
+            } else {
+                val present = content.strokes.mapTo(HashSet(content.strokes.size)) { it.id }
+                val missing = pendingFinishedStrokes.values.filter { it.id !in present }
+                if (missing.isEmpty()) content else content.copy(strokes = content.strokes + missing)
+            }
+        } else {
+            content
+        }
+
         // Avoid redundant rebuild when EditorViewModel echoes back the stroke we just rendered
-        if (content == pageContent) {
+        if (resolvedContent == pageContent) {
             contentVersion = version
             return
         }
         if (version == contentVersion) return
-        pageContent = content
+        pageContent = resolvedContent
         contentVersion = version
         cacheDirty = true
         invalidate()
@@ -351,6 +519,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pageAt = lookup
         val sheet = lookup(index) ?: return
         val jumped = index != currentPageIndex
+        if (jumped) {
+            flushWetStrokesBeforeTransform()
+            pendingFinishedStrokes.clear()
+        }
         currentPageIndex = index
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
         if (jumped) resetZoom()
@@ -400,6 +572,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF) {
+        flushWetStrokesBeforeTransform()
+        pendingFinishedStrokes.clear()
         currentPageIndex = index
         val zoom = viewScale
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, imageDir)
@@ -427,6 +601,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun moveViewport(dx: Float, dy: Float) {
+        if (dx != 0f || dy != 0f) {
+            flushWetStrokesBeforeTransform()
+        }
         if (horizontal || viewScale > 1f) panX += dx
         if (!horizontal || viewScale > 1f) panY += dy
         // Rebase after crossing a seam, retaining all fractional movement and fling velocity.
@@ -536,6 +713,23 @@ class HandwritingCanvasView(context: Context) : View(context) {
         drawMatrix.invert(inverseMatrix)
     }
 
+    private fun updateWetMaskPath() {
+        val wetView = inProgressStrokesView ?: return
+        wetMaskPath.rewind()
+        wetMaskPath.addRect(0f, 0f, pageWidth, pageHeight, Path.Direction.CW)
+        wetMaskPath.transform(drawMatrix)
+        // InProgressStrokesView.maskPath defines the region NOT to draw in (exclusion mask),
+        // so invert against the overlay bounds to clip wet strokes cleanly to the paper sheet.
+        val overlayW = wetView.width.toFloat().coerceAtLeast(width.toFloat())
+        val overlayH = wetView.height.toFloat().coerceAtLeast(height.toFloat())
+        if (overlayW > 0f && overlayH > 0f) {
+            wetMaskPath.fillType = Path.FillType.INVERSE_WINDING
+            wetView.maskPath = wetMaskPath
+        } else {
+            wetView.maskPath = null
+        }
+    }
+
     private fun screenToPage(sx: Float, sy: Float): Pair<Float, Float> {
         updateMatrices()
         val pts = floatArrayOf(sx, sy)
@@ -543,7 +737,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return pts[0] to pts[1]
     }
 
-    private fun renderCommittedPageVector(canvas: Canvas, isDarkPaper: Boolean) {
+    private fun renderCommittedPageVector(
+        canvas: Canvas,
+        isDarkPaper: Boolean,
+        strokeToScreenMatrix: Matrix = identityMatrix,
+        viewportBounds: RectF? = null
+    ) {
         val pdf = pdfBackgroundBitmap
         if (pdf != null && !pdf.isRecycled) {
             canvas.drawColor(Color.WHITE)
@@ -551,22 +750,36 @@ class HandwritingCanvasView(context: Context) : View(context) {
         } else {
             PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
         }
-        StrokeCanvasRenderer.renderPageContent(canvas, pageContent, imageDir, isDarkPaper)
+        StrokeCanvasRenderer.renderPageContent(
+            canvas = canvas,
+            content = pageContent,
+            imageDir = imageDir,
+            isDarkPaper = isDarkPaper,
+            strokeToScreenMatrix = strokeToScreenMatrix,
+            viewportBounds = viewportBounds
+        )
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun rebuildRenderNode(node: RenderNode, isDarkPaper: Boolean) {
+    private fun rebuildRenderNode(node: RenderNode, isDarkPaper: Boolean, totalScale: Float) {
         val w = ceil(pageWidth).toInt().coerceAtLeast(1)
         val h = ceil(pageHeight).toInt().coerceAtLeast(1)
         node.setPosition(0, 0, w, h)
         node.clipToBounds = true
+        renderNodeScaleMatrix.setScale(totalScale, totalScale)
         val recordingCanvas = node.beginRecording(w, h)
         try {
             // Pure vector display list — never call setUseCompositingLayer(true, ...) so zoom stays razor sharp!
-            renderCommittedPageVector(recordingCanvas, isDarkPaper)
+            renderCommittedPageVector(
+                canvas = recordingCanvas,
+                isDarkPaper = isDarkPaper,
+                strokeToScreenMatrix = renderNodeScaleMatrix,
+                viewportBounds = null
+            )
         } finally {
             node.endRecording()
         }
+        recordedRenderNodeScale = totalScale
         cacheDirty = false
     }
 
@@ -590,14 +803,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.clipRect(0f, 0f, pageWidth, pageHeight)
 
         // Draw committed page as pure vectors (GPU RenderNode display list on API 29+, direct vector fallback on API 26-28)
+        val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.1f)
         val node = pageRenderNode
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated && node != null) {
-            if (cacheDirty || !node.hasDisplayList()) {
-                rebuildRenderNode(node, isDarkPaper)
+            val scaleChangedEnough = abs(totalScale / recordedRenderNodeScale.coerceAtLeast(0.1f) - 1f) >
+                RENDER_NODE_SCALE_REFRESH_RATIO
+            if (cacheDirty || !node.hasDisplayList() || scaleChangedEnough) {
+                rebuildRenderNode(node, isDarkPaper, totalScale)
             }
             canvas.drawRenderNode(node)
         } else {
-            renderCommittedPageVector(canvas, isDarkPaper)
+            screenBoundsRect.set(0f, 0f, width.toFloat(), height.toFloat())
+            inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
+            renderNodeScaleMatrix.setScale(totalScale, totalScale)
+            renderCommittedPageVector(canvas, isDarkPaper, renderNodeScaleMatrix, visiblePageRect)
             cacheDirty = false
         }
 
@@ -665,6 +884,35 @@ class HandwritingCanvasView(context: Context) : View(context) {
         lastEraserPoint?.let { (ex, ey) ->
             canvas.drawCircle(ex, ey, toolConfig.eraserRadius, eraserFillPaint)
             canvas.drawCircle(ex, ey, toolConfig.eraserRadius, eraserCursorPaint)
+        }
+
+        // Lightweight S Pen hover cursor ring (scales to active brush width / eraser radius and fades with AXIS_DISTANCE)
+        if (isStylusHovering && livePointerId == -1) {
+            val distanceAlpha = (1f - (hoverDistance / 20f)).coerceIn(0.32f, 1f)
+            val hoverRadius = if (hoverIsEraser) {
+                toolConfig.eraserRadius
+            } else {
+                max(2.5f / viewScale.coerceIn(0.6f, 4f), toolConfig.strokeWidth * 0.5f)
+            }
+            val outerStroke = 2.6f / viewScale.coerceIn(0.6f, 4f)
+            val innerStroke = 1.4f / viewScale.coerceIn(0.6f, 4f)
+            hoverOuterPaint.strokeWidth = outerStroke
+            hoverInnerPaint.strokeWidth = innerStroke
+            hoverOuterPaint.color = if (isDarkPaper) {
+                Color.argb((distanceAlpha * 120).toInt(), 0, 0, 0)
+            } else {
+                Color.argb((distanceAlpha * 185).toInt(), 255, 255, 255)
+            }
+            hoverInnerPaint.color = if (hoverIsEraser) {
+                Color.argb((distanceAlpha * 210).toInt(), 239, 68, 68)
+            } else if (toolConfig.toolType.isDrawingTool) {
+                val baseRgb = toolConfig.colorArgb.toInt() and 0x00FFFFFF
+                Color.argb((distanceAlpha * 220).toInt(), (baseRgb shr 16) and 0xFF, (baseRgb shr 8) and 0xFF, baseRgb and 0xFF)
+            } else {
+                Color.argb((distanceAlpha * 190).toInt(), 79, 70, 229)
+            }
+            canvas.drawCircle(hoverPageX, hoverPageY, hoverRadius, hoverOuterPaint)
+            canvas.drawCircle(hoverPageX, hoverPageY, hoverRadius, hoverInnerPaint)
         }
 
         // Active Lasso polygon
@@ -749,7 +997,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
             PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
         }
         val isDark = pdf == null && PaperColorPalette.isDarkPaper(sheet.paperColorHex)
-        StrokeCanvasRenderer.renderPageContent(canvas, sheet.content, imageDir, isDark)
+        val sheetScale = (bounds.width() / w).coerceAtLeast(0.1f)
+        adjacentScaleMatrix.setScale(sheetScale, sheetScale)
+        val visLeft = ((0f - bounds.left) / sheetScale).coerceAtLeast(0f)
+        val visTop = ((0f - bounds.top) / sheetScale).coerceAtLeast(0f)
+        val visRight = ((width - bounds.left) / sheetScale).coerceAtMost(w)
+        val visBottom = ((height - bounds.top) / sheetScale).coerceAtMost(h)
+        sheetVisibleRect.set(visLeft, visTop, visRight, visBottom)
+        StrokeCanvasRenderer.renderPageContent(
+            canvas = canvas,
+            content = sheet.content,
+            imageDir = imageDir,
+            isDarkPaper = isDark,
+            strokeToScreenMatrix = adjacentScaleMatrix,
+            viewportBounds = sheetVisibleRect
+        )
         canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
         canvas.restore()
     }
@@ -775,6 +1037,34 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return -1
     }
 
+    override fun onHoverEvent(event: MotionEvent): Boolean {
+        val tt = event.getToolType(0)
+        if (tt != MotionEvent.TOOL_TYPE_STYLUS && tt != MotionEvent.TOOL_TYPE_ERASER) {
+            return super.onHoverEvent(event)
+        }
+        when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                val (px, py) = screenToPage(event.x, event.y)
+                hoverPageX = px
+                hoverPageY = py
+                hoverDistance = event.getAxisValue(MotionEvent.AXIS_DISTANCE)
+                    .takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
+                hoverIsEraser = tt == MotionEvent.TOOL_TYPE_ERASER ||
+                    (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
+                    toolConfig.toolType == ToolType.ERASER
+                isStylusHovering = true
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> {
+                isStylusHovering = false
+                invalidate()
+                return true
+            }
+        }
+        return super.onHoverEvent(event)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
@@ -794,6 +1084,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val stylusPointerId = event.getPointerId(stylusIndex)
 
             if (stylusAction == MotionEvent.ACTION_DOWN) {
+                isStylusHovering = false
                 // Cancel any accidental palm/finger swipe or block drag when S-Pen touches down
                 isFingerSwipingPage = false
                 val onPage = focusAt(event.getX(stylusIndex), event.getY(stylusIndex))
@@ -829,7 +1120,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
-        // If a stylus stroke is actively finishing with ACTION_CANCEL, close it cleanly
+        // If a stylus stroke is actively finishing with ACTION_CANCEL, close it cleanly & rollback any erase
         if (livePointerId != -1 && action == MotionEvent.ACTION_CANCEL) {
             cancelActiveStroke()
             return true
@@ -841,13 +1132,24 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
-        // Priority 3: Single non-stylus finger touch
-        val touchMajor = event.getTouchMajor(0)
-        val isPalmSized = touchMajor > 118f
-        if (isPalmSized) return true // Ignore resting palm immediately
+        // Priority 3: Single non-stylus finger/mouse touch
+        val pointerToolType = event.getToolType(0)
+        val isMouse = pointerToolType == MotionEvent.TOOL_TYPE_MOUSE
+        if (!isMouse) {
+            val touchMajor = event.getTouchMajor(0)
+            val palmThresholdPx = PALM_TOUCH_MAJOR_DP * resources.displayMetrics.density
+            if (touchMajor > palmThresholdPx) return true // Ignore resting palm immediately
 
-        val allowFingerDrawing = toolConfig.palmRejectionMode == PalmRejectionMode.OFF
-        val navigate = !allowFingerDrawing || toolConfig.toolType == ToolType.HAND
+            val withinStylusGrace = lastStylusSeenTimeMs > 0L &&
+                (SystemClock.uptimeMillis() - lastStylusSeenTimeMs) < STYLUS_LIFT_GRACE_MS
+            if (withinStylusGrace && toolConfig.palmRejectionMode != PalmRejectionMode.OFF) {
+                return true // Ignore accidental post-lift palm touch right after S Pen leaves screen
+            }
+        }
+
+        val allowNonStylusDrawing = toolConfig.palmRejectionMode == PalmRejectionMode.OFF ||
+            (isMouse && toolConfig.palmRejectionMode != PalmRejectionMode.STYLUS_ONLY)
+        val navigate = !allowNonStylusDrawing || toolConfig.toolType == ToolType.HAND
         if (action == MotionEvent.ACTION_DOWN) {
             val onPage = focusAt(event.x, event.y)
             if (!navigate && !onPage) return true
@@ -1208,6 +1510,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
         effectiveTool: ToolType
     ) {
         val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
+        val pointerId = event.getPointerId(pointerIndex)
+        val wetView = inProgressStrokesView
+        val useNativeWet = wetView != null && InkRuntime.isAvailable
 
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -1216,12 +1521,52 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 clearLiveLayer()
                 snappedPreviewShape = null
                 val pressure = extractPressure(event, pointerIndex)
-                val firstPt = StrokePoint(px, py, pressure, event.eventTime)
+                val tilt = extractTilt(event, pointerIndex)
+                val orientation = extractOrientation(event, pointerIndex)
+                val firstPt = StrokePoint(px, py, pressure, event.eventTime, tilt, orientation)
                 activePoints.add(firstPt)
-                lastLivePoint = firstPt
                 lastSnapCheckX = px
                 lastSnapCheckY = py
 
+                if (useNativeWet) {
+                    updateMatrices()
+                    updateWetMaskPath()
+                    val brush = InkBrushFactory.createBrush(
+                        toolType = effectiveTool,
+                        colorArgb = toolConfig.colorArgb,
+                        strokeWidth = toolConfig.strokeWidth,
+                        opacity = toolConfig.opacity,
+                        pressureSensitivity = toolConfig.pressureSensitivity,
+                        smoothing = toolConfig.smoothing
+                    )
+                    val startedId = runCatching {
+                        wetView!!.startStroke(
+                            event = event,
+                            pointerId = pointerId,
+                            brush = brush,
+                            motionEventToWorldTransform = Matrix(inverseMatrix),
+                            strokeToWorldTransform = Matrix()
+                        )
+                    }.getOrNull()
+                    if (startedId != null) {
+                        activeWetStrokeId = startedId
+                        activeInkMeta[startedId] = ActiveInkMeta(
+                            toolType = effectiveTool,
+                            colorArgb = toolConfig.colorArgb,
+                            strokeWidth = toolConfig.strokeWidth,
+                            opacity = toolConfig.opacity,
+                            pressureSensitivity = toolConfig.pressureSensitivity,
+                            smoothing = toolConfig.smoothing,
+                            isDarkPaper = isDarkPaper,
+                            startTimestampMs = System.currentTimeMillis()
+                        )
+                        scheduleSnapTimer()
+                        return
+                    }
+                }
+
+                // Legacy fallback path (used only when native Ink is unavailable)
+                lastLivePoint = firstPt
                 configureLivePaint(effectiveTool, isDarkPaper)
                 liveSmoothX = px
                 liveSmoothY = py
@@ -1247,19 +1592,82 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                // Ingest batched high-frequency historical events directly into the pure-vector live Path
+                val wetId = activeWetStrokeId
+                if (wetId != null && wetView != null) {
+                    for (h in 0 until event.historySize) {
+                        val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+                        activePoints.add(
+                            StrokePoint(
+                                x = hx,
+                                y = hy,
+                                pressure = extractHistoricalPressure(event, pointerIndex, h),
+                                timestampMs = event.getHistoricalEventTime(h),
+                                tilt = extractHistoricalTilt(event, pointerIndex, h),
+                                orientation = extractHistoricalOrientation(event, pointerIndex, h)
+                            )
+                        )
+                    }
+                    activePoints.add(
+                        StrokePoint(
+                            x = px,
+                            y = py,
+                            pressure = extractPressure(event, pointerIndex),
+                            timestampMs = event.eventTime,
+                            tilt = extractTilt(event, pointerIndex),
+                            orientation = extractOrientation(event, pointerIndex)
+                        )
+                    )
+
+                    if (snappedPreviewShape == null) {
+                        val predicted = if (toolConfig.motionPredictionEnabled) {
+                            motionPredictor?.predict()
+                        } else null
+                        try {
+                            wetView.addToStroke(event, pointerId, wetId, predicted)
+                        } finally {
+                            predicted?.recycle()
+                        }
+                    }
+
+                    if (hypot(px - lastSnapCheckX, py - lastSnapCheckY) > 14f) {
+                        if (snappedPreviewShape != null) {
+                            snappedPreviewShape = null
+                            invalidate()
+                        }
+                        lastSnapCheckX = px
+                        lastSnapCheckY = py
+                        scheduleSnapTimer()
+                    }
+                    // No invalidate() here: InProgressStrokesView front-buffers wet ink with zero dry-layer redraw!
+                    return
+                }
+
+                // Legacy fallback: ingest batched high-frequency historical events into liveVectorPath
                 for (h in 0 until event.historySize) {
                     val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
                     val hp = extractHistoricalPressure(event, pointerIndex, h)
-                    val pt = StrokePoint(hx, hy, hp, event.getHistoricalEventTime(h))
+                    val pt = StrokePoint(
+                        x = hx,
+                        y = hy,
+                        pressure = hp,
+                        timestampMs = event.getHistoricalEventTime(h),
+                        tilt = extractHistoricalTilt(event, pointerIndex, h),
+                        orientation = extractHistoricalOrientation(event, pointerIndex, h)
+                    )
                     activePoints.add(pt)
                     if (snappedPreviewShape == null) {
                         appendLiveSample(pt, effectiveTool)
                     }
                 }
 
-                val pressure = extractPressure(event, pointerIndex)
-                val curr = StrokePoint(px, py, pressure, event.eventTime)
+                val curr = StrokePoint(
+                    x = px,
+                    y = py,
+                    pressure = extractPressure(event, pointerIndex),
+                    timestampMs = event.eventTime,
+                    tilt = extractTilt(event, pointerIndex),
+                    orientation = extractOrientation(event, pointerIndex)
+                )
                 activePoints.add(curr)
                 if (snappedPreviewShape == null) {
                     appendLiveSample(curr, effectiveTool)
@@ -1282,7 +1690,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         for (i in 0 until predicted.pointerCount) {
                             val (prx, pry) = screenToPage(predicted.getX(i), predicted.getY(i))
                             predictedPoints.add(
-                                StrokePoint(prx, pry, predicted.getPressure(i).coerceIn(0.05f, 1f), predicted.eventTime)
+                                StrokePoint(
+                                    x = prx,
+                                    y = pry,
+                                    pressure = InkBrushFactory.normalizePressure(predicted.getPressure(i)),
+                                    timestampMs = predicted.eventTime
+                                )
                             )
                         }
                         predicted.recycle()
@@ -1294,11 +1707,30 @@ class HandwritingCanvasView(context: Context) : View(context) {
             MotionEvent.ACTION_UP -> {
                 snapHandler.removeCallbacks(snapRunnable)
                 predictedPoints.clear()
-                clearLiveLayer()
-                val previous = pageContent
                 val snapped = snappedPreviewShape
                 snappedPreviewShape = null
 
+                val wetId = activeWetStrokeId
+                if (wetId != null && wetView != null) {
+                    activeWetStrokeId = null
+                    activePoints.clear()
+                    if (snapped != null) {
+                        activeInkMeta.remove(wetId)
+                        runCatching { wetView.cancelStroke(wetId, event) }
+                        val previous = pageContent
+                        val updated = previous.copy(shapes = previous.shapes + snapped)
+                        pageContent = updated
+                        cacheDirty = true
+                        onContentMutated?.invoke(previous, updated)
+                        invalidate()
+                    } else {
+                        runCatching { wetView.finishStroke(event, pointerId, wetId) }
+                    }
+                    return
+                }
+
+                clearLiveLayer()
+                val previous = pageContent
                 val updated = if (snapped != null) {
                     previous.copy(shapes = previous.shapes + snapped)
                 } else if (activePoints.isNotEmpty()) {
@@ -1312,7 +1744,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         smoothing = toolConfig.smoothing,
                         points = activePoints.toList()
                     )
-                    // Pre-warm vector Path cache so the next frame draws instantly with zero jank
                     StrokeCanvasRenderer.getOrBuildStrokeGeometry(committed, isDarkPaper)
                     previous.copy(strokes = previous.strokes + committed)
                 } else {
@@ -1337,85 +1768,128 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun handleEraserTool(event: MotionEvent, pointerIndex: Int, action: Int, px: Float, py: Float) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
+                flushWetStrokesBeforeTransform()
+                eraseGestureGeneration++
+                pendingEraseSegments.clear()
+                eraseFinishPending = false
                 pendingEraseSnapshot = pageContent
                 lastEraserPoint = px to py
-                applyEraserAt(px, py)
+                pendingEraseSegments.add(EraserSegment(px, py, px, py))
+                scheduleWorkerErase()
                 invalidate()
             }
             MotionEvent.ACTION_MOVE -> {
                 var prev = lastEraserPoint
-                // Ingest historical points AND interpolate fast sweeps so thin strokes are never skipped
                 for (h in 0 until event.historySize) {
                     val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
                     if (prev != null) {
-                        sweepEraser(prev.first, prev.second, hx, hy)
+                        pendingEraseSegments.add(EraserSegment(prev.first, prev.second, hx, hy))
                     } else {
-                        applyEraserAt(hx, hy)
+                        pendingEraseSegments.add(EraserSegment(hx, hy, hx, hy))
                     }
                     prev = hx to hy
                 }
                 if (prev != null) {
-                    sweepEraser(prev.first, prev.second, px, py)
+                    pendingEraseSegments.add(EraserSegment(prev.first, prev.second, px, py))
                 } else {
-                    applyEraserAt(px, py)
+                    pendingEraseSegments.add(EraserSegment(px, py, px, py))
                 }
                 lastEraserPoint = px to py
+                scheduleWorkerErase()
                 invalidate()
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                val startSnap = pendingEraseSnapshot
-                pendingEraseSnapshot = null
+            MotionEvent.ACTION_UP -> {
                 lastEraserPoint = null
-                if (startSnap != null && startSnap != pageContent) {
-                    onContentMutated?.invoke(startSnap, pageContent)
+                eraseFinishPending = true
+                if (!eraseJobInFlight) {
+                    if (pendingEraseSegments.isNotEmpty()) {
+                        scheduleWorkerErase()
+                    } else {
+                        commitPendingErase()
+                    }
                 }
                 invalidate()
             }
+            MotionEvent.ACTION_CANCEL -> {
+                rollbackPendingErase()
+            }
         }
     }
 
-    private fun sweepEraser(x0: Float, y0: Float, x1: Float, y1: Float) {
-        val dist = hypot(x1 - x0, y1 - y0)
-        val step = max(6f, toolConfig.eraserRadius * 0.45f)
-        if (dist <= step) {
-            applyEraserAt(x1, y1)
-            return
-        }
-        val count = (dist / step).toInt().coerceAtMost(24)
-        for (i in 1..count) {
-            val t = i.toFloat() / count.toFloat()
-            applyEraserAt(x0 + (x1 - x0) * t, y0 + (y1 - y0) * t)
-        }
-    }
-
-    private fun applyEraserAt(px: Float, py: Float) {
+    private fun scheduleWorkerErase() {
+        if (eraseJobInFlight || pendingEraseSegments.isEmpty()) return
+        if (eraserExecutor.isShutdown) return
+        val gen = eraseGestureGeneration
+        val segments = pendingEraseSegments.toList()
+        pendingEraseSegments.clear()
+        val strokesSnapshot = pageContent.strokes
+        val shapesSnapshot = pageContent.shapes
+        val eraserMode = toolConfig.eraserMode
         val radius = toolConfig.eraserRadius
         val hlOnly = toolConfig.eraseHighlighterOnly
-        val updatedStrokes = when (toolConfig.eraserMode) {
-            EraserMode.STROKE -> pageContent.strokes.filterNot { stroke ->
-                (!hlOnly || stroke.toolType == ToolType.HIGHLIGHTER) &&
-                    LassoGeometry.hitTestStroke(stroke, px, py, radius)
+        val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
+
+        eraseJobInFlight = true
+        eraserExecutor.execute {
+            val result = if (eraserMode == EraserMode.PARTIAL) {
+                InkGeometryEraser.erasePartialStrokes(
+                    strokes = strokesSnapshot,
+                    shapes = shapesSnapshot,
+                    segments = segments,
+                    radius = radius,
+                    highlighterOnly = hlOnly,
+                    isDarkPaper = isDarkPaper
+                )
+            } else {
+                InkGeometryEraser.eraseWholeStrokes(
+                    strokes = strokesSnapshot,
+                    shapes = shapesSnapshot,
+                    segments = segments,
+                    radius = radius,
+                    highlighterOnly = hlOnly,
+                    isDarkPaper = isDarkPaper
+                )
             }
-            EraserMode.PARTIAL -> pageContent.strokes.flatMap { stroke ->
-                if (!hlOnly || stroke.toolType == ToolType.HIGHLIGHTER) {
-                    LassoGeometry.eraseStrokePartially(stroke, px, py, radius)
-                } else {
-                    listOf(stroke)
+            post {
+                eraseJobInFlight = false
+                if (gen != eraseGestureGeneration) return@post
+                if (result.changed) {
+                    pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
+                    cacheDirty = true
+                    invalidate()
+                }
+                if (pendingEraseSegments.isNotEmpty()) {
+                    scheduleWorkerErase()
+                } else if (eraseFinishPending) {
+                    commitPendingErase()
                 }
             }
         }
+    }
 
-        val updatedShapes = if (!hlOnly && toolConfig.eraserMode == EraserMode.STROKE) {
-            pageContent.shapes.filterNot { LassoGeometry.hitTestShape(it, px, py, radius) }
-        } else pageContent.shapes
+    private fun commitPendingErase() {
+        eraseFinishPending = false
+        val startSnap = pendingEraseSnapshot
+        pendingEraseSnapshot = null
+        if (startSnap != null && startSnap != pageContent) {
+            onContentMutated?.invoke(startSnap, pageContent)
+        }
+        invalidate()
+    }
 
-        if (updatedStrokes.size != pageContent.strokes.size ||
-            updatedShapes.size != pageContent.shapes.size ||
-            updatedStrokes != pageContent.strokes
-        ) {
-            pageContent = pageContent.copy(strokes = updatedStrokes, shapes = updatedShapes)
+    private fun rollbackPendingErase() {
+        eraseGestureGeneration++
+        pendingEraseSegments.clear()
+        eraseFinishPending = false
+        eraseJobInFlight = false
+        lastEraserPoint = null
+        val startSnap = pendingEraseSnapshot
+        pendingEraseSnapshot = null
+        if (startSnap != null && startSnap != pageContent) {
+            pageContent = startSnap
             cacheDirty = true
         }
+        invalidate()
     }
 
     private fun handleLassoTool(action: Int, px: Float, py: Float) {
@@ -1571,6 +2045,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun cancelActiveStroke() {
         snapHandler.removeCallbacks(snapRunnable)
+        activeWetStrokeId?.let { wetId ->
+            activeInkMeta.remove(wetId)
+            runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
+            activeWetStrokeId = null
+        }
         activePoints.clear()
         predictedPoints.clear()
         clearLiveLayer()
@@ -1578,6 +2057,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         activeShapeStart = null
         activeShapeEnd = null
         activeLassoPath.clear()
+        // Restore any stroke accidentally erased during a canceled gesture
+        if (pendingEraseSnapshot != null || eraseFinishPending || pendingEraseSegments.isNotEmpty() || lastEraserPoint != null) {
+            rollbackPendingErase()
+        }
         latchedGestureTool = null
         livePointerId = -1
         fingerControllingBlock = false
@@ -1594,7 +2077,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun extractPressure(event: MotionEvent, pointerIndex: Int): Float {
         return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
-            event.getPressure(pointerIndex).coerceIn(0.05f, 1f)
+            InkBrushFactory.normalizePressure(event.getPressure(pointerIndex))
         } else {
             0.55f
         }
@@ -1602,9 +2085,47 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun extractHistoricalPressure(event: MotionEvent, pointerIndex: Int, historyPos: Int): Float {
         return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
-            event.getHistoricalPressure(pointerIndex, historyPos).coerceIn(0.05f, 1f)
+            InkBrushFactory.normalizePressure(event.getHistoricalPressure(pointerIndex, historyPos))
         } else {
             0.55f
+        }
+    }
+
+    private fun extractTilt(event: MotionEvent, pointerIndex: Int): Float {
+        return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
+            InkBrushFactory.normalizeTiltRadians(event.getAxisValue(MotionEvent.AXIS_TILT, pointerIndex))
+        } else {
+            0f
+        }
+    }
+
+    private fun extractHistoricalTilt(event: MotionEvent, pointerIndex: Int, historyPos: Int): Float {
+        return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
+            InkBrushFactory.normalizeTiltRadians(
+                event.getHistoricalAxisValue(MotionEvent.AXIS_TILT, pointerIndex, historyPos)
+            )
+        } else {
+            0f
+        }
+    }
+
+    private fun extractOrientation(event: MotionEvent, pointerIndex: Int): Float {
+        return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
+            InkBrushFactory.normalizeAxisOrientationToRadians(
+                event.getAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex)
+            )
+        } else {
+            0f
+        }
+    }
+
+    private fun extractHistoricalOrientation(event: MotionEvent, pointerIndex: Int, historyPos: Int): Float {
+        return if (event.getToolType(pointerIndex) == MotionEvent.TOOL_TYPE_STYLUS) {
+            InkBrushFactory.normalizeAxisOrientationToRadians(
+                event.getHistoricalAxisValue(MotionEvent.AXIS_ORIENTATION, pointerIndex, historyPos)
+            )
+        } else {
+            0f
         }
     }
 
@@ -1627,12 +2148,49 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         snapHandler.removeCallbacks(snapRunnable)
+        inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
+        activeInkMeta.clear()
+        activeWetStrokeId = null
+        eraserExecutor.shutdownNow()
         velocityTracker?.recycle()
         velocityTracker = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             pageRenderNode?.discardDisplayList()
         }
         super.onDetachedFromWindow()
+    }
+}
+
+/**
+ * Hosts the dry vector [HandwritingCanvasView] beneath a transparent front-buffered Jetpack Ink
+ * [InProgressStrokesView] overlay so wet S Pen ink draws with minimal latency and zero Compose
+ * recomposition during active writing.
+ */
+class HandwritingCanvasContainer(context: Context) : FrameLayout(context) {
+    val canvasView = HandwritingCanvasView(context)
+    val inProgressStrokesView = InProgressStrokesView(context).apply {
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    }
+
+    init {
+        addView(
+            canvasView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        )
+        addView(
+            inProgressStrokesView,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+        )
+        canvasView.attachInProgressStrokesView(inProgressStrokesView)
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (InkRuntime.isAvailable) {
+            runCatching { inProgressStrokesView.eagerInit() }
+        }
     }
 }
 
@@ -1664,11 +2222,12 @@ fun HandwritingCanvas(
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            HandwritingCanvasView(ctx).apply {
-                this.tag = resetZoomTrigger
+            HandwritingCanvasContainer(ctx).apply {
+                canvasView.tag = resetZoomTrigger
             }
         },
-        update = { view ->
+        update = { container ->
+            val view = container.canvasView
             view.onFocusPage = onFocusPage
             view.setPages(currentPageIndex, pageAt, imageDir)
             view.setToolConfig(toolConfig)

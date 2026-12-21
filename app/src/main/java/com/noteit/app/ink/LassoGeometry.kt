@@ -289,17 +289,24 @@ object LassoGeometry {
         recolorArgb: Long? = null
     ): PageContent {
         val safeScale = scale.coerceIn(0.2f, 5f)
+        val geometryChanged = dx != 0f || dy != 0f || safeScale != 1f
         val newStrokes = content.strokes.map { s ->
             if (s.id in selection.strokeIds) {
                 s.copy(
                     colorArgb = recolorArgb ?: s.colorArgb,
                     strokeWidth = (s.strokeWidth * safeScale).coerceIn(1f, 80f),
-                    points = s.points.map { p ->
-                        p.copy(
-                            x = pivotX + (p.x - pivotX) * safeScale + dx,
-                            y = pivotY + (p.y - pivotY) * safeScale + dy
-                        )
-                    }
+                    points = if (geometryChanged) {
+                        s.points.map { p ->
+                            p.copy(
+                                x = pivotX + (p.x - pivotX) * safeScale + dx,
+                                y = pivotY + (p.y - pivotY) * safeScale + dy
+                            )
+                        }
+                    } else {
+                        s.points
+                    },
+                    inkInputBatchBase64 = if (geometryChanged) null else s.inkInputBatchBase64,
+                    inkMeshBase64 = if (geometryChanged) null else s.inkMeshBase64
                 )
             } else s
         }
@@ -363,7 +370,9 @@ object LassoGeometry {
         val dupStrokes = content.strokes.filter { it.id in selection.strokeIds }.map { s ->
             s.copy(
                 id = UUID.randomUUID().toString(),
-                points = s.points.map { p -> p.copy(x = p.x + offsetX, y = p.y + offsetY) }
+                points = s.points.map { p -> p.copy(x = p.x + offsetX, y = p.y + offsetY) },
+                inkInputBatchBase64 = null,
+                inkMeshBase64 = null
             )
         }
         val dupShapes = content.shapes.filter { it.id in selection.shapeIds }.map { sh ->
@@ -414,7 +423,12 @@ object LassoGeometry {
 
     fun pasteClipboard(target: PageContent, clipboard: PageContent, offsetX: Float = 24f, offsetY: Float = 24f): Pair<PageContent, SelectionSet> {
         val pastedStrokes: List<InkStroke> = clipboard.strokes.map { s ->
-            s.copy(id = UUID.randomUUID().toString(), points = s.points.map { it.copy(x = it.x + offsetX, y = it.y + offsetY) })
+            s.copy(
+                id = UUID.randomUUID().toString(),
+                points = s.points.map { it.copy(x = it.x + offsetX, y = it.y + offsetY) },
+                inkInputBatchBase64 = null,
+                inkMeshBase64 = null
+            )
         }
         val pastedShapes: List<CanvasShape> = clipboard.shapes.map { sh ->
             sh.copy(

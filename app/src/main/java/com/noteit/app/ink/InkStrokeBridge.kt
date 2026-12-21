@@ -1,0 +1,278 @@
+package com.noteit.app.ink
+
+import android.graphics.RectF
+import android.util.Base64
+import android.util.LruCache
+import androidx.ink.brush.InputToolType
+import androidx.ink.geometry.PartitionedMesh
+import androidx.ink.storage.decode
+import androidx.ink.storage.encode
+import androidx.ink.strokes.MutableStrokeInputBatch
+import androidx.ink.strokes.Stroke
+import androidx.ink.strokes.StrokeInput
+import androidx.ink.strokes.StrokeInputBatch
+import com.noteit.app.model.InkStroke
+import com.noteit.app.model.StrokePoint
+import com.noteit.app.model.ToolType
+import kotlin.math.abs
+
+data class CachedNativeStroke(
+    val stroke: Stroke,
+    val bounds: RectF
+)
+
+/**
+ * Bridges NoteIt's serializable vector [InkStroke] model with Jetpack Ink's native [Stroke],
+ * [StrokeInputBatch], and [PartitionedMesh] objects.
+ *
+ * Uses a thread-safe LRU cache keyed by stroke identity & visual metadata so rendering and
+ * off-thread hit-testing reuse the exact same native geometry and shared [androidx.ink.brush.Brush].
+ */
+object InkStrokeBridge {
+
+    private val strokeCache = LruCache<String, CachedNativeStroke>(1500)
+
+    fun clearCache() {
+        synchronized(strokeCache) {
+            strokeCache.evictAll()
+        }
+    }
+
+    /**
+     * Converts a finished native [Stroke] into a persisted vector [InkStroke] model and
+     * pre-populates the native cache with the exact [Stroke] instance so the wet-to-dry handoff
+     * draws immediately with zero rebuild cost.
+     */
+    fun toInkStrokeModel(
+        id: String,
+        stroke: Stroke,
+        toolType: ToolType,
+        colorArgb: Long,
+        strokeWidth: Float,
+        opacity: Float,
+        pressureSensitivity: Float,
+        smoothing: Float,
+        isDarkPaper: Boolean,
+        includeEncodedMesh: Boolean = false,
+        overridePoints: List<StrokePoint>? = null,
+        baseTimestampMs: Long = System.currentTimeMillis()
+    ): InkStroke {
+        val points = overridePoints ?: extractPoints(stroke.inputs, baseTimestampMs)
+        val encodedInputs = runCatching {
+            Base64.encodeToString(stroke.inputs.encode(), Base64.NO_WRAP)
+        }.getOrNull()
+        val encodedMesh = if (includeEncodedMesh) {
+            runCatching {
+                Base64.encodeToString(stroke.shape.encode(), Base64.NO_WRAP)
+            }.getOrNull()
+        } else {
+            null
+        }
+
+        val model = InkStroke(
+            id = id,
+            toolType = toolType,
+            colorArgb = colorArgb,
+            strokeWidth = strokeWidth,
+            opacity = opacity,
+            pressureSensitivity = pressureSensitivity,
+            smoothing = smoothing,
+            points = points,
+            inkInputBatchBase64 = encodedInputs,
+            inkMeshBase64 = encodedMesh
+        )
+        val bounds = computeBounds(stroke, points)
+        synchronized(strokeCache) {
+            strokeCache.put(cacheKey(model, isDarkPaper), CachedNativeStroke(stroke, bounds))
+        }
+        return model
+    }
+
+    /**
+     * Retrieves or builds the native [Stroke] and its bounding box for rendering or geometry queries.
+     * Returns `null` if native Ink libraries are unavailable or construction fails.
+     */
+    fun getOrCreateNativeStroke(model: InkStroke, isDarkPaper: Boolean = false): CachedNativeStroke? {
+        if (!InkRuntime.isAvailable) return null
+        val key = cacheKey(model, isDarkPaper)
+        synchronized(strokeCache) {
+            strokeCache.get(key)?.let { return it }
+        }
+
+        val built = runCatching {
+            val brush = InkBrushFactory.createBrush(
+                toolType = model.toolType,
+                colorArgb = model.colorArgb,
+                strokeWidth = model.strokeWidth,
+                opacity = model.opacity,
+                pressureSensitivity = model.pressureSensitivity,
+                smoothing = model.smoothing
+            )
+            val inputs = decodeInputBatch(model.inkInputBatchBase64)
+                ?: buildInputBatchFromPoints(model.points)
+                ?: return null
+            val mesh = decodeMesh(model.inkMeshBase64)
+            val nativeStroke = if (mesh != null && mesh.getRenderGroupCount() == brush.family.coats.size) {
+                Stroke(brush, inputs, mesh)
+            } else {
+                Stroke(brush, inputs)
+            }
+            CachedNativeStroke(nativeStroke, computeBounds(nativeStroke, model.points))
+        }.getOrNull() ?: return null
+
+        synchronized(strokeCache) {
+            strokeCache.put(key, built)
+        }
+        return built
+    }
+
+    private fun cacheKey(model: InkStroke, isDarkPaper: Boolean): String {
+        val first = model.points.firstOrNull()
+        val last = model.points.lastOrNull()
+        return buildString(112) {
+            append(model.id).append('|')
+            append(model.toolType.name).append('|')
+            append(model.colorArgb).append('|')
+            append(model.strokeWidth).append('|')
+            append(model.opacity).append('|')
+            append(model.pressureSensitivity).append('|')
+            append(model.smoothing).append('|')
+            append(model.points.size).append('|')
+            if (first != null) append(first.x).append(',').append(first.y)
+            append('|')
+            if (last != null) append(last.x).append(',').append(last.y)
+            append('|')
+            append(model.inkInputBatchBase64?.hashCode() ?: 0).append('|')
+            append(model.inkMeshBase64?.hashCode() ?: 0).append('|')
+            append(if (isDarkPaper) '1' else '0')
+        }
+    }
+
+    private fun extractPoints(inputs: StrokeInputBatch, baseTimestampMs: Long): List<StrokePoint> {
+        val count = inputs.size
+        if (count == 0) return emptyList()
+        val scratch = StrokeInput()
+        val out = ArrayList<StrokePoint>(count)
+        for (i in 0 until count) {
+            inputs.populate(i, scratch)
+            val pressure = if (scratch.hasPressure) {
+                InkBrushFactory.normalizePressure(scratch.pressure)
+            } else {
+                0.5f
+            }
+            val tilt = if (scratch.hasTilt) {
+                InkBrushFactory.normalizeTiltRadians(scratch.tiltRadians)
+            } else {
+                0f
+            }
+            val orientation = if (scratch.hasOrientation) {
+                scratch.orientationRadians.takeIf { it.isFinite() } ?: 0f
+            } else {
+                0f
+            }
+            out.add(
+                StrokePoint(
+                    x = scratch.x,
+                    y = scratch.y,
+                    pressure = pressure,
+                    timestampMs = baseTimestampMs + scratch.elapsedTimeMillis,
+                    tilt = tilt,
+                    orientation = orientation
+                )
+            )
+        }
+        return out
+    }
+
+    private fun decodeInputBatch(base64: String?): StrokeInputBatch? {
+        if (base64.isNullOrBlank()) return null
+        return runCatching {
+            val bytes = Base64.decode(base64, Base64.NO_WRAP)
+            StrokeInputBatch.decode(bytes).takeIf { !it.isEmpty() }
+        }.getOrNull()
+    }
+
+    private fun decodeMesh(base64: String?): PartitionedMesh? {
+        if (base64.isNullOrBlank()) return null
+        return runCatching {
+            val bytes = Base64.decode(base64, Base64.NO_WRAP)
+            PartitionedMesh.decode(bytes)
+        }.getOrNull()
+    }
+
+    /**
+     * Converts legacy [StrokePoint] lists into a valid Jetpack Ink [MutableStrokeInputBatch],
+     * enforcing monotonic elapsed timestamps, duplicate rejection, and normalized sensor ranges.
+     */
+    fun buildInputBatchFromPoints(points: List<StrokePoint>): StrokeInputBatch? {
+        if (points.isEmpty()) return null
+        val batch = MutableStrokeInputBatch()
+        val startTs = points.first().timestampMs
+        var prevElapsed = -1L
+        var prevX = Float.NaN
+        var prevY = Float.NaN
+
+        val hasTilt = points.any { it.tilt != 0f }
+        val hasOrientation = points.any { it.orientation != 0f }
+
+        for (i in points.indices) {
+            val p = points[i]
+            if (!p.x.isFinite() || !p.y.isFinite()) continue
+            val rawElapsed = (p.timestampMs - startTs).coerceAtLeast(0L)
+            val elapsed = if (prevElapsed >= 0L) maxOf(rawElapsed, prevElapsed) else rawElapsed
+
+            // Jetpack Ink rejects identical consecutive (x, y, elapsedTimeMillis) inputs.
+            if (prevElapsed >= 0L && elapsed == prevElapsed &&
+                abs(p.x - prevX) < 0.001f && abs(p.y - prevY) < 0.001f
+            ) {
+                continue
+            }
+
+            val pressure = InkBrushFactory.normalizePressure(p.pressure)
+            val tilt = if (hasTilt) InkBrushFactory.normalizeTiltRadians(p.tilt) else StrokeInput.NO_TILT
+            val orientation = if (hasOrientation) {
+                (p.orientation.takeIf { it.isFinite() } ?: 0f).mod((Math.PI * 2.0).toFloat())
+            } else {
+                StrokeInput.NO_ORIENTATION
+            }
+
+            val added = runCatching {
+                batch.add(
+                    type = InputToolType.STYLUS,
+                    x = p.x,
+                    y = p.y,
+                    elapsedTimeMillis = elapsed,
+                    pressure = pressure,
+                    tiltRadians = tilt,
+                    orientationRadians = orientation
+                )
+            }.isSuccess
+            if (added) {
+                prevElapsed = elapsed
+                prevX = p.x
+                prevY = p.y
+            }
+        }
+        return if (batch.isEmpty()) null else batch.toImmutable()
+    }
+
+    private fun computeBounds(stroke: Stroke, fallbackPoints: List<StrokePoint>): RectF {
+        val box = stroke.shape.computeBoundingBox()
+        if (box != null) {
+            return RectF(box.xMin, box.yMin, box.xMax, box.yMax)
+        }
+        if (fallbackPoints.isEmpty()) return RectF()
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (p in fallbackPoints) {
+            if (p.x < minX) minX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.x > maxX) maxX = p.x
+            if (p.y > maxY) maxY = p.y
+        }
+        val pad = stroke.brush.size
+        return RectF(minX - pad, minY - pad, maxX + pad, maxY + pad)
+    }
+}

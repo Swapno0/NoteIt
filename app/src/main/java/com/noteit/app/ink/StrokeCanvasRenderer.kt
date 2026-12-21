@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.DashPathEffect
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
@@ -14,6 +15,9 @@ import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.LruCache
+import androidx.ink.brush.TextureBitmapStore
+import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
+import androidx.ink.strokes.Stroke
 import com.noteit.app.model.BlockType
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
@@ -51,6 +55,9 @@ object StrokeCanvasRenderer {
 
     private val imageCache = LruCache<String, Bitmap>(24)
     private val strokePathCache = LruCache<String, CachedStrokeGeometry>(600)
+    private val identityMatrix = Matrix()
+    private val multiplyXfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+    private val fallbackStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val liveFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val liveStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -59,12 +66,23 @@ object StrokeCanvasRenderer {
     }
     private val liveSegPath = Path()
 
+    // Single reused CanvasStrokeRenderer across all frames (never recreated per frame).
+    private val sharedTextureStore = TextureBitmapStore { null }
+    private val inkStrokeRenderer: CanvasStrokeRenderer? by lazy {
+        if (!InkRuntime.isAvailable) {
+            null
+        } else {
+            runCatching { CanvasStrokeRenderer.create(sharedTextureStore) }.getOrNull()
+        }
+    }
+
     fun clearImageCache() {
         imageCache.evictAll()
     }
 
     fun clearStrokeCache() {
         strokePathCache.evictAll()
+        InkStrokeBridge.clearCache()
     }
 
     /**
@@ -162,7 +180,9 @@ object StrokeCanvasRenderer {
         canvas: Canvas,
         content: PageContent,
         imageDir: File?,
-        isDarkPaper: Boolean
+        isDarkPaper: Boolean,
+        strokeToScreenMatrix: Matrix = identityMatrix,
+        viewportBounds: RectF? = null
     ) {
         // Draw images first (behind blocks, ink & annotations)
         if (imageDir != null) {
@@ -179,7 +199,7 @@ object StrokeCanvasRenderer {
         // Draw highlighters beneath regular ink so black ink stays crisp over yellow highlighter
         content.strokes.forEach { stroke ->
             if (stroke.toolType == ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper)
+                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds)
             }
         }
 
@@ -191,7 +211,7 @@ object StrokeCanvasRenderer {
         // Draw ink strokes (Fountain, Ballpoint, Brush, Pencil)
         content.strokes.forEach { stroke ->
             if (stroke.toolType != ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper)
+                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds)
             }
         }
 
@@ -369,34 +389,76 @@ object StrokeCanvasRenderer {
         )
     }
 
-    fun drawStroke(canvas: Canvas, stroke: InkStroke, isDarkPaper: Boolean) {
+    fun drawStroke(
+        canvas: Canvas,
+        stroke: InkStroke,
+        isDarkPaper: Boolean,
+        strokeToScreenMatrix: Matrix = identityMatrix,
+        viewportBounds: RectF? = null
+    ) {
+        if (stroke.points.isEmpty() && stroke.inkInputBatchBase64.isNullOrBlank()) return
+
+        val renderer = inkStrokeRenderer
+        if (renderer != null) {
+            val cached = InkStrokeBridge.getOrCreateNativeStroke(stroke, isDarkPaper)
+            if (cached != null) {
+                if (viewportBounds != null && !RectF.intersects(viewportBounds, cached.bounds)) {
+                    return
+                }
+                canvas.save()
+                try {
+                    renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                } finally {
+                    canvas.restore()
+                }
+                return
+            }
+        }
+
         if (stroke.points.isEmpty()) return
         val geom = getOrBuildStrokeGeometry(stroke, isDarkPaper)
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = geom.colorInt
-            if (geom.multiplyBlend) {
-                xfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
-            }
-            if (geom.isFilled || geom.isSingleDot) {
-                style = Paint.Style.FILL
-            } else {
-                style = Paint.Style.STROKE
-                strokeWidth = geom.strokeWidth
-                strokeCap = Paint.Cap.ROUND
-                strokeJoin = Paint.Join.ROUND
-            }
+        fallbackStrokePaint.reset()
+        fallbackStrokePaint.isAntiAlias = true
+        fallbackStrokePaint.color = geom.colorInt
+        if (geom.multiplyBlend) {
+            fallbackStrokePaint.xfermode = multiplyXfermode
+        }
+        if (geom.isFilled || geom.isSingleDot) {
+            fallbackStrokePaint.style = Paint.Style.FILL
+        } else {
+            fallbackStrokePaint.style = Paint.Style.STROKE
+            fallbackStrokePaint.strokeWidth = geom.strokeWidth
+            fallbackStrokePaint.strokeCap = Paint.Cap.ROUND
+            fallbackStrokePaint.strokeJoin = Paint.Join.ROUND
         }
 
         if (geom.isSingleDot) {
-            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, fallbackStrokePaint)
             return
         }
 
-        canvas.drawPath(geom.path, paint)
+        canvas.drawPath(geom.path, fallbackStrokePaint)
         if (geom.isFilled) {
-            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, paint)
-            canvas.drawCircle(geom.endCapX, geom.endCapY, geom.endCapRadius, paint)
+            canvas.drawCircle(geom.startCapX, geom.startCapY, geom.startCapRadius, fallbackStrokePaint)
+            canvas.drawCircle(geom.endCapX, geom.endCapY, geom.endCapRadius, fallbackStrokePaint)
+        }
+    }
+
+    /**
+     * Draws a pending native dry [Stroke] using the shared [CanvasStrokeRenderer].
+     */
+    fun drawPendingNativeStroke(
+        canvas: Canvas,
+        nativeStroke: Stroke,
+        strokeToScreenMatrix: Matrix = identityMatrix
+    ) {
+        val renderer = inkStrokeRenderer ?: return
+        canvas.save()
+        try {
+            renderer.draw(canvas, nativeStroke, strokeToScreenMatrix)
+        } finally {
+            canvas.restore()
         }
     }
 
