@@ -4,31 +4,15 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Notebook card -->
-    <path
-        android:fillColor="#FFFFFF"
-        android:pathData="M30,22 L74,22 C78.4,22 82,25.6 82,30 L82,78 C82,82.4 78.4,86 74,86 L30,86 C26.7,86 24,83.3 24,80 L24,28 C24,24.7 26.7,22 30,22 Z" />
-    <!-- Spine -->
-    <path
-        android:fillColor="#3F51B5"
-        android:pathData="M30,22 L36,22 L36,86 L30,86 C26.7,86 24,83.3 24,80 L24,28 C24,24.7 26.7,22 30,22 Z" />
-    <!-- Ruled lines -->
-    <path
-        android:strokeColor="#CBD5E1"
-        android:strokeWidth="2.5"
-        android:strokeLineCap="round"
-        android:pathData="M44,40 L72,40 M44,51 L68,51 M44,62 L62,62" />
-    <!-- Stylus nib stroke -->
-    <path
-        android:strokeColor="#4F46E5"
-        android:strokeWidth="4.2"
-        android:strokeLineCap="round"
-        android:strokeLineJoin="round"
-        android:pathData="M46,72 C53,68 58,64 64,56 C67,52 71,48 75,44" />
-    <path
-        android:fillColor="#F59E0B"
-        android:pathData="M71,36 L79,44 L59,64 L51,66 L53,58 Z" />
-    <path
-        android:fillColor="#1E293B"
-        android:pathData="M51,66 L56,64 L53,61 Z" />
+    <!-- Folded mint page with a handwritten N and an amber pencil. -->
+    <path android:fillColor="#23858F" android:pathData="M35,35Q35,29 41,29H65L75,39V72Q75,79 68,79H41Q35,79 35,73Z" />
+    <path android:fillColor="#76F1D4" android:pathData="M32,35Q32,29 38,29H60L72,41V69Q72,75 66,75H38Q32,75 32,69Z" />
+    <path android:fillColor="#229993" android:pathData="M60,29V38Q60,41 63,41H72Z" />
+    <path android:strokeColor="#10213E" android:strokeWidth="4.6" android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000"
+        android:pathData="M39,62Q43,57 46,44Q48,42 50,53Q54,75 60,46" />
+    <group android:pivotX="69" android:pivotY="60" android:rotation="36">
+        <path android:fillColor="#10213E" android:pathData="M63,49Q63,44 69,44Q75,44 75,49V70L69,79L63,70Z" />
+        <path android:fillColor="#FFB648" android:pathData="M65,49Q65,46 69,46Q73,46 73,49V68H65Z" />
+        <path android:fillColor="#FFEFCE" android:pathData="M65,68H73L69,75Z M65,51H73V54H65Z" />
+    </group>
 </vector>

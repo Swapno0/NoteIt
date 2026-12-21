@@ -1,8 +1,5 @@
 package com.noteit.app.ink
 
-import android.animation.Animator
-import android.animation.AnimatorListenerAdapter
-import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
@@ -24,7 +21,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
 import android.view.View
-import android.view.animation.DecelerateInterpolator
+import android.view.ViewConfiguration
 import android.widget.OverScroller
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
@@ -47,7 +44,6 @@ import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import java.io.File
 import java.util.UUID
-import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.hypot
 import kotlin.math.max
@@ -68,7 +64,7 @@ data class CanvasToolConfig(
     val shapeDashed: Boolean = false,
     val autoShapeSnapEnabled: Boolean = true,
     val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
-    val pageScrollDirection: PageScrollDirection = PageScrollDirection.HORIZONTAL,
+    val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
     val motionPredictionEnabled: Boolean = true,
     val twoFingerUndoEnabled: Boolean = true,
     val threeFingerRedoEnabled: Boolean = true
@@ -142,32 +138,19 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val inverseMatrix = Matrix()
     private val drawMatrix = Matrix()
 
-    // Finger-swipe continuous page scrolling state
+    // panX / panY are the active sheet's origin in viewport pixels.
     private var currentPageIndex = 0
-    private var totalPageCount = 1
-    private var prevPagePreview: PagePreviewData? = null
-    private var nextPagePreview: PagePreviewData? = null
-    private var pageScrollAnimator: ValueAnimator? = null
+    private var pageAt: (Int) -> PagePreviewData? = { null }
+    private val horizontal get() = toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL
+    private val gap = 12f * resources.displayMetrics.density
     private var velocityTracker: VelocityTracker? = null
-    private var awaitingSwipedPageIndex: Int? = null
     private val panFlingScroller = OverScroller(context)
-    private val awaitingTimeoutRunnable = Runnable {
-        awaitingSwipedPageIndex = null
-        swipeOffsetX = 0f
-        swipeOffsetY = 0f
-        invalidate()
-    }
-    private val ghostTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(145, 100, 116, 139)
-        textSize = 34f
-        textAlign = Paint.Align.CENTER
-    }
+    private val viewConfig = ViewConfiguration.get(context)
+    private var lastFlingX = 0
+    private var lastFlingY = 0
     private var isFingerSwipingPage = false
     private var swipeStartX = 0f
     private var swipeStartY = 0f
-    private var swipeStartTimeMs = 0L
-    private var swipeOffsetX = 0f
-    private var swipeOffsetY = 0f
     private var fingerMovedSignificantly = false
     private var lastPanFocusX = 0f
     private var lastPanFocusY = 0f
@@ -191,8 +174,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var maxPointersInGesture = 0
     private var gestureDownTime = 0L
     private var gestureMovedSignificantly = false
-    private var multiSwipeStartX = 0f
-    private var multiSwipeStartY = 0f
     private var lastEraserPoint: Pair<Float, Float>? = null
     private var pendingEraseSnapshot: PageContent? = null
 
@@ -233,10 +214,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onToggleBlockTab: ((blockId: String, tabIndex: Int) -> Unit)? = null
     var onToggleBlockExpand: ((blockId: String) -> Unit)? = null
     var onReferenceLinkClicked: ((notebookId: String, pageIndex: Int) -> Unit)? = null
-    var onSwipeNextPage: (() -> Unit)? = null
-    var onSwipePrevPage: (() -> Unit)? = null
+    var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
 
-    // Reusable paints
     private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(42, 15, 23, 42)
         style = Paint.Style.FILL
@@ -348,6 +327,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     fun setToolConfig(config: CanvasToolConfig) {
         val clearSel = config.toolType != ToolType.LASSO && toolConfig.toolType == ToolType.LASSO
+        if (toolConfig.pageScrollDirection != config.pageScrollDirection) resetZoom()
         toolConfig = config
         if (clearSel && !activeSelection.isEmpty) {
             activeSelection = SelectionSet()
@@ -367,48 +347,129 @@ class HandwritingCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
-    fun setPageNavigationState(
-        pageIndex: Int,
-        totalPages: Int,
-        prevPreview: PagePreviewData?,
-        nextPreview: PagePreviewData?
-    ) {
-        if (pageIndex != currentPageIndex) {
-            snapHandler.removeCallbacks(awaitingTimeoutRunnable)
-            awaitingSwipedPageIndex = null
-            pageScrollAnimator?.cancel()
-            pageScrollAnimator = null
-            swipeOffsetX = 0f
-            swipeOffsetY = 0f
-            cacheDirty = true
-        }
-        currentPageIndex = pageIndex
-        totalPageCount = totalPages.coerceAtLeast(1)
-        prevPagePreview = prevPreview
-        nextPagePreview = nextPreview
+    fun setPages(index: Int, lookup: (Int) -> PagePreviewData?, images: File?) {
+        pageAt = lookup
+        val sheet = lookup(index) ?: return
+        val jumped = index != currentPageIndex
+        currentPageIndex = index
+        configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
+        if (jumped) resetZoom()
     }
 
-    private fun pageGapScreenPx(): Float = 28f * resources.displayMetrics.density
-    private fun pageStrideX(): Float = pageWidth * baseFitScale * viewScale + pageGapScreenPx()
-    private fun pageStrideY(): Float = pageHeight * baseFitScale * viewScale + pageGapScreenPx()
+    private fun fitScale(w: Float, h: Float): Float =
+        min((width - 48f).coerceAtLeast(100f) / w, (height - 48f).coerceAtLeast(100f) / h)
+
+    private fun currentBounds(): RectF {
+        val scale = baseFitScale * viewScale
+        return RectF(panX, panY, panX + pageWidth * scale, panY + pageHeight * scale)
+    }
+
+    // Use the same geometry for drawing, hit testing and changing the active sheet.
+    private fun neighborBounds(from: RectF, sheet: PagePreviewData, step: Int): RectF {
+        val scale = fitScale(sheet.widthPt, sheet.heightPt) * viewScale
+        val w = sheet.widthPt * scale
+        val h = sheet.heightPt * scale
+        val x = when {
+            !horizontal -> from.centerX() - w / 2
+            step > 0 -> from.right + gap
+            else -> from.left - gap - w
+        }
+        val y = when {
+            horizontal -> from.centerY() - h / 2
+            step > 0 -> from.bottom + gap
+            else -> from.top - gap - h
+        }
+        return RectF(x, y, x + w, y + h)
+    }
+
+    private inline fun visitNeighbors(visit: (Int, PagePreviewData, RectF) -> Unit) {
+        for (step in -1..1 step 2) {
+            var bounds = currentBounds()
+            var index = currentPageIndex
+            while (true) {
+                val start = if (horizontal) bounds.left else bounds.top
+                val end = if (horizontal) bounds.right else bounds.bottom
+                if (step < 0 && start <= gap) break
+                if (step > 0 && end + gap >= (if (horizontal) width else height)) break
+                index += step
+                val sheet = pageAt(index) ?: break
+                bounds = neighborBounds(bounds, sheet, step)
+                visit(index, sheet, bounds)
+            }
+        }
+    }
+
+    private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF) {
+        currentPageIndex = index
+        val zoom = viewScale
+        configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, imageDir)
+        viewScale = zoom
+        panX = bounds.left
+        panY = bounds.top
+        pageContent = sheet.content
+        activeSelection = SelectionSet()
+        selectedBlockId = null
+        laserTrail.clear()
+        cacheDirty = true
+        onFocusPage(index, pageContent)
+        invalidate()
+    }
+
+    private fun focusAt(x: Float, y: Float): Boolean {
+        if (currentBounds().contains(x, y)) return true
+        visitNeighbors { index, sheet, bounds ->
+            if (bounds.contains(x, y)) {
+                focusSheet(index, sheet, bounds)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun moveViewport(dx: Float, dy: Float) {
+        if (horizontal || viewScale > 1f) panX += dx
+        if (!horizontal || viewScale > 1f) panY += dy
+        // Rebase after crossing a seam, retaining all fractional movement and fling velocity.
+        val center = (if (horizontal) width else height) / 2f
+        while (true) {
+            val bounds = currentBounds()
+            val start = if (horizontal) bounds.left else bounds.top
+            val end = if (horizontal) bounds.right else bounds.bottom
+            val step = when {
+                start > center + gap / 2 -> -1
+                end < center - gap / 2 -> 1
+                else -> break
+            }
+            val index = currentPageIndex + step
+            val sheet = pageAt(index) ?: break
+            focusSheet(index, sheet, neighborBounds(bounds, sheet, step))
+        }
+        val bounds = currentBounds()
+        val marginX = min(24f, (width - bounds.width()) / 2f).coerceAtLeast(0f)
+        val marginY = min(24f, (height - bounds.height()) / 2f).coerceAtLeast(0f)
+        val centerX = (width - bounds.width()) / 2f
+        val centerY = (height - bounds.height()) / 2f
+        if (!horizontal || currentPageIndex == 0) panX = min(panX, max(centerX, marginX))
+        if (horizontal || currentPageIndex == 0) panY = min(panY, max(centerY, marginY))
+        if (!horizontal || pageAt(currentPageIndex + 1) == null) panX = max(panX, min(centerX, 2 * centerX - marginX))
+        if (horizontal || pageAt(currentPageIndex + 1) == null) panY = max(panY, min(centerY, 2 * centerY - marginY))
+        invalidate()
+    }
 
     override fun computeScroll() {
         if (panFlingScroller.computeScrollOffset()) {
-            panX = panFlingScroller.currX.toFloat()
-            panY = panFlingScroller.currY.toFloat()
+            val x = panFlingScroller.currX
+            val y = panFlingScroller.currY
+            moveViewport((x - lastFlingX).toFloat(), (y - lastFlingY).toFloat())
+            lastFlingX = x
+            lastFlingY = y
             postInvalidateOnAnimation()
         }
     }
 
     fun resetZoom() {
-        pageScrollAnimator?.cancel()
-        pageScrollAnimator = null
         panFlingScroller.forceFinished(true)
-        awaitingSwipedPageIndex = null
-        snapHandler.removeCallbacks(awaitingTimeoutRunnable)
         recomputeFitTransform(resetZoom = true)
-        swipeOffsetX = 0f
-        swipeOffsetY = 0f
         onZoomChanged?.invoke(100)
         invalidate()
     }
@@ -416,7 +477,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0 && h > 0) {
-            recomputeFitTransform(resetZoom = oldw == 0 || oldh == 0)
+            recomputeFitTransform(resetZoom = true)
             cacheDirty = true
         }
     }
@@ -457,10 +518,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun recomputeFitTransform(resetZoom: Boolean) {
         if (width <= 0 || height <= 0) return
-        val margin = 24f
-        val availW = (width - margin * 2f).coerceAtLeast(100f)
-        val availH = (height - margin * 2f).coerceAtLeast(100f)
-        baseFitScale = min(availW / pageWidth, availH / pageHeight)
+        baseFitScale = fitScale(pageWidth, pageHeight)
         if (resetZoom) {
             viewScale = 1f
             val drawnW = pageWidth * baseFitScale
@@ -474,7 +532,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val totalScale = baseFitScale * viewScale
         drawMatrix.reset()
         drawMatrix.postScale(totalScale, totalScale)
-        drawMatrix.postTranslate(panX + swipeOffsetX, panY + swipeOffsetY)
+        drawMatrix.postTranslate(panX, panY)
         drawMatrix.invert(inverseMatrix)
     }
 
@@ -514,6 +572,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        visitNeighbors { _, sheet, bounds -> drawAdjacentPageSheet(canvas, sheet, bounds) }
         updateMatrices()
         val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
 
@@ -527,6 +586,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             12f,
             pageShadowPaint
         )
+
+        canvas.clipRect(0f, 0f, pageWidth, pageHeight)
 
         // Draw committed page as pure vectors (GPU RenderNode display list on API 29+, direct vector fallback on API 26-28)
         val node = pageRenderNode
@@ -579,23 +640,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         // Draw crisp page border
         canvas.drawRect(0f, 0f, pageWidth, pageHeight, pageBorderPaint)
-
-        // Draw adjacent scrolling page preview right alongside/below when finger-scrolling
-        val scrollOffset = if (toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL) swipeOffsetX else swipeOffsetY
-        if (abs(scrollOffset) > 0.5f) {
-            val stridePageUnits = (if (toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL) pageWidth else pageHeight) +
-                (pageGapScreenPx() / (baseFitScale * viewScale).coerceAtLeast(0.01f))
-            val isHorizontal = toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL
-            if (scrollOffset > 0.5f && currentPageIndex > 0) {
-                val dx = if (isHorizontal) -stridePageUnits else 0f
-                val dy = if (isHorizontal) 0f else -stridePageUnits
-                drawAdjacentPageSheet(canvas, dx, dy, prevPagePreview, isNewPageGhost = false)
-            } else if (scrollOffset < -0.5f) {
-                val dx = if (isHorizontal) stridePageUnits else 0f
-                val dy = if (isHorizontal) 0f else stridePageUnits
-                drawAdjacentPageSheet(canvas, dx, dy, nextPagePreview, isNewPageGhost = currentPageIndex >= totalPageCount - 1)
-            }
-        }
 
         // Active Shape tool preview
         if (toolConfig.toolType == ToolType.SHAPE && activeShapeStart != null && activeShapeEnd != null) {
@@ -690,34 +734,22 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.restore()
     }
 
-    private fun drawAdjacentPageSheet(
-        canvas: Canvas,
-        offsetX: Float,
-        offsetY: Float,
-        preview: PagePreviewData?,
-        isNewPageGhost: Boolean
-    ) {
-        val w = preview?.widthPt ?: pageWidth
-        val h = preview?.heightPt ?: pageHeight
+    private fun drawAdjacentPageSheet(canvas: Canvas, sheet: PagePreviewData, bounds: RectF) {
+        val w = sheet.widthPt
+        val h = sheet.heightPt
         canvas.save()
-        canvas.translate(offsetX, offsetY)
+        canvas.translate(bounds.left, bounds.top)
+        canvas.scale(bounds.width() / w, bounds.height() / h)
         canvas.drawRoundRect(RectF(6f, 10f, w + 10f, h + 14f), 12f, 12f, pageShadowPaint)
-        if (isNewPageGhost && preview == null) {
-            PageTemplateRenderer.drawTemplate(canvas, w, h, paperTemplate, paperColorHex)
-            canvas.drawText("+ New Page", w * 0.5f, h * 0.5f, ghostTextPaint)
-        } else if (preview != null) {
-            val pdf = preview.pdfBitmap
-            if (pdf != null && !pdf.isRecycled) {
-                canvas.drawColor(Color.WHITE)
-                canvas.drawBitmap(pdf, null, RectF(0f, 0f, w, h), pdfBitmapPaint)
-            } else {
-                PageTemplateRenderer.drawTemplate(canvas, w, h, preview.template, preview.paperColorHex)
-            }
-            val isDark = pdf == null && PaperColorPalette.isDarkPaper(preview.paperColorHex)
-            StrokeCanvasRenderer.renderPageContent(canvas, preview.content, imageDir, isDark)
+        canvas.clipRect(0f, 0f, w, h)
+        val pdf = sheet.pdfBitmap
+        if (pdf != null && !pdf.isRecycled) {
+            canvas.drawBitmap(pdf, null, RectF(0f, 0f, w, h), pdfBitmapPaint)
         } else {
-            PageTemplateRenderer.drawTemplate(canvas, w, h, paperTemplate, paperColorHex)
+            PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
         }
+        val isDark = pdf == null && PaperColorPalette.isDarkPaper(sheet.paperColorHex)
+        StrokeCanvasRenderer.renderPageContent(canvas, sheet.content, imageDir, isDark)
         canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
         canvas.restore()
     }
@@ -749,6 +781,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         // Immediately claim touch stream & enable unbuffered low-latency dispatch on first contact!
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            panFlingScroller.forceFinished(true)
             parent?.requestDisallowInterceptTouchEvent(true)
             runCatching { requestUnbufferedDispatch(event) }
         }
@@ -762,11 +795,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
             if (stylusAction == MotionEvent.ACTION_DOWN) {
                 // Cancel any accidental palm/finger swipe or block drag when S-Pen touches down
-                if (isFingerSwipingPage) {
-                    isFingerSwipingPage = false
-                    swipeOffsetX = 0f
-                    swipeOffsetY = 0f
-                }
+                isFingerSwipingPage = false
+                val onPage = focusAt(event.getX(stylusIndex), event.getY(stylusIndex))
+                if (!onPage && toolConfig.toolType != ToolType.HAND) return true
                 if (fingerControllingBlock) {
                     fingerControllingBlock = false
                     isDraggingBlock = false
@@ -816,7 +847,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (isPalmSized) return true // Ignore resting palm immediately
 
         val allowFingerDrawing = toolConfig.palmRejectionMode == PalmRejectionMode.OFF
-        if (!allowFingerDrawing || toolConfig.toolType == ToolType.HAND) {
+        val navigate = !allowFingerDrawing || toolConfig.toolType == ToolType.HAND
+        if (action == MotionEvent.ACTION_DOWN) {
+            val onPage = focusAt(event.x, event.y)
+            if (!navigate && !onPage) return true
+        }
+        if (navigate) {
             val (px, py) = screenToPage(event.x, event.y)
             if (action == MotionEvent.ACTION_DOWN) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
@@ -835,6 +871,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         // Finger drawing mode (PalmRejectionMode.OFF)
+        if (action != MotionEvent.ACTION_DOWN && livePointerId == -1) return true
         if (action == MotionEvent.ACTION_DOWN) {
             latchedGestureTool = toolConfig.toolType
             livePointerId = event.getPointerId(0)
@@ -884,22 +921,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun handleMultiTouch(event: MotionEvent) {
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !isMultiTouchGesture) {
             cancelActiveStroke()
-            pageScrollAnimator?.cancel()
-            pageScrollAnimator = null
             panFlingScroller.forceFinished(true)
             velocityTracker?.recycle()
             velocityTracker = null
             isFingerSwipingPage = false
-            swipeOffsetX = 0f
-            swipeOffsetY = 0f
             isMultiTouchGesture = true
             gestureDownTime = SystemClock.uptimeMillis()
             gestureMovedSignificantly = false
             maxPointersInGesture = event.pointerCount
             lastPanFocusX = focusX(event)
             lastPanFocusY = focusY(event)
-            multiSwipeStartX = lastPanFocusX
-            multiSwipeStartY = lastPanFocusY
         } else if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
             maxPointersInGesture = max(maxPointersInGesture, event.pointerCount)
             lastPanFocusX = focusX(event)
@@ -916,10 +947,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             if (hypot(dx, dy) > 6f) {
                 gestureMovedSignificantly = true
             }
-            if (viewScale > 1.05f) {
-                panX += dx
-                panY += dy
-            }
+            if (scaleDetector.isInProgress) gestureMovedSignificantly = true
+            moveViewport(dx, dy)
             lastPanFocusX = fx
             lastPanFocusY = fy
             invalidate()
@@ -927,16 +956,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
             val duration = SystemClock.uptimeMillis() - gestureDownTime
-            val totalDx = lastPanFocusX - multiSwipeStartX
-            val totalDy = lastPanFocusY - multiSwipeStartY
             if (!gestureMovedSignificantly && duration < 280L) {
                 if (maxPointersInGesture == 2 && toolConfig.twoFingerUndoEnabled) {
                     onTwoFingerUndo?.invoke()
                 } else if (maxPointersInGesture >= 3 && toolConfig.threeFingerRedoEnabled) {
                     onThreeFingerRedo?.invoke()
                 }
-            } else if (viewScale <= 1.08f && maxPointersInGesture == 2 && !scaleDetector.isInProgress) {
-                maybeTriggerPageSwipe(totalDx, totalDy, duration)
             }
             isMultiTouchGesture = false
             maxPointersInGesture = 0
@@ -947,11 +972,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun handleFingerNavigation(event: MotionEvent, px: Float, py: Float) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                pageScrollAnimator?.cancel()
-                pageScrollAnimator = null
                 panFlingScroller.forceFinished(true)
-                awaitingSwipedPageIndex = null
-                snapHandler.removeCallbacks(awaitingTimeoutRunnable)
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
 
@@ -959,11 +980,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 swipeStartY = event.y
                 lastPanFocusX = event.x
                 lastPanFocusY = event.y
-                swipeStartTimeMs = SystemClock.uptimeMillis()
                 fingerMovedSignificantly = false
                 isFingerSwipingPage = true
-                swipeOffsetX = 0f
-                swipeOffsetY = 0f
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!isFingerSwipingPage) return
@@ -974,22 +992,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     fingerMovedSignificantly = true
                 }
 
-                if (viewScale > 1.08f) {
-                    // When zoomed in, pan freely around the page
-                    panX += event.x - lastPanFocusX
-                    panY += event.y - lastPanFocusY
-                } else {
-                    // 1:1 continuous scroll tracking along the chosen direction
-                    when (toolConfig.pageScrollDirection) {
-                        PageScrollDirection.HORIZONTAL -> {
-                            swipeOffsetX = if (currentPageIndex == 0 && totalDx > 0f) totalDx * 0.30f else totalDx
-                            swipeOffsetY = 0f
-                        }
-                        PageScrollDirection.VERTICAL -> {
-                            swipeOffsetY = if (currentPageIndex == 0 && totalDy > 0f) totalDy * 0.30f else totalDy
-                            swipeOffsetX = 0f
-                        }
-                    }
+                if (fingerMovedSignificantly) {
+                    moveViewport(event.x - lastPanFocusX, event.y - lastPanFocusY)
                 }
                 lastPanFocusX = event.x
                 lastPanFocusY = event.y
@@ -997,7 +1001,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
-                velocityTracker?.computeCurrentVelocity(1000)
+                velocityTracker?.computeCurrentVelocity(1000, viewConfig.scaledMaximumFlingVelocity.toFloat())
                 val vx = velocityTracker?.xVelocity ?: 0f
                 val vy = velocityTracker?.yVelocity ?: 0f
                 velocityTracker?.recycle()
@@ -1007,8 +1011,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 isFingerSwipingPage = false
 
                 if (!fingerMovedSignificantly) {
-                    swipeOffsetX = 0f
-                    swipeOffsetY = 0f
                     // Tap on empty canvas clears selected Notion block outline
                     val hit = LassoGeometry.hitTestBlock(pageContent.blocks, px, py)
                     if (hit != null) {
@@ -1027,120 +1029,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         onBlockSelected?.invoke(null)
                     }
                     invalidate()
-                } else if (wasSwiping && viewScale > 1.08f) {
+                } else if (wasSwiping && hypot(vx, vy) >= viewConfig.scaledMinimumFlingVelocity) {
+                    lastFlingX = 0
+                    lastFlingY = 0
                     panFlingScroller.fling(
-                        panX.toInt(), panY.toInt(),
-                        vx.toInt(), vy.toInt(),
-                        -12000, 12000,
-                        -12000, 12000
+                        0, 0, vx.toInt(), vy.toInt(),
+                        Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE
                     )
                     postInvalidateOnAnimation()
-                } else if (wasSwiping) {
-                    settlePageScroll(vx, vy)
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
                 velocityTracker?.recycle()
                 velocityTracker = null
                 isFingerSwipingPage = false
-                animateSwipeOffsetTo(0f, onComplete = null)
-            }
-        }
-    }
-
-    private fun settlePageScroll(vx: Float, vy: Float) {
-        val isHorizontal = toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL
-        val offset = if (isHorizontal) swipeOffsetX else swipeOffsetY
-        val velocity = if (isHorizontal) vx else vy
-        val stride = if (isHorizontal) pageStrideX() else pageStrideY()
-        val density = resources.displayMetrics.density
-        val distThreshold = stride * 0.22f
-        val flingMinPx = 18f * density
-        val flingVelThreshold = 650f
-
-        val goNext = (offset <= -distThreshold) || (velocity <= -flingVelThreshold && offset <= -flingMinPx)
-        val goPrev = currentPageIndex > 0 && ((offset >= distThreshold) || (velocity >= flingVelThreshold && offset >= flingMinPx))
-
-        when {
-            goNext -> animateSwipeOffsetTo(-stride) {
-                awaitingSwipedPageIndex = currentPageIndex + 1
-                snapHandler.removeCallbacks(awaitingTimeoutRunnable)
-                snapHandler.postDelayed(awaitingTimeoutRunnable, 400L)
-                onSwipeNextPage?.invoke()
-            }
-            goPrev -> animateSwipeOffsetTo(stride) {
-                awaitingSwipedPageIndex = currentPageIndex - 1
-                snapHandler.removeCallbacks(awaitingTimeoutRunnable)
-                snapHandler.postDelayed(awaitingTimeoutRunnable, 400L)
-                onSwipePrevPage?.invoke()
-            }
-            else -> animateSwipeOffsetTo(0f, onComplete = null)
-        }
-    }
-
-    private fun animateSwipeOffsetTo(target: Float, onComplete: (() -> Unit)?) {
-        val isHorizontal = toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL
-        val start = if (isHorizontal) swipeOffsetX else swipeOffsetY
-        if (abs(target - start) < 1f) {
-            if (isHorizontal) swipeOffsetX = target else swipeOffsetY = target
-            invalidate()
-            onComplete?.invoke()
-            return
-        }
-        val stride = (if (isHorizontal) pageStrideX() else pageStrideY()).coerceAtLeast(1f)
-        val durationMs = ((abs(target - start) / stride) * 280f).toLong().coerceIn(140L, 280L)
-        pageScrollAnimator?.cancel()
-        var cancelled = false
-        val anim = ValueAnimator.ofFloat(start, target).apply {
-            duration = durationMs
-            interpolator = DecelerateInterpolator(1.8f)
-            addUpdateListener { va ->
-                val v = va.animatedValue as Float
-                if (isHorizontal) {
-                    swipeOffsetX = v
-                    swipeOffsetY = 0f
-                } else {
-                    swipeOffsetY = v
-                    swipeOffsetX = 0f
-                }
-                invalidate()
-            }
-            addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationCancel(animation: Animator) {
-                    cancelled = true
-                }
-                override fun onAnimationEnd(animation: Animator) {
-                    if (pageScrollAnimator === this@apply) {
-                        pageScrollAnimator = null
-                    }
-                    if (!cancelled) {
-                        onComplete?.invoke()
-                    }
-                }
-            })
-        }
-        pageScrollAnimator = anim
-        anim.start()
-    }
-
-    private fun maybeTriggerPageSwipe(totalDx: Float, totalDy: Float, durationMs: Long) {
-        val density = resources.displayMetrics.density
-        val minDistancePx = 76f * density
-        val fastFlickPx = 42f * density
-        val isFast = durationMs < 260L
-
-        when (toolConfig.pageScrollDirection) {
-            PageScrollDirection.HORIZONTAL -> {
-                val dominant = abs(totalDx) > abs(totalDy) * 1.15f
-                if (dominant && (abs(totalDx) >= minDistancePx || (isFast && abs(totalDx) >= fastFlickPx))) {
-                    if (totalDx < 0f) onSwipeNextPage?.invoke() else onSwipePrevPage?.invoke()
-                }
-            }
-            PageScrollDirection.VERTICAL -> {
-                val dominant = abs(totalDy) > abs(totalDx) * 1.15f
-                if (dominant && (abs(totalDy) >= minDistancePx || (isFast && abs(totalDy) >= fastFlickPx))) {
-                    if (totalDy < 0f) onSwipeNextPage?.invoke() else onSwipePrevPage?.invoke()
-                }
             }
         }
     }
@@ -1725,9 +1627,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         snapHandler.removeCallbacks(snapRunnable)
-        snapHandler.removeCallbacks(awaitingTimeoutRunnable)
-        pageScrollAnimator?.cancel()
-        pageScrollAnimator = null
         velocityTracker?.recycle()
         velocityTracker = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -1740,11 +1639,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
 @Composable
 fun HandwritingCanvas(
     modifier: Modifier = Modifier,
-    pageWidth: Float,
-    pageHeight: Float,
-    template: PaperTemplate,
-    paperColorHex: String,
-    pdfBitmap: Bitmap?,
+    pageAt: (Int) -> PagePreviewData?,
+    onFocusPage: (Int, PageContent) -> Unit,
     imageDir: File?,
     content: PageContent,
     contentVersion: Long,
@@ -1753,9 +1649,6 @@ fun HandwritingCanvas(
     selectedBlockId: String? = null,
     resetZoomTrigger: Int = 0,
     currentPageIndex: Int = 0,
-    totalPageCount: Int = 1,
-    prevPagePreview: PagePreviewData? = null,
-    nextPagePreview: PagePreviewData? = null,
     onContentMutated: (previous: PageContent, updated: PageContent) -> Unit,
     onSelectionChanged: (SelectionSet) -> Unit,
     onRequestTextInput: (pageX: Float, pageY: Float, existing: CanvasTextBox?) -> Unit,
@@ -1767,8 +1660,6 @@ fun HandwritingCanvas(
     onToggleBlockTab: (blockId: String, tabIndex: Int) -> Unit = { _, _ -> },
     onToggleBlockExpand: (blockId: String) -> Unit = {},
     onReferenceLinkClicked: (notebookId: String, pageIndex: Int) -> Unit = { _, _ -> },
-    onSwipeNextPage: () -> Unit = {},
-    onSwipePrevPage: () -> Unit = {}
 ) {
     AndroidView(
         modifier = modifier,
@@ -1778,12 +1669,12 @@ fun HandwritingCanvas(
             }
         },
         update = { view ->
-            view.configurePage(pageWidth, pageHeight, template, paperColorHex, pdfBitmap, imageDir)
+            view.onFocusPage = onFocusPage
+            view.setPages(currentPageIndex, pageAt, imageDir)
             view.setToolConfig(toolConfig)
             view.setContent(content, contentVersion)
             view.setSelection(selection)
             view.setSelectedBlockId(selectedBlockId)
-            view.setPageNavigationState(currentPageIndex, totalPageCount, prevPagePreview, nextPagePreview)
             view.onContentMutated = onContentMutated
             view.onSelectionChanged = onSelectionChanged
             view.onRequestTextInput = onRequestTextInput
@@ -1795,8 +1686,6 @@ fun HandwritingCanvas(
             view.onToggleBlockTab = onToggleBlockTab
             view.onToggleBlockExpand = onToggleBlockExpand
             view.onReferenceLinkClicked = onReferenceLinkClicked
-            view.onSwipeNextPage = onSwipeNextPage
-            view.onSwipePrevPage = onSwipePrevPage
             if (view.tag != resetZoomTrigger) {
                 view.tag = resetZoomTrigger
                 view.resetZoom()

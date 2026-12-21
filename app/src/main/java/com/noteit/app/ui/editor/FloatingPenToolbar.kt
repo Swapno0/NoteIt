@@ -72,7 +72,7 @@ fun FloatingPenToolbar(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
         shadowElevation = if (isFloating) 8.dp else 2.dp,
         tonalElevation = 2.dp,
@@ -243,7 +243,7 @@ private fun DragHandle(onDragDelta: (Float, Float) -> Unit) {
     Box(
         modifier = Modifier
             .size(28.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .clip(MaterialTheme.shapes.small)
             .pointerInput(Unit) {
                 detectDragGestures { change, dragAmount ->
                     change.consume()
@@ -272,7 +272,7 @@ private fun ToolbarIconButton(
     Box(
         modifier = Modifier
             .size(38.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.small)
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center

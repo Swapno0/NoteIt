@@ -18,7 +18,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
@@ -63,7 +62,7 @@ fun PageOverviewDialog(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .heightIn(max = 640.dp),
-            shape = RoundedCornerShape(22.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 4.dp
         ) {
@@ -105,12 +104,12 @@ fun PageOverviewDialog(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(0.74f)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(MaterialTheme.shapes.small)
                                     .background(paperColor)
                                     .border(
                                         width = if (isCurrent) 3.dp else 1.dp,
                                         color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                                        shape = RoundedCornerShape(10.dp)
+                                        shape = MaterialTheme.shapes.small
                                     )
                                     .clickable {
                                         onSelectPage(idx)

@@ -19,7 +19,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -117,7 +116,7 @@ fun InsertBlockAndTemplateDialog(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
                 .heightIn(max = 680.dp),
-            shape = RoundedCornerShape(22.dp),
+            shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 4.dp
         ) {
@@ -184,7 +183,7 @@ fun InsertBlockAndTemplateDialog(
                             ) {
                                 pair.forEach { opt ->
                                     Surface(
-                                        shape = RoundedCornerShape(14.dp),
+                                        shape = MaterialTheme.shapes.medium,
                                         color = Color(selectedColor.lightBgArgb),
                                         border = androidx.compose.foundation.BorderStroke(
                                             1.dp,
@@ -204,7 +203,7 @@ fun InsertBlockAndTemplateDialog(
                                             Box(
                                                 modifier = Modifier
                                                     .size(34.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .clip(MaterialTheme.shapes.small)
                                                     .background(Color(selectedColor.accentArgb).copy(alpha = 0.16f)),
                                                 contentAlignment = Alignment.Center
                                             ) {
@@ -250,7 +249,7 @@ fun InsertBlockAndTemplateDialog(
                     ) {
                         NotionPageTemplate.entries.forEach { template ->
                             Surface(
-                                shape = RoundedCornerShape(16.dp),
+                                shape = MaterialTheme.shapes.large,
                                 color = parseHexColor(template.paperColorHex),
                                 border = androidx.compose.foundation.BorderStroke(
                                     1.dp,
@@ -419,7 +418,7 @@ fun BlockEditorDialog(
                         }
                         tabs.forEachIndexed { idx, tab ->
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 color = MaterialTheme.colorScheme.surfaceVariant,
                                 modifier = Modifier.fillMaxWidth()
                             ) {
@@ -498,7 +497,7 @@ fun BlockEditorDialog(
                         }
                         columns.forEachIndexed { idx, col ->
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = MaterialTheme.shapes.medium,
                                 color = Color(col.color.lightBgArgb),
                                 border = androidx.compose.foundation.BorderStroke(1.dp, Color(col.color.borderArgb)),
                                 modifier = Modifier.fillMaxWidth()

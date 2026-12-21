@@ -1,6 +1,5 @@
 package com.noteit.app.ui.editor
 
-import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -11,7 +10,6 @@ import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.LassoGeometry
-import com.noteit.app.ink.PagePreviewData
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
@@ -37,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
@@ -49,9 +48,6 @@ data class EditorUiState(
     val currentPageIndex: Int = 0,
     val currentContent: PageContent = PageContent(),
     val contentVersion: Long = 0L,
-    val currentPdfBitmap: Bitmap? = null,
-    val prevPagePreview: PagePreviewData? = null,
-    val nextPagePreview: PagePreviewData? = null,
     val toolConfig: CanvasToolConfig = CanvasToolConfig(),
     val activeSelection: SelectionSet = SelectionSet(),
     val selectedBlockId: String? = null,
@@ -132,6 +128,15 @@ class EditorViewModel(
             }.collect { (pages, syncedMap) ->
                 latestSyncedBlocks = syncedMap
                 val cur = _state.value
+                // Discard stale cached ink when another pane edits a neighboring page.
+                pages.forEachIndexed { index, page ->
+                    val before = cur.pages.getOrNull(index)
+                    if (before?.id == page.id && before.contentJson != page.contentJson &&
+                        page.id !in dirtyPageIds && page.contentJson != lastSavedJsonByPage[page.id]
+                    ) {
+                        pageContentCache.remove(page.id)
+                    }
+                }
                 val safeIdx = cur.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 val page = pages.getOrNull(safeIdx)
                 val isNewPage = page?.id != cur.pages.getOrNull(cur.currentPageIndex)?.id
@@ -160,15 +165,9 @@ class EditorViewModel(
                     currentPageIndex = safeIdx,
                     currentContent = if (contentChanged) mergedContent else cur.currentContent,
                     contentVersion = nextVersion,
-                    prevPagePreview = pages.getOrNull(safeIdx - 1)?.let { buildPagePreview(it, syncedMap) },
-                    nextPagePreview = pages.getOrNull(safeIdx + 1)?.let { buildPagePreview(it, syncedMap) },
                     canUndo = page?.let { undoManager(it.id).canUndo } ?: false,
                     canRedo = page?.let { undoManager(it.id).canRedo } ?: false
                 )
-                if (isNewPage && page != null) {
-                    loadPdfBitmapForPage(page)
-                    loadAdjacentPdfBitmaps(pages, safeIdx, syncedMap)
-                }
             }
         }
     }
@@ -179,111 +178,41 @@ class EditorViewModel(
 
     private fun currentPage(): PageEntity? = _state.value.pages.getOrNull(_state.value.currentPageIndex)
 
-    private fun loadPdfBitmapForPage(page: PageEntity) {
-        val nb = _state.value.notebook
-        val pdfFileName = nb?.pdfFileName
-        val pdfIdx = page.pdfPageIndex
-        if (pdfFileName == null || pdfIdx == null) {
-            _state.value = _state.value.copy(currentPdfBitmap = null)
-            return
-        }
-        viewModelScope.launch {
-            val bmp = container.pdfPageCache.renderPage(repo.pdfFile(pdfFileName), pdfIdx, targetWidthPx = 2000)
-            if (currentPage()?.id == page.id) {
-                _state.value = _state.value.copy(currentPdfBitmap = bmp)
-            }
-        }
-    }
-
-    private fun buildPagePreview(
-        page: PageEntity,
-        syncedMap: Map<String, SyncedBlockPayload>,
-        pdfBitmap: Bitmap? = null
-    ): PagePreviewData {
+    fun pageContent(page: PageEntity): PageContent {
         val raw = pageContentCache[page.id] ?: PageContentSerializer.decode(page.contentJson)
-        val merged = SyncedBlockMerger.mergeIntoPage(raw, syncedMap)
-        val tpl = runCatching { PaperTemplate.valueOf(page.template) }.getOrDefault(PaperTemplate.RULED)
-        return PagePreviewData(
-            pageId = page.id,
-            widthPt = page.widthPt,
-            heightPt = page.heightPt,
-            template = tpl,
-            paperColorHex = page.paperColorHex,
-            content = merged,
-            pdfBitmap = pdfBitmap
-        )
-    }
-
-    private fun loadAdjacentPdfBitmaps(
-        pages: List<PageEntity>,
-        currentIndex: Int,
-        syncedMap: Map<String, SyncedBlockPayload>
-    ) {
-        val pdfFileName = _state.value.notebook?.pdfFileName ?: return
-        val file = repo.pdfFile(pdfFileName)
-        val prevPage = pages.getOrNull(currentIndex - 1)
-        val nextPage = pages.getOrNull(currentIndex + 1)
-        if (prevPage?.pdfPageIndex != null) {
-            viewModelScope.launch {
-                val bmp = container.pdfPageCache.renderPage(file, prevPage.pdfPageIndex, targetWidthPx = 2000)
-                if (_state.value.currentPageIndex == currentIndex && bmp != null) {
-                    _state.value = _state.value.copy(
-                        prevPagePreview = buildPagePreview(prevPage, syncedMap, pdfBitmap = bmp)
-                    )
-                }
-            }
-        }
-        if (nextPage?.pdfPageIndex != null) {
-            viewModelScope.launch {
-                val bmp = container.pdfPageCache.renderPage(file, nextPage.pdfPageIndex, targetWidthPx = 2000)
-                if (_state.value.currentPageIndex == currentIndex && bmp != null) {
-                    _state.value = _state.value.copy(
-                        nextPagePreview = buildPagePreview(nextPage, syncedMap, pdfBitmap = bmp)
-                    )
-                }
-            }
-        }
+        return SyncedBlockMerger.mergeIntoPage(raw, latestSyncedBlocks)
     }
 
     fun goToPage(index: Int) {
         val pages = _state.value.pages
         if (pages.isEmpty()) return
+        val target = index.coerceIn(pages.indices)
+        focusPage(target, pageContent(pages[target]))
+        resetZoom()
+    }
+
+    // Scrolling changes the editing target without moving the viewport.
+    fun focusPage(index: Int, content: PageContent) {
+        val page = _state.value.pages.getOrNull(index) ?: return
         flushSaveImmediately()
-        val safeIdx = index.coerceIn(0, pages.lastIndex)
-        val page = pages[safeIdx]
-        val content = pageContentCache.getOrPut(page.id) { PageContentSerializer.decode(page.contentJson) }
         val um = undoManager(page.id)
         _state.value = _state.value.copy(
-            currentPageIndex = safeIdx,
+            currentPageIndex = index,
             currentContent = content,
             contentVersion = ++versionCounter,
-            prevPagePreview = pages.getOrNull(safeIdx - 1)?.let { buildPagePreview(it, latestSyncedBlocks) },
-            nextPagePreview = pages.getOrNull(safeIdx + 1)?.let { buildPagePreview(it, latestSyncedBlocks) },
             activeSelection = SelectionSet(),
             selectedBlockId = null,
             canUndo = um.canUndo,
-            canRedo = um.canRedo,
-            resetZoomTrigger = _state.value.resetZoomTrigger + 1
+            canRedo = um.canRedo
         )
-        loadPdfBitmapForPage(page)
-        loadAdjacentPdfBitmaps(pages, safeIdx, latestSyncedBlocks)
     }
 
-    fun swipeNextPage() {
-        val cur = _state.value
-        if (cur.pages.isEmpty()) return
-        if (cur.currentPageIndex < cur.pages.lastIndex) {
-            goToPage(cur.currentPageIndex + 1)
-        } else {
-            addPage()
-        }
-    }
-
-    fun swipePrevPage() {
-        val cur = _state.value
-        if (cur.currentPageIndex > 0) {
-            goToPage(cur.currentPageIndex - 1)
-        }
+    private suspend fun openInsertedPage(page: PageEntity, content: PageContent) {
+        // Room may publish the new list before or after the insert call returns.
+        val updated = state.first { value -> value.pages.any { it.id == page.id } }
+        pageContentCache[page.id] = content
+        focusPage(updated.pages.indexOfFirst { it.id == page.id }, content)
+        resetZoom()
     }
 
     fun setPageScrollDirection(direction: PageScrollDirection) {
@@ -298,12 +227,8 @@ class EditorViewModel(
             flushSaveSuspending()
             val curIdx = _state.value.currentPageIndex
             val created = repo.addPage(notebookId, afterIndex = curIdx, template = template, paperColorHex = paperColorHex)
-            pageContentCache[created.id] = PageContent()
+            openInsertedPage(created, PageContent())
             _state.value = _state.value.copy(
-                currentPageIndex = created.pageIndex,
-                currentContent = PageContent(),
-                contentVersion = ++versionCounter,
-                activeSelection = SelectionSet(),
                 statusMessage = "Added page ${created.pageIndex + 1}"
             )
         }
@@ -314,9 +239,8 @@ class EditorViewModel(
             flushSaveSuspending()
             val copy = repo.duplicatePage(notebookId, pageId)
             if (copy != null) {
-                pageContentCache[copy.id] = PageContentSerializer.decode(copy.contentJson)
+                openInsertedPage(copy, PageContentSerializer.decode(copy.contentJson))
                 _state.value = _state.value.copy(
-                    currentPageIndex = copy.pageIndex,
                     statusMessage = "Page duplicated"
                 )
             }
@@ -630,13 +554,8 @@ class EditorViewModel(
             )
             val content = NotionTemplates.createTemplateContent(template)
             repo.savePageContent(notebookId, created.id, content)
-            pageContentCache[created.id] = content
+            openInsertedPage(created, content)
             _state.value = _state.value.copy(
-                currentPageIndex = created.pageIndex,
-                currentContent = content,
-                contentVersion = ++versionCounter,
-                activeSelection = SelectionSet(),
-                selectedBlockId = null,
                 toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK),
                 statusMessage = "Created ${template.displayName} page"
             )

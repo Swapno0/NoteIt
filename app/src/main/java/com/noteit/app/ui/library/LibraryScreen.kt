@@ -3,6 +3,7 @@ package com.noteit.app.ui.library
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -107,6 +109,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.res.painterResource
+import com.noteit.app.R
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -367,7 +371,7 @@ fun LibraryScreen(
                                     placeholder = { Text("Search notebooks & PDFs…") },
                                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                                     singleLine = true,
-                                    shape = RoundedCornerShape(12.dp),
+                                    shape = MaterialTheme.shapes.medium,
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(52.dp)
@@ -388,7 +392,7 @@ fun LibraryScreen(
                     if (availableUpdate != null && !dismissUpdateBanner) {
                         Surface(
                             color = MaterialTheme.colorScheme.secondaryContainer,
-                            shape = RoundedCornerShape(14.dp),
+                            shape = MaterialTheme.shapes.medium,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 8.dp)
@@ -420,7 +424,7 @@ fun LibraryScreen(
                     if (state.preferences.googleAccountEmail.isNullOrBlank() && !dismissRestoreBanner && state.filter == LibraryFilter.ALL) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = MaterialTheme.shapes.medium,
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(horizontal = 16.dp, vertical = 10.dp)
@@ -729,15 +733,14 @@ private fun LibrarySidebar(
             Box(
                 modifier = Modifier
                     .size(34.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(MaterialTheme.colorScheme.primary),
+                    .clip(MaterialTheme.shapes.small)
+                    .background(Color(0xFF10213E)),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    Icons.Default.Description,
+                Image(
+                    painter = painterResource(R.drawable.ic_launcher_foreground),
                     contentDescription = null,
-                    tint = Color.White,
-                    modifier = Modifier.size(20.dp)
+                    modifier = Modifier.requiredSize(52.dp)
                 )
             }
             Spacer(Modifier.width(10.dp))
@@ -850,7 +853,7 @@ private fun LibrarySidebar(
         val connected = !state.preferences.googleAccountEmail.isNullOrBlank()
         Surface(
             color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(14.dp),
+            shape = MaterialTheme.shapes.medium,
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onOpenSettings() }
@@ -975,7 +978,7 @@ private fun SidebarFolderTreeNode(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.small)
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .clickable { onSelectFolder(folder.id) }
             .padding(start = indentDp + 2.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
@@ -1066,7 +1069,7 @@ private fun SidebarFolderTreeNode(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .clickable { onOpenNotebook(nb.id) }
                         .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
                 ) {
@@ -1102,7 +1105,7 @@ private fun SidebarFilterItem(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
+            .clip(MaterialTheme.shapes.small)
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
             .clickable(onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp)
@@ -1142,12 +1145,12 @@ private fun FolderGridCard(
     var menuExpanded by remember { mutableStateOf(false) }
     val tint = parseHexColor(folder.colorHex)
     Surface(
-        shape = RoundedCornerShape(16.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 1.dp,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(16.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.large)
             .clickable(onClick = onClick)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
@@ -1155,7 +1158,7 @@ private fun FolderGridCard(
                 Box(
                     modifier = Modifier
                         .size(44.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(MaterialTheme.shapes.medium)
                         .background(tint.copy(alpha = 0.14f)),
                     contentAlignment = Alignment.Center
                 ) {
@@ -1216,8 +1219,8 @@ private fun NotebookGridCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .aspectRatio(0.76f)
-                .shadow(4.dp, RoundedCornerShape(12.dp))
-                .clip(RoundedCornerShape(12.dp))
+                .shadow(4.dp, MaterialTheme.shapes.medium)
+                .clip(MaterialTheme.shapes.medium)
                 .background(
                     when (coverStyle) {
                         CoverStyle.GRADIENT -> Brush.linearGradient(
@@ -1238,7 +1241,7 @@ private fun NotebookGridCard(
             // Decorative inner label card
             Surface(
                 color = Color.White.copy(alpha = 0.92f),
-                shape = RoundedCornerShape(8.dp),
+                shape = MaterialTheme.shapes.small,
                 modifier = Modifier
                     .align(Alignment.Center)
                     .padding(start = 20.dp, end = 14.dp)
@@ -1360,11 +1363,11 @@ private fun FolderListRow(
     var menuExpanded by remember { mutableStateOf(false) }
     val tint = parseHexColor(folder.colorHex)
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -1404,11 +1407,11 @@ private fun NotebookListRow(
     var menuExpanded by remember { mutableStateOf(false) }
     val coverColor = parseHexColor(notebook.coverColorHex)
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier
             .fillMaxWidth()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(12.dp))
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant, MaterialTheme.shapes.medium)
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -1661,12 +1664,12 @@ private fun NewNotebookDialog(
                         Box(
                             modifier = Modifier
                                 .size(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(MaterialTheme.shapes.small)
                                 .background(c)
                                 .border(
                                     width = if (selected) 2.5.dp else 1.dp,
                                     color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = MaterialTheme.shapes.small
                                 )
                                 .clickable { paperHex = hex }
                         )
@@ -1827,7 +1830,7 @@ private fun MoveToFolderDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(MaterialTheme.shapes.small)
                         .background(if (currentFolderId == null) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                         .clickable { onSelect(null) }
                         .padding(12.dp)
@@ -1841,7 +1844,7 @@ private fun MoveToFolderDialog(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(MaterialTheme.shapes.small)
                             .background(if (currentFolderId == folder.id) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .clickable { onSelect(folder.id) }
                             .padding(12.dp)

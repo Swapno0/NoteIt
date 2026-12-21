@@ -3,6 +3,7 @@ package com.noteit.app.ui.editor
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -23,7 +24,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -74,6 +74,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,12 +86,12 @@ import androidx.core.content.FileProvider
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.PageTemplateRenderer
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.NotionColor
 import com.noteit.app.model.PageScrollDirection
-import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ToolType
@@ -110,6 +113,7 @@ fun EditorScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
 
+    var showAddPage by remember { mutableStateOf(false) }
     var showPageOverview by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
@@ -194,7 +198,7 @@ fun EditorScreen(
 
                         // Page overview trigger pill
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.small,
                             color = MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier
                                 .clickable { showPageOverview = true }
@@ -310,11 +314,10 @@ fun EditorScreen(
                         Box(modifier = mod) {
                             HandwritingCanvas(
                                 modifier = Modifier.fillMaxSize(),
-                                pageWidth = currentPage?.widthPt ?: PageSizes.A4_WIDTH,
-                                pageHeight = currentPage?.heightPt ?: PageSizes.A4_HEIGHT,
-                                template = currentTemplate,
-                                paperColorHex = currentPage?.paperColorHex ?: "#FFFFFF",
-                                pdfBitmap = state.currentPdfBitmap,
+                                pageAt = rememberPageLookup(
+                                    container, state.notebook?.pdfFileName, state.pages,
+                                    state.currentPageIndex, 2000, viewModel::pageContent
+                                ),
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,
                                 contentVersion = state.contentVersion,
@@ -323,9 +326,7 @@ fun EditorScreen(
                                 selectedBlockId = state.selectedBlockId,
                                 resetZoomTrigger = state.resetZoomTrigger,
                                 currentPageIndex = state.currentPageIndex,
-                                totalPageCount = state.pages.size,
-                                prevPagePreview = state.prevPagePreview,
-                                nextPagePreview = state.nextPagePreview,
+                                onFocusPage = viewModel::focusPage,
                                 onContentMutated = viewModel::onContentMutated,
                                 onSelectionChanged = viewModel::setSelection,
                                 onRequestTextInput = { px, py, existing ->
@@ -338,9 +339,7 @@ fun EditorScreen(
                                 onRequestEditBlock = { blk -> editingBlock = blk },
                                 onToggleBlockTab = viewModel::switchBlockTab,
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
-                                onReferenceLinkClicked = viewModel::jumpToReference,
-                                onSwipeNextPage = viewModel::swipeNextPage,
-                                onSwipePrevPage = viewModel::swipePrevPage
+                                onReferenceLinkClicked = viewModel::jumpToReference
                             )
 
                             // Exit Fullscreen floating pill
@@ -418,7 +417,7 @@ fun EditorScreen(
                             }
                             if (selectedBlk != null && state.activeSelection.isEmpty) {
                                 Surface(
-                                    shape = RoundedCornerShape(24.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.surface,
                                     shadowElevation = 8.dp,
                                     modifier = Modifier
@@ -480,7 +479,7 @@ fun EditorScreen(
                                 }
                             } else if (state.toolConfig.toolType == ToolType.BLOCK && state.activeSelection.isEmpty) {
                                 Surface(
-                                    shape = RoundedCornerShape(22.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.primaryContainer,
                                     shadowElevation = 6.dp,
                                     modifier = Modifier
@@ -502,7 +501,7 @@ fun EditorScreen(
                             // Lasso floating action pill
                             if (!state.activeSelection.isEmpty) {
                                 Surface(
-                                    shape = RoundedCornerShape(24.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.surface,
                                     shadowElevation = 8.dp,
                                     modifier = Modifier
@@ -542,7 +541,7 @@ fun EditorScreen(
                                 }
                             } else if (state.hasClipboard) {
                                 Surface(
-                                    shape = RoundedCornerShape(20.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.primaryContainer,
                                     shadowElevation = 6.dp,
                                     modifier = Modifier
@@ -570,7 +569,7 @@ fun EditorScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Surface(
-                                    shape = RoundedCornerShape(24.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                                     shadowElevation = 6.dp
                                 ) {
@@ -601,7 +600,7 @@ fun EditorScreen(
                                             Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next page", modifier = Modifier.size(18.dp))
                                         }
                                         IconButton(
-                                            onClick = { viewModel.addPage() },
+                                            onClick = { showAddPage = true },
                                             modifier = Modifier.size(36.dp)
                                         ) {
                                             Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(18.dp))
@@ -610,7 +609,7 @@ fun EditorScreen(
                                 }
 
                                 Surface(
-                                    shape = RoundedCornerShape(20.dp),
+                                    shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                                     shadowElevation = 6.dp,
                                     modifier = Modifier.clickable { viewModel.resetZoom() }
@@ -636,6 +635,7 @@ fun EditorScreen(
                                 isMinimized = false,
                                 targetPageIndex = state.secondaryTargetPageIndex,
                                 jumpToken = state.secondaryJumpToken,
+                                direction = state.toolConfig.pageScrollDirection,
                                 onCurrentPageChanged = viewModel::onSecondaryPageChanged,
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
@@ -655,6 +655,7 @@ fun EditorScreen(
                                 isMinimized = state.isSecondaryMinimized,
                                 targetPageIndex = state.secondaryTargetPageIndex,
                                 jumpToken = state.secondaryJumpToken,
+                                direction = state.toolConfig.pageScrollDirection,
                                 onCurrentPageChanged = viewModel::onSecondaryPageChanged,
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
@@ -686,13 +687,21 @@ fun EditorScreen(
         }
     }
 
-    if (showPageOverview) {
+    if (showAddPage) {
+        AddPageDialog(state.notebook, state.currentPageIndex, onDismiss = { showAddPage = false }) { template, color ->
+            showAddPage = false
+            showPageOverview = false
+            viewModel.addPage(template, color)
+        }
+    }
+
+    if (showPageOverview && !showAddPage) {
         PageOverviewDialog(
             pages = state.pages,
             currentPageIndex = state.currentPageIndex,
             onDismiss = { showPageOverview = false },
             onSelectPage = viewModel::goToPage,
-            onAddPage = { viewModel.addPage() },
+            onAddPage = { showAddPage = true },
             onDuplicatePage = viewModel::duplicateCurrentPage,
             onDeletePage = viewModel::deletePage,
             onMovePage = viewModel::movePage
@@ -768,6 +777,96 @@ fun EditorScreen(
 }
 
 @Composable
+internal fun AddPageDialog(
+    notebook: NotebookEntity?,
+    pageIndex: Int,
+    onDismiss: () -> Unit,
+    onAdd: (PaperTemplate, String) -> Unit
+) {
+    var template by remember {
+        mutableStateOf(PaperTemplate.entries.find { it.name == notebook?.defaultTemplate } ?: PaperTemplate.RULED)
+    }
+    var color by remember { mutableStateOf(notebook?.defaultPaperColorHex ?: "#FFFFFF") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Add after page ${pageIndex + 1}") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                PaperPicker(template, color) { paper, hex ->
+                    template = paper
+                    color = hex
+                }
+            }
+        },
+        confirmButton = { Button(onClick = { onAdd(template, color) }) { Text("Add page") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+@Composable
+private fun PaperPicker(
+    template: PaperTemplate,
+    color: String,
+    onSelect: (PaperTemplate, String) -> Unit
+) {
+    PaperTemplate.entries.chunked(3).forEach { row ->
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            row.forEach { paper ->
+                val selected = template == paper
+                Column(
+                    modifier = Modifier.weight(1f)
+                        .clip(MaterialTheme.shapes.small)
+                        .border(
+                            if (selected) 2.dp else 1.dp,
+                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                            MaterialTheme.shapes.small
+                        )
+                        .clickable { onSelect(paper, color) }
+                        .padding(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Canvas(Modifier.fillMaxWidth().height(64.dp)) {
+                        val canvas = drawContext.canvas.nativeCanvas
+                        canvas.save()
+                        val scale = size.height / 720f
+                        canvas.scale(scale, scale)
+                        canvas.clipRect(0f, 0f, size.width / scale, 720f)
+                        PageTemplateRenderer.drawTemplate(canvas, size.width / scale, 720f, paper, color)
+                        canvas.restore()
+                    }
+                    Text(paper.displayName, style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+    }
+    Text("Paper color", style = MaterialTheme.typography.labelLarge)
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier.horizontalScroll(rememberScrollState())
+    ) {
+        PaperColorPalette.options.forEach { (hex, name) ->
+            val selected = hex == color
+            Box(
+                modifier = Modifier.size(34.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .background(parseHexColor(hex))
+                    .border(
+                        if (selected) 3.dp else 1.dp,
+                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                        MaterialTheme.shapes.small
+                    )
+                    .semantics { contentDescription = name }
+                    .clickable { onSelect(template, hex) }
+            )
+        }
+    }
+}
+
+@Composable
 private fun PageOptionsDialog(
     currentTemplate: PaperTemplate,
     currentPaperColor: String,
@@ -791,7 +890,7 @@ private fun PageOptionsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                Text("Page Swipe Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Text("Page Scroll Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PageScrollDirection.entries.forEach { dir ->
                         FilterChip(
@@ -818,46 +917,10 @@ private fun PageOptionsDialog(
 
                 if (!isPdfPage) {
                     HorizontalDivider()
-                    Text("Page Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState())
-                    ) {
-                        PaperTemplate.entries.forEach { t ->
-                            FilterChip(
-                                selected = selectedTemplate == t,
-                                onClick = {
-                                    selectedTemplate = t
-                                    onUpdateStyle(t, selectedColor)
-                                },
-                                label = { Text(t.displayName) }
-                            )
-                        }
-                    }
-
-                    Text("Paper Color", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        modifier = Modifier.horizontalScroll(rememberScrollState())
-                    ) {
-                        PaperColorPalette.options.forEach { (hex, _) ->
-                            val selected = hex == selectedColor
-                            Box(
-                                modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(parseHexColor(hex))
-                                    .border(
-                                        width = if (selected) 2.5.dp else 1.dp,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable {
-                                        selectedColor = hex
-                                        onUpdateStyle(selectedTemplate, hex)
-                                    }
-                            )
-                        }
+                    PaperPicker(selectedTemplate, selectedColor) { template, color ->
+                        selectedTemplate = template
+                        selectedColor = color
+                        onUpdateStyle(template, color)
                     }
                 }
 
@@ -900,7 +963,7 @@ private fun SecondaryNotePickerDialog(
                     notebooks.forEach { nb ->
                         val isCurrent = nb.id == currentNotebookId
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = MaterialTheme.shapes.small,
                             color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
                             else MaterialTheme.colorScheme.surfaceVariant,
                             modifier = Modifier.fillMaxWidth()

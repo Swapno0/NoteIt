@@ -20,9 +20,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
@@ -68,6 +68,7 @@ import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
+import com.noteit.app.ui.theme.NoteItTheme
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
@@ -224,7 +225,7 @@ fun SettingsScreen(
                 }
 
                 Spacer(Modifier.height(6.dp))
-                Text("Page Swipe Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Text("Page Scroll Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     PageScrollDirection.entries.forEach { dir ->
                         FilterChip(
@@ -303,12 +304,12 @@ fun SettingsScreen(
                         Box(
                             modifier = Modifier
                                 .size(30.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(MaterialTheme.shapes.small)
                                 .background(parseHexColor(hex))
                                 .border(
                                     if (selected) 2.5.dp else 1.dp,
                                     if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                                    RoundedCornerShape(8.dp)
+                                    MaterialTheme.shapes.small
                                 )
                                 .clickable { viewModel.setDefaultPaperColor(hex) }
                         )
@@ -317,13 +318,34 @@ fun SettingsScreen(
 
                 Spacer(Modifier.height(4.dp))
                 Text("App Theme", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ThemeMode.entries.forEach { mode ->
-                        FilterChip(
-                            selected = prefs.themeMode == mode,
-                            onClick = { viewModel.setThemeMode(mode) },
-                            label = { Text(mode.displayName) }
-                        )
+                ThemeMode.entries.chunked(3).forEach { row ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        row.forEach { mode ->
+                            val selected = prefs.themeMode == mode
+                            NoteItTheme(mode) {
+                                Surface(
+                                    onClick = { viewModel.setThemeMode(mode) },
+                                    modifier = Modifier.weight(1f),
+                                    shape = MaterialTheme.shapes.medium,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    border = androidx.compose.foundation.BorderStroke(
+                                        if (selected) 2.dp else 1.dp,
+                                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+                                    )
+                                ) {
+                                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(mode.displayName, style = MaterialTheme.typography.titleSmall)
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Box(Modifier.size(16.dp).background(MaterialTheme.colorScheme.primary, MaterialTheme.shapes.small))
+                                            Spacer(Modifier.width(4.dp))
+                                            Box(Modifier.size(16.dp).background(MaterialTheme.colorScheme.secondary, MaterialTheme.shapes.small))
+                                            Spacer(Modifier.weight(1f))
+                                            if (selected) Icon(Icons.Default.Check, contentDescription = "Selected", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -378,7 +400,7 @@ fun SettingsScreen(
                         val rel = u.release
                         val sizeMb = if (rel.apkSizeBytes > 0L) " • ${"%.1f".format(rel.apkSizeBytes / (1024f * 1024f))} MB" else ""
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = MaterialTheme.shapes.medium,
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                             modifier = Modifier.fillMaxWidth()
                         ) {
@@ -501,7 +523,7 @@ private fun SettingsSectionCard(
     content: @Composable () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
         modifier = Modifier.fillMaxWidth()

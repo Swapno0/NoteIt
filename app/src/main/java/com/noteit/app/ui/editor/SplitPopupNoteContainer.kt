@@ -1,6 +1,5 @@
 package com.noteit.app.ui.editor
 
-import android.graphics.Bitmap
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,10 +69,12 @@ import com.noteit.app.ink.UndoRedoManager
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
-import com.noteit.app.model.PageSizes
-import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.PageScrollDirection
+import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -89,6 +90,7 @@ fun SecondaryNotePane(
     notebookId: String,
     isSplitMode: Boolean,
     isMinimized: Boolean,
+    direction: PageScrollDirection,
     targetPageIndex: Int? = null,
     jumpToken: Int = 0,
     onCurrentPageChanged: (Int) -> Unit = {},
@@ -108,7 +110,7 @@ fun SecondaryNotePane(
     var pageIndex by remember(notebookId) { mutableIntStateOf(0) }
     var currentContent by remember(notebookId) { mutableStateOf(PageContent()) }
     var contentVersion by remember(notebookId) { mutableLongStateOf(1L) }
-    var pdfBitmap by remember(notebookId) { mutableStateOf<Bitmap?>(null) }
+    var syncedBlocks by remember(notebookId) { mutableStateOf(emptyMap<String, SyncedBlockPayload>()) }
     var selectedBlockId by remember(notebookId) { mutableStateOf<String?>(null) }
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
     var lastLocalJson by remember(notebookId) { mutableStateOf("") }
@@ -131,18 +133,6 @@ fun SecondaryNotePane(
     var offsetY by remember { mutableFloatStateOf(140f) }
     var popupWidthPx by remember { mutableFloatStateOf(with(density) { 350.dp.toPx() }) }
     var popupHeightPx by remember { mutableFloatStateOf(with(density) { 470.dp.toPx() }) }
-
-    fun loadPdfFor(nb: NotebookEntity?, page: PageEntity?) {
-        val pdfName = nb?.pdfFileName
-        val pdfIdx = page?.pdfPageIndex
-        if (pdfName == null || pdfIdx == null) {
-            pdfBitmap = null
-            return
-        }
-        scope.launch {
-            pdfBitmap = container.pdfPageCache.renderPage(repo.pdfFile(pdfName), pdfIdx, 900)
-        }
-    }
 
     fun saveAndPropagate(updated: PageContent) {
         val page = pages.getOrNull(pageIndex) ?: return
@@ -172,6 +162,7 @@ fun SecondaryNotePane(
         combine(repo.observePages(notebookId), repo.observeSyncedBlocks()) { loadedPages, syncedMap ->
             loadedPages to syncedMap
         }.collect { (loadedPages, syncedMap) ->
+            syncedBlocks = syncedMap
             pages = loadedPages
             if (loadedPages.isEmpty()) return@collect
             val safeIdx = pageIndex.coerceIn(0, loadedPages.lastIndex)
@@ -192,7 +183,6 @@ fun SecondaryNotePane(
                 currentContent = merged
                 contentVersion++
             }
-            loadPdfFor(notebook, page)
         }
     }
 
@@ -208,7 +198,6 @@ fun SecondaryNotePane(
             contentVersion++
             undoManager.clear()
             canUndo = false
-            loadPdfFor(notebook, p)
         }
     }
 
@@ -221,7 +210,7 @@ fun SecondaryNotePane(
         }
     }
 
-    fun switchPage(newIdx: Int) {
+    fun switchPage(newIdx: Int, content: PageContent? = null) {
         if (pages.isEmpty()) return
         val safe = newIdx.coerceIn(0, pages.lastIndex)
         if (hasUnsavedEdits) {
@@ -230,13 +219,24 @@ fun SecondaryNotePane(
         pageIndex = safe
         onCurrentPageChanged(safe)
         val page = pages[safe]
-        currentContent = PageContentSerializer.decode(page.contentJson)
+        currentContent = content ?: SyncedBlockMerger.mergeIntoPage(PageContentSerializer.decode(page.contentJson), syncedBlocks)
         lastLocalJson = page.contentJson
         contentVersion++
         selectedBlockId = null
         undoManager.clear()
         canUndo = false
-        loadPdfFor(notebook, page)
+    }
+
+    var showAddPage by remember(notebookId) { mutableStateOf(false) }
+    if (showAddPage) {
+        AddPageDialog(notebook, pageIndex, onDismiss = { showAddPage = false }) { template, color ->
+            showAddPage = false
+            scope.launch {
+                val added = repo.addPage(notebookId, pageIndex, template, color)
+                val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
+                switchPage(updated.indexOfFirst { it.id == added.id })
+            }
+        }
     }
 
     if (isMinimized && !isSplitMode) {
@@ -288,7 +288,7 @@ fun SecondaryNotePane(
 
     Surface(
         modifier = containerMod,
-        shape = if (isSplitMode) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+        shape = if (isSplitMode) RoundedCornerShape(0.dp) else MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         shadowElevation = if (isSplitMode) 0.dp else 14.dp,
         border = if (isSplitMode) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
@@ -358,7 +358,7 @@ fun SecondaryNotePane(
                     Box(
                         modifier = Modifier
                             .size(30.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(MaterialTheme.shapes.small)
                             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .clickable {
                                 toolConfig = when (t) {
@@ -430,12 +430,7 @@ fun SecondaryNotePane(
                     Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next", modifier = Modifier.size(15.dp))
                 }
                 IconButton(
-                    onClick = {
-                        scope.launch {
-                            val added = repo.addPage(notebookId, afterIndex = pageIndex)
-                            switchPage(added.pageIndex)
-                        }
-                    },
+                    onClick = { showAddPage = true },
                     modifier = Modifier.size(26.dp)
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(15.dp))
@@ -449,22 +444,17 @@ fun SecondaryNotePane(
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.background)
             ) {
-                val page = pages.getOrNull(pageIndex)
-                val template = page?.let {
-                    runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
-                } ?: PaperTemplate.RULED
-
                 HandwritingCanvas(
                     modifier = Modifier.fillMaxSize(),
-                    pageWidth = page?.widthPt ?: PageSizes.A4_WIDTH,
-                    pageHeight = page?.heightPt ?: PageSizes.A4_HEIGHT,
-                    template = template,
-                    paperColorHex = page?.paperColorHex ?: "#FFFFFF",
-                    pdfBitmap = pdfBitmap,
+                    currentPageIndex = pageIndex,
+                    pageAt = rememberPageLookup(container, notebook?.pdfFileName, pages, pageIndex, 900) { page ->
+                        SyncedBlockMerger.mergeIntoPage(PageContentSerializer.decode(page.contentJson), syncedBlocks)
+                    },
+                    onFocusPage = { index, content -> switchPage(index, content) },
                     imageDir = repo.imageDir,
                     content = currentContent,
                     contentVersion = contentVersion,
-                    toolConfig = toolConfig,
+                    toolConfig = toolConfig.copy(pageScrollDirection = direction),
                     selection = SelectionSet(),
                     selectedBlockId = selectedBlockId,
                     onContentMutated = { prev, updated ->

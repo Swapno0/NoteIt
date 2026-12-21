@@ -57,3 +57,21 @@ val NoteItTypography = Typography(
         lineHeight = 14.sp
     )
 )
+
+private fun styledType(family: FontFamily, weight: FontWeight) = with(NoteItTypography) {
+    copy(
+        headlineLarge = headlineLarge.copy(fontFamily = family, fontWeight = weight),
+        headlineMedium = headlineMedium.copy(fontFamily = family, fontWeight = weight),
+        headlineSmall = headlineSmall.copy(fontFamily = family, fontWeight = weight),
+        titleLarge = titleLarge.copy(fontFamily = family, fontWeight = weight),
+        titleMedium = titleMedium.copy(fontFamily = family, fontWeight = weight),
+        titleSmall = titleSmall.copy(fontFamily = family, fontWeight = weight),
+        labelLarge = labelLarge.copy(fontFamily = family),
+        labelMedium = labelMedium.copy(fontFamily = family),
+        labelSmall = labelSmall.copy(fontFamily = family)
+    )
+}
+
+internal val AuroraType = styledType(FontFamily.SansSerif, FontWeight.ExtraBold)
+internal val InkwellType = styledType(FontFamily.Serif, FontWeight.Medium)
+internal val CircuitType = styledType(FontFamily.Monospace, FontWeight.Bold)

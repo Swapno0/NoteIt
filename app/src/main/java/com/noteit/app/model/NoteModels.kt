@@ -74,7 +74,10 @@ enum class SyncStatus {
 enum class ThemeMode(val displayName: String) {
     SYSTEM("System"),
     LIGHT("Light"),
-    DARK("Dark")
+    DARK("Dark"),
+    AURORA("Aurora"),
+    INKWELL("Inkwell"),
+    CIRCUIT("Circuit")
 }
 
 @Serializable
