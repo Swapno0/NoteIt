@@ -1,0 +1,592 @@
+package com.noteit.app.ui.editor
+
+import android.graphics.Bitmap
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Minimize
+import androidx.compose.material.icons.filled.OpenInFull
+import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import com.noteit.app.AppContainer
+import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.local.PageEntity
+import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.SelectionSet
+import com.noteit.app.ink.SyncedBlockMerger
+import com.noteit.app.ink.UndoRedoManager
+import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.PageContent
+import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageSizes
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.ToolType
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+
+/**
+ * Flexcil-style live-reactive secondary study note pane supporting:
+ * - Instant real-time sync with Room (edits to the same file or shared Live Synced Blocks reflect live!)
+ * - Clickable Flexcil jump-back reference links
+ * - Floating draggable & resizable popup window OR docked side-by-side split view
+ */
+@Composable
+fun SecondaryNotePane(
+    container: AppContainer,
+    notebookId: String,
+    isSplitMode: Boolean,
+    isMinimized: Boolean,
+    targetPageIndex: Int? = null,
+    jumpToken: Int = 0,
+    onCurrentPageChanged: (Int) -> Unit = {},
+    onReferenceLinkClicked: (String, Int) -> Unit = { _, _ -> },
+    onMirrorBlockToPrimary: (CanvasBlock) -> Unit = {},
+    onToggleMode: () -> Unit,
+    onToggleMinimize: () -> Unit,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val repo = container.noteRepository
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+
+    var notebook by remember(notebookId) { mutableStateOf<NotebookEntity?>(null) }
+    var pages by remember(notebookId) { mutableStateOf<List<PageEntity>>(emptyList()) }
+    var pageIndex by remember(notebookId) { mutableIntStateOf(0) }
+    var currentContent by remember(notebookId) { mutableStateOf(PageContent()) }
+    var contentVersion by remember(notebookId) { mutableLongStateOf(1L) }
+    var pdfBitmap by remember(notebookId) { mutableStateOf<Bitmap?>(null) }
+    var selectedBlockId by remember(notebookId) { mutableStateOf<String?>(null) }
+    var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
+    var lastLocalJson by remember(notebookId) { mutableStateOf("") }
+    val undoManager = remember(notebookId) { UndoRedoManager(40) }
+    var canUndo by remember(notebookId) { mutableStateOf(false) }
+
+    var toolConfig by remember {
+        mutableStateOf(
+            CanvasToolConfig(
+                toolType = ToolType.FOUNTAIN,
+                colorArgb = 0xFF1E293B,
+                strokeWidth = 4.2f
+            )
+        )
+    }
+
+    // Popup drag/resize state
+    var offsetX by remember { mutableFloatStateOf(40f) }
+    var offsetY by remember { mutableFloatStateOf(140f) }
+    var popupWidthPx by remember { mutableFloatStateOf(with(density) { 350.dp.toPx() }) }
+    var popupHeightPx by remember { mutableFloatStateOf(with(density) { 470.dp.toPx() }) }
+
+    fun loadPdfFor(nb: NotebookEntity?, page: PageEntity?) {
+        val pdfName = nb?.pdfFileName
+        val pdfIdx = page?.pdfPageIndex
+        if (pdfName == null || pdfIdx == null) {
+            pdfBitmap = null
+            return
+        }
+        scope.launch {
+            pdfBitmap = container.pdfPageCache.renderPage(repo.pdfFile(pdfName), pdfIdx, 900)
+        }
+    }
+
+    fun saveAndPropagate(updated: PageContent) {
+        val page = pages.getOrNull(pageIndex) ?: return
+        lastLocalJson = PageContentSerializer.encode(updated)
+        scope.launch {
+            repo.savePageContent(notebookId, page.id, updated)
+        }
+    }
+
+    fun propagateSyncedBlock(block: CanvasBlock) {
+        val groupId = block.syncGroupId ?: return
+        scope.launch {
+            repo.upsertSyncedBlock(groupId, SyncedBlockMerger.extractPayload(block))
+        }
+    }
+
+    // Observe notebook metadata reactively
+    LaunchedEffect(notebookId) {
+        repo.observeNotebook(notebookId).collect { nb ->
+            notebook = nb
+        }
+    }
+
+    // Live reactive observation of BOTH pages (same-file mirroring) AND synced_blocks (cross-file Notion blocks!)
+    LaunchedEffect(notebookId) {
+        combine(repo.observePages(notebookId), repo.observeSyncedBlocks()) { loadedPages, syncedMap ->
+            loadedPages to syncedMap
+        }.collect { (loadedPages, syncedMap) ->
+            pages = loadedPages
+            if (loadedPages.isEmpty()) return@collect
+            val safeIdx = pageIndex.coerceIn(0, loadedPages.lastIndex)
+            if (safeIdx != pageIndex) {
+                pageIndex = safeIdx
+                onCurrentPageChanged(safeIdx)
+            }
+            val page = loadedPages[safeIdx]
+            val decoded = PageContentSerializer.decode(page.contentJson)
+            val base = if (page.contentJson != lastLocalJson) {
+                lastLocalJson = page.contentJson
+                decoded
+            } else {
+                currentContent
+            }
+            val merged = SyncedBlockMerger.mergeIntoPage(base, syncedMap)
+            if (merged != currentContent) {
+                currentContent = merged
+                contentVersion++
+            }
+            loadPdfFor(notebook, page)
+        }
+    }
+
+    // Handle Flexcil jump-back reference links targeting this pane
+    LaunchedEffect(jumpToken) {
+        if (targetPageIndex != null && pages.isNotEmpty()) {
+            val safe = targetPageIndex.coerceIn(0, pages.lastIndex)
+            pageIndex = safe
+            onCurrentPageChanged(safe)
+            val p = pages[safe]
+            currentContent = PageContentSerializer.decode(p.contentJson)
+            lastLocalJson = p.contentJson
+            contentVersion++
+            undoManager.clear()
+            canUndo = false
+            loadPdfFor(notebook, p)
+        }
+    }
+
+    DisposableEffect(notebookId) {
+        onDispose {
+            val page = pages.getOrNull(pageIndex) ?: return@onDispose
+            scope.launch { repo.savePageContent(notebookId, page.id, currentContent) }
+        }
+    }
+
+    fun switchPage(newIdx: Int) {
+        if (pages.isEmpty()) return
+        val safe = newIdx.coerceIn(0, pages.lastIndex)
+        saveAndPropagate(currentContent)
+        pageIndex = safe
+        onCurrentPageChanged(safe)
+        val page = pages[safe]
+        currentContent = PageContentSerializer.decode(page.contentJson)
+        lastLocalJson = page.contentJson
+        contentVersion++
+        selectedBlockId = null
+        undoManager.clear()
+        canUndo = false
+        loadPdfFor(notebook, page)
+    }
+
+    if (isMinimized && !isSplitMode) {
+        Surface(
+            modifier = modifier
+                .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+                .pointerInput(Unit) {
+                    detectDragGestures { change, drag ->
+                        change.consume()
+                        offsetX += drag.x
+                        offsetY += drag.y
+                    }
+                }
+                .clickable { onToggleMinimize() },
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.primary,
+            shadowElevation = 8.dp
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Icon(Icons.Default.Create, contentDescription = "Restore popup note", tint = Color.White, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    notebook?.title?.take(14) ?: "Study Note",
+                    color = Color.White,
+                    style = MaterialTheme.typography.labelMedium,
+                    maxLines = 1
+                )
+            }
+        }
+        return
+    }
+
+    val widthDp = with(density) { popupWidthPx.toDp() }.coerceIn(270.dp, 640.dp)
+    val heightDp = with(density) { popupHeightPx.toDp() }.coerceIn(310.dp, 780.dp)
+
+    val containerMod = if (isSplitMode) {
+        modifier
+            .fillMaxSize()
+            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    } else {
+        modifier
+            .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+            .width(widthDp)
+            .height(heightDp)
+    }
+
+    Surface(
+        modifier = containerMod,
+        shape = if (isSplitMode) RoundedCornerShape(0.dp) else RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = if (isSplitMode) 0.dp else 14.dp,
+        border = if (isSplitMode) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+    ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+            // Header bar (draggable in popup mode)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .then(
+                        if (!isSplitMode) {
+                            Modifier.pointerInput(Unit) {
+                                detectDragGestures { change, drag ->
+                                    change.consume()
+                                    offsetX += drag.x
+                                    offsetY += drag.y
+                                }
+                            }
+                        } else Modifier
+                    )
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(
+                    notebook?.title ?: "Study Note",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onToggleMode, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
+                        contentDescription = if (isSplitMode) "Float as Popup" else "Dock Split Screen",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                if (!isSplitMode) {
+                    IconButton(onClick = onToggleMinimize, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Minimize, contentDescription = "Minimize", modifier = Modifier.size(16.dp))
+                    }
+                }
+                IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Mini toolbar (includes live Synced Block tool & Mirror to Primary)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                val miniTools = listOf(
+                    ToolType.FOUNTAIN to Icons.Default.Create,
+                    ToolType.HIGHLIGHTER to Icons.Default.AutoFixHigh,
+                    ToolType.ERASER to Icons.Default.CleaningServices,
+                    ToolType.BLOCK to Icons.Default.DashboardCustomize
+                )
+                miniTools.forEach { (t, icon) ->
+                    val selected = toolConfig.toolType == t
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable {
+                                toolConfig = when (t) {
+                                    ToolType.HIGHLIGHTER -> toolConfig.copy(toolType = t, colorArgb = 0xFFFDE047, strokeWidth = 24f, opacity = 0.42f)
+                                    ToolType.FOUNTAIN -> toolConfig.copy(toolType = t, colorArgb = 0xFF1E293B, strokeWidth = 4.2f, opacity = 1f)
+                                    else -> toolConfig.copy(toolType = t)
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = t.displayName,
+                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Mirror selected block back to primary pane as a live synced block
+                val selBlk = selectedBlockId?.let { id -> currentContent.blocks.firstOrNull { it.id == id } }
+                if (selBlk != null) {
+                    IconButton(
+                        onClick = { onMirrorBlockToPrimary(selBlk) },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SyncAlt,
+                            contentDescription = "Mirror block to primary pane",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    enabled = canUndo,
+                    onClick = {
+                        undoManager.undo(currentContent)?.let { prev ->
+                            currentContent = prev
+                            contentVersion++
+                            canUndo = undoManager.canUndo
+                            saveAndPropagate(prev)
+                        }
+                    },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", modifier = Modifier.size(16.dp))
+                }
+
+                Spacer(Modifier.weight(1f))
+
+                IconButton(
+                    enabled = pageIndex > 0,
+                    onClick = { switchPage(pageIndex - 1) },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Prev", modifier = Modifier.size(15.dp))
+                }
+                Text(
+                    "${if (pages.isEmpty()) 0 else pageIndex + 1}/${pages.size}",
+                    style = MaterialTheme.typography.labelSmall
+                )
+                IconButton(
+                    enabled = pageIndex < pages.lastIndex,
+                    onClick = { switchPage(pageIndex + 1) },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next", modifier = Modifier.size(15.dp))
+                }
+                IconButton(
+                    onClick = {
+                        scope.launch {
+                            val added = repo.addPage(notebookId, afterIndex = pageIndex)
+                            switchPage(added.pageIndex)
+                        }
+                    },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(15.dp))
+                }
+            }
+
+            // Secondary live handwriting canvas
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.background)
+            ) {
+                val page = pages.getOrNull(pageIndex)
+                val template = page?.let {
+                    runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
+                } ?: PaperTemplate.RULED
+
+                HandwritingCanvas(
+                    modifier = Modifier.fillMaxSize(),
+                    pageWidth = page?.widthPt ?: PageSizes.A4_WIDTH,
+                    pageHeight = page?.heightPt ?: PageSizes.A4_HEIGHT,
+                    template = template,
+                    paperColorHex = page?.paperColorHex ?: "#FFFFFF",
+                    pdfBitmap = pdfBitmap,
+                    imageDir = repo.imageDir,
+                    content = currentContent,
+                    contentVersion = contentVersion,
+                    toolConfig = toolConfig,
+                    selection = SelectionSet(),
+                    selectedBlockId = selectedBlockId,
+                    onContentMutated = { prev, updated ->
+                        undoManager.record(prev)
+                        canUndo = undoManager.canUndo
+                        currentContent = updated
+                        contentVersion++
+                        saveAndPropagate(updated)
+                    },
+                    onSelectionChanged = {},
+                    onRequestTextInput = { _, _, _ -> },
+                    onZoomChanged = {},
+                    onTwoFingerUndo = {
+                        undoManager.undo(currentContent)?.let { prev ->
+                            currentContent = prev
+                            contentVersion++
+                            canUndo = undoManager.canUndo
+                            saveAndPropagate(prev)
+                        }
+                    },
+                    onThreeFingerRedo = {
+                        undoManager.redo(currentContent)?.let { next ->
+                            currentContent = next
+                            contentVersion++
+                            canUndo = undoManager.canUndo
+                            saveAndPropagate(next)
+                        }
+                    },
+                    onBlockSelected = { selectedBlockId = it },
+                    onRequestEditBlock = { editingBlock = it },
+                    onToggleBlockTab = { blkId, tabIdx ->
+                        val prev = currentContent
+                        var changed: CanvasBlock? = null
+                        val updated = prev.copy(
+                            blocks = prev.blocks.map { b ->
+                                if (b.id == blkId && b.tabs.isNotEmpty()) {
+                                    b.copy(activeTabIndex = tabIdx.coerceIn(0, b.tabs.lastIndex)).also { changed = it }
+                                } else b
+                            }
+                        )
+                        undoManager.record(prev)
+                        currentContent = updated
+                        contentVersion++
+                        saveAndPropagate(updated)
+                        changed?.let { propagateSyncedBlock(it) }
+                    },
+                    onToggleBlockExpand = { blkId ->
+                        val prev = currentContent
+                        var changed: CanvasBlock? = null
+                        val updated = prev.copy(
+                            blocks = prev.blocks.map { b ->
+                                if (b.id == blkId) b.copy(isExpanded = !b.isExpanded).also { changed = it } else b
+                            }
+                        )
+                        undoManager.record(prev)
+                        currentContent = updated
+                        contentVersion++
+                        saveAndPropagate(updated)
+                        changed?.let { propagateSyncedBlock(it) }
+                    },
+                    onReferenceLinkClicked = onReferenceLinkClicked
+                )
+
+                // Bottom-right resize grip in floating popup mode
+                if (!isSplitMode) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .size(24.dp)
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, drag ->
+                                    change.consume()
+                                    popupWidthPx = (popupWidthPx + drag.x).coerceIn(
+                                        with(density) { 270.dp.toPx() },
+                                        with(density) { 640.dp.toPx() }
+                                    )
+                                    popupHeightPx = (popupHeightPx + drag.y).coerceIn(
+                                        with(density) { 310.dp.toPx() },
+                                        with(density) { 780.dp.toPx() }
+                                    )
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    editingBlock?.let { blk ->
+        BlockEditorDialog(
+            block = blk,
+            onDismiss = { editingBlock = null },
+            onSave = { updatedBlk ->
+                val prev = currentContent
+                val updated = prev.copy(
+                    blocks = prev.blocks.map { if (it.id == updatedBlk.id) updatedBlk else it }
+                )
+                undoManager.record(prev)
+                currentContent = updated
+                contentVersion++
+                saveAndPropagate(updated)
+                propagateSyncedBlock(updatedBlk)
+            },
+            onDuplicate = { id ->
+                val prev = currentContent
+                val src = prev.blocks.firstOrNull { it.id == id } ?: return@BlockEditorDialog
+                val copy = src.copy(id = java.util.UUID.randomUUID().toString(), x = src.x + 28f, y = src.y + 32f)
+                val updated = prev.copy(blocks = prev.blocks + copy)
+                currentContent = updated
+                contentVersion++
+                saveAndPropagate(updated)
+            },
+            onDelete = { id ->
+                val prev = currentContent
+                val updated = prev.copy(blocks = prev.blocks.filterNot { it.id == id })
+                if (selectedBlockId == id) selectedBlockId = null
+                currentContent = updated
+                contentVersion++
+                saveAndPropagate(updated)
+            }
+        )
+    }
+}

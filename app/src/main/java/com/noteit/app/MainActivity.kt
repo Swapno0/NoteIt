@@ -1,0 +1,87 @@
+package com.noteit.app
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.navigation.NavType
+import androidx.navigation.compose.NavHost
+import androidx.navigation.compose.composable
+import androidx.navigation.compose.rememberNavController
+import androidx.navigation.navArgument
+import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.ui.editor.EditorScreen
+import com.noteit.app.ui.editor.EditorViewModel
+import com.noteit.app.ui.library.LibraryScreen
+import com.noteit.app.ui.library.LibraryViewModel
+import com.noteit.app.ui.settings.SettingsScreen
+import com.noteit.app.ui.settings.SettingsViewModel
+import com.noteit.app.ui.theme.NoteItTheme
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        val container = (application as NoteItApplication).container
+
+        setContent {
+            val prefs by container.preferencesRepository.preferencesFlow
+                .collectAsState(initial = UserPreferences())
+
+            NoteItTheme(themeMode = prefs.themeMode) {
+                val navController = rememberNavController()
+
+                NavHost(navController = navController, startDestination = "library") {
+                    composable("library") {
+                        val vm: LibraryViewModel = viewModel(
+                            factory = simpleFactory { LibraryViewModel(container) }
+                        )
+                        LibraryScreen(
+                            viewModel = vm,
+                            onOpenNotebook = { id -> navController.navigate("editor/$id") },
+                            onOpenSettings = { navController.navigate("settings") }
+                        )
+                    }
+
+                    composable(
+                        route = "editor/{notebookId}",
+                        arguments = listOf(navArgument("notebookId") { type = NavType.StringType })
+                    ) { backStackEntry ->
+                        val notebookId = backStackEntry.arguments?.getString("notebookId") ?: return@composable
+                        val vm: EditorViewModel = viewModel(
+                            key = "editor-$notebookId",
+                            factory = simpleFactory { EditorViewModel(container, notebookId) }
+                        )
+                        EditorScreen(
+                            container = container,
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+
+                    composable("settings") {
+                        val vm: SettingsViewModel = viewModel(
+                            factory = simpleFactory { SettingsViewModel(container) }
+                        )
+                        SettingsScreen(
+                            viewModel = vm,
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun <T : ViewModel> simpleFactory(creator: () -> T): ViewModelProvider.Factory {
+    return object : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <VM : ViewModel> create(modelClass: Class<VM>): VM = creator() as VM
+    }
+}

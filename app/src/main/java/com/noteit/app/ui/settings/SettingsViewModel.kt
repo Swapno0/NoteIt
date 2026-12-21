@@ -1,0 +1,122 @@
+package com.noteit.app.ui.settings
+
+import android.content.Intent
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.noteit.app.AppContainer
+import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.model.PalmRejectionMode
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.ThemeMode
+import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.sync.AuthResult
+import com.noteit.app.sync.SyncUiState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class SettingsViewModel(private val container: AppContainer) : ViewModel() {
+
+    private val prefsRepo = container.preferencesRepository
+    private val authManager = container.driveAuthManager
+    private val syncManager = container.driveSyncManager
+
+    val preferences: StateFlow<UserPreferences> = prefsRepo.preferencesFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
+
+    val syncState: StateFlow<SyncUiState> = syncManager.uiState
+
+    private val _message = MutableStateFlow<String?>(null)
+    val message: StateFlow<String?> = _message.asStateFlow()
+
+    fun getSignInIntent(): Intent = authManager.getSignInIntent()
+
+    fun handleSignInResult(data: Intent?) {
+        when (val result = authManager.handleSignInResult(data)) {
+            is AuthResult.Success -> {
+                viewModelScope.launch {
+                    prefsRepo.setGoogleAccountEmail(result.email)
+                    val prefs = prefsRepo.current()
+                    if (prefs.autoSyncEnabled) {
+                        syncManager.schedulePeriodicSync(true)
+                    }
+                    _message.value = "Connected as ${result.email}"
+                    syncManager.syncNow()
+                }
+            }
+            is AuthResult.Error -> {
+                _message.value = result.message
+            }
+        }
+    }
+
+    fun signOut() {
+        viewModelScope.launch {
+            authManager.signOut()
+            prefsRepo.setGoogleAccountEmail(null)
+            syncManager.schedulePeriodicSync(false)
+            _message.value = "Disconnected Google Drive"
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            syncManager.syncNow()
+        }
+    }
+
+    fun setAutoSync(enabled: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setAutoSyncEnabled(enabled)
+            val email = prefsRepo.current().googleAccountEmail
+            syncManager.schedulePeriodicSync(enabled && !email.isNullOrBlank())
+        }
+    }
+
+    fun setExportPdfOnSync(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setExportPdfOnSync(enabled) }
+    }
+
+    fun setThemeMode(mode: ThemeMode) {
+        viewModelScope.launch { prefsRepo.setThemeMode(mode) }
+    }
+
+    fun setPalmRejectionMode(mode: PalmRejectionMode) {
+        viewModelScope.launch { prefsRepo.setPalmRejectionMode(mode) }
+    }
+
+    fun setMotionPrediction(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setMotionPrediction(enabled) }
+    }
+
+    fun setAutoShapeSnap(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setAutoShapeSnap(enabled) }
+    }
+
+    fun setTwoFingerUndo(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setTwoFingerUndo(enabled) }
+    }
+
+    fun setThreeFingerRedo(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setThreeFingerRedo(enabled) }
+    }
+
+    fun setToolbarDock(dock: ToolbarDockPosition) {
+        viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
+    }
+
+    fun setDefaultTemplate(template: PaperTemplate) {
+        viewModelScope.launch { prefsRepo.setDefaultTemplate(template) }
+    }
+
+    fun setDefaultPaperColor(hex: String) {
+        viewModelScope.launch { prefsRepo.setDefaultPaperColorHex(hex) }
+    }
+
+    fun clearMessage() {
+        _message.value = null
+    }
+}

@@ -1,0 +1,984 @@
+package com.noteit.app.ui.editor
+
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.core.content.FileProvider
+import com.noteit.app.AppContainer
+import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CanvasTextBox
+import com.noteit.app.model.InkColorPalette
+import com.noteit.app.model.NotionColor
+import com.noteit.app.model.PageSizes
+import com.noteit.app.model.PaperColorPalette
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.ToolType
+import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.ui.components.parseHexColor
+import kotlin.math.roundToInt
+
+private data class TextEditRequest(val x: Float, val y: Float, val existing: CanvasTextBox?)
+
+@Composable
+fun EditorScreen(
+    container: AppContainer,
+    viewModel: EditorViewModel,
+    onBack: () -> Unit
+) {
+    val state by viewModel.state.collectAsState()
+    val presets by viewModel.penPresets.collectAsState()
+    val allNotebooks by viewModel.allNotebooks.collectAsState()
+    val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    var showPageOverview by remember { mutableStateOf(false) }
+    var showMoreSheet by remember { mutableStateOf(false) }
+    var showSecondaryPicker by remember { mutableStateOf(false) }
+    var showInsertBlockDialog by remember { mutableStateOf(false) }
+    var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
+    var textEditRequest by remember { mutableStateOf<TextEditRequest?>(null) }
+
+    // Floating toolbar drag offset
+    var floatingToolbarX by remember { mutableFloatStateOf(24f) }
+    var floatingToolbarY by remember { mutableFloatStateOf(24f) }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) viewModel.insertImage(uri)
+    }
+
+    LaunchedEffect(state.statusMessage) {
+        state.statusMessage?.let {
+            snackbarHostState.showSnackbar(it)
+            viewModel.clearStatusMessage()
+        }
+    }
+
+    val currentPage = state.pages.getOrNull(state.currentPageIndex)
+    val currentTemplate = currentPage?.let {
+        runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
+    } ?: PaperTemplate.RULED
+
+    fun sharePdf(file: java.io.File) {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/pdf"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        context.startActivity(Intent.createChooser(intent, "Export PDF"))
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { SnackbarHost(snackbarHostState) }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            // Top bar (hidden in distraction-free fullscreen mode)
+            if (!state.isFullscreen) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shadowElevation = 2.dp
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        IconButton(onClick = {
+                            viewModel.flushSaveImmediately()
+                            onBack()
+                        }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                state.notebook?.title ?: "Note",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                if (currentPage?.pdfPageIndex != null) "PDF Annotation" else currentTemplate.displayName,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+
+                        // Page overview trigger pill
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .clickable { showPageOverview = true }
+                                .padding(horizontal = 2.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(5.dp))
+                                Text(
+                                    "${if (state.pages.isEmpty()) 0 else state.currentPageIndex + 1}/${state.pages.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        IconButton(enabled = state.canUndo, onClick = { viewModel.undo() }) {
+                            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
+                        }
+                        IconButton(enabled = state.canRedo, onClick = { viewModel.redo() }) {
+                            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
+                        }
+                        IconButton(onClick = { showInsertBlockDialog = true }) {
+                            Icon(
+                                Icons.Default.AutoAwesome,
+                                contentDescription = "Blocks & Notion Templates",
+                                tint = if (state.toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        IconButton(onClick = { showSecondaryPicker = true }) {
+                            Icon(
+                                Icons.Default.VerticalSplit,
+                                contentDescription = "Split / Popup Note",
+                                tint = if (state.secondaryNotebookId != null) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        if (state.secondaryNotebookId != null) {
+                            IconButton(onClick = viewModel::sendPageReferenceToSecondary) {
+                                Icon(
+                                    Icons.Default.Link,
+                                    contentDescription = "Send Flexcil Page Link to Second Pane",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
+                        IconButton(onClick = { viewModel.exportPdf { sharePdf(it) } }) {
+                            Icon(Icons.Default.Share, contentDescription = "Export PDF")
+                        }
+                        IconButton(onClick = { viewModel.syncNow() }) {
+                            Icon(Icons.Default.CloudSync, contentDescription = "Sync to Google Drive")
+                        }
+                        IconButton(onClick = { viewModel.toggleFullscreen() }) {
+                            Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen")
+                        }
+                        IconButton(onClick = { showMoreSheet = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "Page & Toolbar Options")
+                        }
+                    }
+                }
+            }
+
+            // Docked Top Pen Toolbar
+            if (state.toolbarDock == ToolbarDockPosition.TOP && !state.isFullscreen) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    FloatingPenToolbar(
+                        isVertical = false,
+                        isFloating = false,
+                        toolConfig = state.toolConfig,
+                        presets = presets,
+                        onSelectTool = viewModel::selectTool,
+                        onApplyPreset = viewModel::applyPreset,
+                        onSavePreset = viewModel::saveCurrentAsPreset,
+                        onDeletePreset = viewModel::deletePreset,
+                        onSelectColor = viewModel::setInkColor,
+                        onSelectThickness = viewModel::setStrokeWidth,
+                        onPickImage = { imagePicker.launch("image/*") }
+                    )
+                }
+            }
+
+            // Main editing workspace (supports Left/Right docked toolbar + Split/Popup secondary note)
+            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                if (state.toolbarDock == ToolbarDockPosition.LEFT && !state.isFullscreen) {
+                    FloatingPenToolbar(
+                        modifier = Modifier.padding(6.dp),
+                        isVertical = true,
+                        isFloating = false,
+                        toolConfig = state.toolConfig,
+                        presets = presets,
+                        onSelectTool = viewModel::selectTool,
+                        onApplyPreset = viewModel::applyPreset,
+                        onSavePreset = viewModel::saveCurrentAsPreset,
+                        onDeletePreset = viewModel::deletePreset,
+                        onSelectColor = viewModel::setInkColor,
+                        onSelectThickness = viewModel::setStrokeWidth,
+                        onPickImage = { imagePicker.launch("image/*") }
+                    )
+                }
+
+                // Primary canvas (+ optional Split view sibling)
+                BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    val primaryContent: @Composable (Modifier) -> Unit = { mod ->
+                        Box(modifier = mod) {
+                            HandwritingCanvas(
+                                modifier = Modifier.fillMaxSize(),
+                                pageWidth = currentPage?.widthPt ?: PageSizes.A4_WIDTH,
+                                pageHeight = currentPage?.heightPt ?: PageSizes.A4_HEIGHT,
+                                template = currentTemplate,
+                                paperColorHex = currentPage?.paperColorHex ?: "#FFFFFF",
+                                pdfBitmap = state.currentPdfBitmap,
+                                imageDir = viewModel.imageDir,
+                                content = state.currentContent,
+                                contentVersion = state.contentVersion,
+                                toolConfig = state.toolConfig,
+                                selection = state.activeSelection,
+                                selectedBlockId = state.selectedBlockId,
+                                resetZoomTrigger = state.resetZoomTrigger,
+                                onContentMutated = viewModel::onContentMutated,
+                                onSelectionChanged = viewModel::setSelection,
+                                onRequestTextInput = { px, py, existing ->
+                                    textEditRequest = TextEditRequest(px, py, existing)
+                                },
+                                onZoomChanged = viewModel::setZoomPercent,
+                                onTwoFingerUndo = viewModel::undo,
+                                onThreeFingerRedo = viewModel::redo,
+                                onBlockSelected = viewModel::selectBlock,
+                                onRequestEditBlock = { blk -> editingBlock = blk },
+                                onToggleBlockTab = viewModel::switchBlockTab,
+                                onToggleBlockExpand = viewModel::toggleBlockExpanded,
+                                onReferenceLinkClicked = viewModel::jumpToReference
+                            )
+
+                            // Exit Fullscreen floating pill
+                            if (state.isFullscreen) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                                    shadowElevation = 6.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(14.dp)
+                                        .clickable { viewModel.toggleFullscreen() }
+                                ) {
+                                    Icon(
+                                        Icons.Default.FullscreenExit,
+                                        contentDescription = "Exit Fullscreen",
+                                        modifier = Modifier.padding(10.dp).size(20.dp)
+                                    )
+                                }
+                            }
+
+                            // Floating draggable Pen Toolbar
+                            if (state.toolbarDock == ToolbarDockPosition.FLOATING) {
+                                FloatingPenToolbar(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .offset { IntOffset(floatingToolbarX.roundToInt(), floatingToolbarY.roundToInt()) },
+                                    isVertical = false,
+                                    isFloating = true,
+                                    toolConfig = state.toolConfig,
+                                    presets = presets,
+                                    onSelectTool = viewModel::selectTool,
+                                    onApplyPreset = viewModel::applyPreset,
+                                    onSavePreset = viewModel::saveCurrentAsPreset,
+                                    onDeletePreset = viewModel::deletePreset,
+                                    onSelectColor = viewModel::setInkColor,
+                                    onSelectThickness = viewModel::setStrokeWidth,
+                                    onPickImage = { imagePicker.launch("image/*") },
+                                    onDragDelta = { dx, dy ->
+                                        floatingToolbarX += dx
+                                        floatingToolbarY = (floatingToolbarY + dy).coerceAtLeast(0f)
+                                    }
+                                )
+                            }
+
+                            // Active Tool Settings Popover
+                            state.openPopoverTool?.let { popTool ->
+                                ToolSettingsPopover(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .padding(top = 74.dp),
+                                    tool = popTool,
+                                    config = state.toolConfig,
+                                    onDismiss = viewModel::dismissPopover,
+                                    onSelectTool = viewModel::selectTool,
+                                    onSetColor = viewModel::setInkColor,
+                                    onSetWidth = viewModel::setStrokeWidth,
+                                    onSetOpacity = viewModel::setOpacity,
+                                    onSetPressure = viewModel::setPressureSensitivity,
+                                    onSetSmoothing = viewModel::setSmoothing,
+                                    onSetAutoSnap = viewModel::setAutoShapeSnap,
+                                    onSetEraserMode = viewModel::setEraserMode,
+                                    onSetEraserRadius = viewModel::setEraserRadius,
+                                    onSetHighlighterOnly = viewModel::setEraseHighlighterOnly,
+                                    onClearPage = viewModel::clearCurrentPage,
+                                    onSetShapeType = viewModel::setShapeType,
+                                    onSetShapeFill = viewModel::setShapeFill,
+                                    onSetShapeDashed = viewModel::setShapeDashed
+                                )
+                            }
+
+                            // Selected Notion Block quick action bar
+                            val selectedBlk = state.selectedBlockId?.let { id ->
+                                state.currentContent.blocks.firstOrNull { it.id == id }
+                            }
+                            if (selectedBlk != null && state.activeSelection.isEmpty) {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    ) {
+                                        TextButton(onClick = { editingBlock = selectedBlk }) {
+                                            Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Edit")
+                                        }
+                                        listOf(
+                                            NotionColor.DEFAULT,
+                                            NotionColor.YELLOW,
+                                            NotionColor.GREEN,
+                                            NotionColor.BLUE,
+                                            NotionColor.PURPLE,
+                                            NotionColor.PINK
+                                        ).forEach { nc ->
+                                            val isSel = selectedBlk.color == nc
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(22.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(nc.lightBgArgb))
+                                                    .border(
+                                                        width = if (isSel) 2.5.dp else 1.5.dp,
+                                                        color = Color(nc.accentArgb),
+                                                        shape = CircleShape
+                                                    )
+                                                    .clickable { viewModel.recolorBlock(selectedBlk.id, nc) }
+                                            )
+                                        }
+                                        if (state.secondaryNotebookId != null) {
+                                            IconButton(
+                                                onClick = { viewModel.mirrorBlockToSecondary(selectedBlk.id) },
+                                                modifier = Modifier.size(32.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.SyncAlt,
+                                                    contentDescription = "Mirror live synced block to other pane",
+                                                    tint = MaterialTheme.colorScheme.primary,
+                                                    modifier = Modifier.size(16.dp)
+                                                )
+                                            }
+                                        }
+                                        IconButton(onClick = { viewModel.duplicateBlock(selectedBlk.id) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate block", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = { viewModel.deleteBlock(selectedBlk.id) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete block", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            } else if (state.toolConfig.toolType == ToolType.BLOCK && state.activeSelection.isEmpty) {
+                                Surface(
+                                    shape = RoundedCornerShape(22.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shadowElevation = 6.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                        .clickable { showInsertBlockDialog = true }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    ) {
+                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text("Add Block / Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+
+                            // Lasso floating action pill
+                            if (!state.activeSelection.isEmpty) {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            "${state.activeSelection.totalCount} selected",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(end = 6.dp)
+                                        )
+                                        InkColorPalette.quickColors.take(4).forEach { c ->
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(20.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(c.toInt()))
+                                                    .clickable { viewModel.recolorSelection(c) }
+                                            )
+                                        }
+                                        IconButton(onClick = viewModel::duplicateSelection, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = viewModel::copySelection, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Description, contentDescription = "Copy", modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = viewModel::deleteSelection, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            } else if (state.hasClipboard) {
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                    shadowElevation = 6.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                        .clickable { viewModel.pasteClipboard() }
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                                    ) {
+                                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Paste selection", style = MaterialTheme.typography.labelMedium)
+                                    }
+                                }
+                            }
+
+                            // Bottom floating Page Navigation & Zoom Pill
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 14.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = RoundedCornerShape(24.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 4.dp)
+                                    ) {
+                                        IconButton(
+                                            enabled = state.currentPageIndex > 0,
+                                            onClick = { viewModel.goToPage(state.currentPageIndex - 1) },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous page", modifier = Modifier.size(18.dp))
+                                        }
+                                        Text(
+                                            "Page ${if (state.pages.isEmpty()) 0 else state.currentPageIndex + 1} / ${state.pages.size}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier
+                                                .clickable { showPageOverview = true }
+                                                .padding(horizontal = 8.dp)
+                                        )
+                                        IconButton(
+                                            enabled = state.currentPageIndex < state.pages.lastIndex,
+                                            onClick = { viewModel.goToPage(state.currentPageIndex + 1) },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next page", modifier = Modifier.size(18.dp))
+                                        }
+                                        IconButton(
+                                            onClick = { viewModel.addPage() },
+                                            modifier = Modifier.size(36.dp)
+                                        ) {
+                                            Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(18.dp))
+                                        }
+                                    }
+                                }
+
+                                Surface(
+                                    shape = RoundedCornerShape(20.dp),
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                                    shadowElevation = 6.dp,
+                                    modifier = Modifier.clickable { viewModel.resetZoom() }
+                                ) {
+                                    Text(
+                                        "${state.zoomPercent}%",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val secId = state.secondaryNotebookId
+                    if (secId != null && state.isSecondarySplitMode) {
+                        Row(modifier = Modifier.fillMaxSize()) {
+                            primaryContent(Modifier.weight(1f).fillMaxHeight())
+                            SecondaryNotePane(
+                                container = container,
+                                notebookId = secId,
+                                isSplitMode = true,
+                                isMinimized = false,
+                                targetPageIndex = state.secondaryTargetPageIndex,
+                                jumpToken = state.secondaryJumpToken,
+                                onCurrentPageChanged = viewModel::onSecondaryPageChanged,
+                                onReferenceLinkClicked = viewModel::jumpToReference,
+                                onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
+                                onToggleMode = viewModel::toggleSecondaryMode,
+                                onToggleMinimize = viewModel::toggleSecondaryMinimized,
+                                onClose = viewModel::closeSecondaryNote,
+                                modifier = Modifier.weight(0.85f).fillMaxHeight()
+                            )
+                        }
+                    } else {
+                        primaryContent(Modifier.fillMaxSize())
+                        if (secId != null) {
+                            SecondaryNotePane(
+                                container = container,
+                                notebookId = secId,
+                                isSplitMode = false,
+                                isMinimized = state.isSecondaryMinimized,
+                                targetPageIndex = state.secondaryTargetPageIndex,
+                                jumpToken = state.secondaryJumpToken,
+                                onCurrentPageChanged = viewModel::onSecondaryPageChanged,
+                                onReferenceLinkClicked = viewModel::jumpToReference,
+                                onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
+                                onToggleMode = viewModel::toggleSecondaryMode,
+                                onToggleMinimize = viewModel::toggleSecondaryMinimized,
+                                onClose = viewModel::closeSecondaryNote
+                            )
+                        }
+                    }
+                }
+
+                if (state.toolbarDock == ToolbarDockPosition.RIGHT && !state.isFullscreen) {
+                    FloatingPenToolbar(
+                        modifier = Modifier.padding(6.dp),
+                        isVertical = true,
+                        isFloating = false,
+                        toolConfig = state.toolConfig,
+                        presets = presets,
+                        onSelectTool = viewModel::selectTool,
+                        onApplyPreset = viewModel::applyPreset,
+                        onSavePreset = viewModel::saveCurrentAsPreset,
+                        onDeletePreset = viewModel::deletePreset,
+                        onSelectColor = viewModel::setInkColor,
+                        onSelectThickness = viewModel::setStrokeWidth,
+                        onPickImage = { imagePicker.launch("image/*") }
+                    )
+                }
+            }
+        }
+    }
+
+    if (showPageOverview) {
+        PageOverviewDialog(
+            pages = state.pages,
+            currentPageIndex = state.currentPageIndex,
+            onDismiss = { showPageOverview = false },
+            onSelectPage = viewModel::goToPage,
+            onAddPage = { viewModel.addPage() },
+            onDuplicatePage = viewModel::duplicateCurrentPage,
+            onDeletePage = viewModel::deletePage,
+            onMovePage = viewModel::movePage
+        )
+    }
+
+    if (showMoreSheet) {
+        PageOptionsDialog(
+            currentTemplate = currentTemplate,
+            currentPaperColor = currentPage?.paperColorHex ?: "#FFFFFF",
+            isPdfPage = currentPage?.pdfPageIndex != null,
+            currentDock = state.toolbarDock,
+            onDismiss = { showMoreSheet = false },
+            onUpdateStyle = { t, c -> viewModel.updateCurrentPageStyle(t, c) },
+            onUpdateDock = viewModel::setToolbarDock,
+            onClearPage = {
+                viewModel.clearCurrentPage()
+                showMoreSheet = false
+            }
+        )
+    }
+
+    if (showSecondaryPicker) {
+        SecondaryNotePickerDialog(
+            currentNotebookId = state.notebook?.id,
+            notebooks = allNotebooks,
+            onDismiss = { showSecondaryPicker = false },
+            onCreateStudyNote = {
+                showSecondaryPicker = false
+                viewModel.createAndOpenPopupStudyNote()
+            },
+            onSelectNotebook = { id, split ->
+                showSecondaryPicker = false
+                viewModel.openSecondaryNote(id, splitMode = split)
+            }
+        )
+    }
+
+    if (showInsertBlockDialog) {
+        InsertBlockAndTemplateDialog(
+            onDismiss = { showInsertBlockDialog = false },
+            onInsertBlock = { type, color, cols ->
+                viewModel.insertBlock(type, color, cols)
+            },
+            onApplyTemplateToCurrentPage = viewModel::applyNotionTemplateToCurrentPage,
+            onNewPageFromTemplate = viewModel::addPageFromNotionTemplate
+        )
+    }
+
+    editingBlock?.let { blk ->
+        BlockEditorDialog(
+            block = blk,
+            onDismiss = { editingBlock = null },
+            onSave = { updated -> viewModel.updateBlock(updated) },
+            onDuplicate = viewModel::duplicateBlock,
+            onDelete = viewModel::deleteBlock
+        )
+    }
+
+    textEditRequest?.let { req ->
+        TextBoxEditorDialog(
+            existing = req.existing,
+            defaultColorArgb = state.toolConfig.colorArgb,
+            onDismiss = { textEditRequest = null },
+            onConfirm = { text, fontSize, colorArgb, bgArgb, bold, italic ->
+                viewModel.upsertTextBox(req.existing?.id, req.x, req.y, text, fontSize, colorArgb, bgArgb, bold, italic)
+                textEditRequest = null
+            }
+        )
+    }
+}
+
+@Composable
+private fun PageOptionsDialog(
+    currentTemplate: PaperTemplate,
+    currentPaperColor: String,
+    isPdfPage: Boolean,
+    currentDock: ToolbarDockPosition,
+    onDismiss: () -> Unit,
+    onUpdateStyle: (PaperTemplate, String) -> Unit,
+    onUpdateDock: (ToolbarDockPosition) -> Unit,
+    onClearPage: () -> Unit
+) {
+    var selectedTemplate by remember { mutableStateOf(currentTemplate) }
+    var selectedColor by remember { mutableStateOf(currentPaperColor) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Page & Toolbar Options") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("Toolbar Position", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier.horizontalScroll(rememberScrollState())
+                ) {
+                    ToolbarDockPosition.entries.forEach { pos ->
+                        FilterChip(
+                            selected = currentDock == pos,
+                            onClick = { onUpdateDock(pos) },
+                            label = { Text(pos.displayName) }
+                        )
+                    }
+                }
+
+                if (!isPdfPage) {
+                    HorizontalDivider()
+                    Text("Page Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        PaperTemplate.entries.forEach { t ->
+                            FilterChip(
+                                selected = selectedTemplate == t,
+                                onClick = {
+                                    selectedTemplate = t
+                                    onUpdateStyle(t, selectedColor)
+                                },
+                                label = { Text(t.displayName) }
+                            )
+                        }
+                    }
+
+                    Text("Paper Color", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                    ) {
+                        PaperColorPalette.options.forEach { (hex, _) ->
+                            val selected = hex == selectedColor
+                            Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(parseHexColor(hex))
+                                    .border(
+                                        width = if (selected) 2.5.dp else 1.dp,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .clickable {
+                                        selectedColor = hex
+                                        onUpdateStyle(selectedTemplate, hex)
+                                    }
+                            )
+                        }
+                    }
+                }
+
+                HorizontalDivider()
+                OutlinedButton(onClick = onClearPage, modifier = Modifier.fillMaxWidth()) {
+                    Text("Clear All Ink on This Page", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Done") }
+        }
+    )
+}
+
+@Composable
+private fun SecondaryNotePickerDialog(
+    currentNotebookId: String?,
+    notebooks: List<NotebookEntity>,
+    onDismiss: () -> Unit,
+    onCreateStudyNote: () -> Unit,
+    onSelectNotebook: (String, Boolean) -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Split / Floating Popup Note") },
+        text = {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(onClick = onCreateStudyNote, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("New Floating Study Note")
+                }
+                if (notebooks.isNotEmpty()) {
+                    Spacer(Modifier.height(4.dp))
+                    Text("Or open an existing notebook (live sync):", style = MaterialTheme.typography.labelMedium)
+                    notebooks.forEach { nb ->
+                        val isCurrent = nb.id == currentNotebookId
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    if (isCurrent) "${nb.title} (2-page live view)" else nb.title,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                TextButton(onClick = { onSelectNotebook(nb.id, false) }) {
+                                    Text("Popup")
+                                }
+                                TextButton(onClick = { onSelectNotebook(nb.id, true) }) {
+                                    Text("Split")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}
+
+@Composable
+private fun TextBoxEditorDialog(
+    existing: CanvasTextBox?,
+    defaultColorArgb: Long,
+    onDismiss: () -> Unit,
+    onConfirm: (String, Float, Long, Long?, Boolean, Boolean) -> Unit
+) {
+    var text by remember { mutableStateOf(existing?.text ?: "") }
+    var fontSize by remember { mutableFloatStateOf(existing?.fontSizeSp ?: 24f) }
+    var colorArgb by remember { mutableStateOf(existing?.colorArgb ?: defaultColorArgb) }
+    var hasHighlight by remember { mutableStateOf(existing?.backgroundColorArgb != null) }
+    var isBold by remember { mutableStateOf(existing?.isBold ?: false) }
+    var isItalic by remember { mutableStateOf(existing?.isItalic ?: false) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (existing == null) "Add Text Box" else "Edit Text Box") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("Text") },
+                    minLines = 2,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Size: ${fontSize.toInt()} pt", style = MaterialTheme.typography.labelMedium)
+                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 14f..56f)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FilterChip(selected = isBold, onClick = { isBold = !isBold }, label = { Text("Bold") })
+                    FilterChip(selected = isItalic, onClick = { isItalic = !isItalic }, label = { Text("Italic") })
+                    FilterChip(selected = hasHighlight, onClick = { hasHighlight = !hasHighlight }, label = { Text("Highlight") })
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InkColorPalette.quickColors.forEach { argb ->
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .background(Color(argb.toInt()))
+                                .border(
+                                    if (argb == colorArgb) 2.5.dp else 1.dp,
+                                    if (argb == colorArgb) MaterialTheme.colorScheme.primary else Color.Transparent,
+                                    CircleShape
+                                )
+                                .clickable { colorArgb = argb }
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = {
+                onConfirm(
+                    text,
+                    fontSize,
+                    colorArgb,
+                    if (hasHighlight) 0x80FEF08A else null,
+                    isBold,
+                    isItalic
+                )
+            }) { Text("Save") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}

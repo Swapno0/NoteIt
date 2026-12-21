@@ -1,0 +1,277 @@
+package com.noteit.app.ui.editor
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.model.EraserMode
+import com.noteit.app.model.InkColorPalette
+import com.noteit.app.model.ShapeType
+import com.noteit.app.model.ToolType
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun ToolSettingsPopover(
+    modifier: Modifier = Modifier,
+    tool: ToolType,
+    config: CanvasToolConfig,
+    onDismiss: () -> Unit,
+    onSelectTool: (ToolType) -> Unit,
+    onSetColor: (Long) -> Unit,
+    onSetWidth: (Float) -> Unit,
+    onSetOpacity: (Float) -> Unit,
+    onSetPressure: (Float) -> Unit,
+    onSetSmoothing: (Float) -> Unit,
+    onSetAutoSnap: (Boolean) -> Unit,
+    onSetEraserMode: (EraserMode) -> Unit,
+    onSetEraserRadius: (Float) -> Unit,
+    onSetHighlighterOnly: (Boolean) -> Unit,
+    onClearPage: () -> Unit,
+    onSetShapeType: (ShapeType) -> Unit,
+    onSetShapeFill: (Boolean) -> Unit,
+    onSetShapeDashed: (Boolean) -> Unit
+) {
+    Surface(
+        modifier = modifier.width(300.dp),
+        shape = RoundedCornerShape(18.dp),
+        color = MaterialTheme.colorScheme.surface,
+        shadowElevation = 12.dp,
+        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+    ) {
+        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "${tool.displayName} Settings",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(18.dp))
+                }
+            }
+
+            when {
+                tool.isInkPen -> {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf(ToolType.FOUNTAIN, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
+                            FilterChip(
+                                selected = config.toolType == pen,
+                                onClick = { onSelectTool(pen) },
+                                label = { Text(pen.displayName) }
+                            )
+                        }
+                    }
+
+                    LabeledSlider(
+                        label = "Thickness",
+                        valueText = "${"%.1f".format(config.strokeWidth)} pt",
+                        value = config.strokeWidth,
+                        range = 1.5f..22f,
+                        onValueChange = onSetWidth
+                    )
+                    LabeledSlider(
+                        label = "Opacity",
+                        valueText = "${(config.opacity * 100).toInt()}%",
+                        value = config.opacity,
+                        range = 0.2f..1f,
+                        onValueChange = onSetOpacity
+                    )
+                    LabeledSlider(
+                        label = "Pressure Sensitivity",
+                        valueText = "${(config.pressureSensitivity * 100).toInt()}%",
+                        value = config.pressureSensitivity,
+                        range = 0f..1f,
+                        onValueChange = onSetPressure
+                    )
+                    LabeledSlider(
+                        label = "Stroke Smoothing",
+                        valueText = "${(config.smoothing * 100).toInt()}%",
+                        value = config.smoothing,
+                        range = 0f..0.9f,
+                        onValueChange = onSetSmoothing
+                    )
+
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Hold to snap shapes", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = config.autoShapeSnapEnabled, onCheckedChange = onSetAutoSnap)
+                    }
+
+                    ColorGrid(InkColorPalette.fullColors, config.colorArgb, onSetColor)
+                }
+
+                tool == ToolType.HIGHLIGHTER -> {
+                    LabeledSlider(
+                        label = "Marker Width",
+                        valueText = "${config.strokeWidth.toInt()} pt",
+                        value = config.strokeWidth,
+                        range = 12f..60f,
+                        onValueChange = onSetWidth
+                    )
+                    LabeledSlider(
+                        label = "Opacity",
+                        valueText = "${(config.opacity * 100).toInt()}%",
+                        value = config.opacity,
+                        range = 0.15f..0.7f,
+                        onValueChange = onSetOpacity
+                    )
+                    ColorGrid(InkColorPalette.highlighterColors + InkColorPalette.fullColors.take(8), config.colorArgb, onSetColor)
+                }
+
+                tool == ToolType.ERASER -> {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        EraserMode.entries.forEach { mode ->
+                            FilterChip(
+                                selected = config.eraserMode == mode,
+                                onClick = { onSetEraserMode(mode) },
+                                label = { Text(mode.displayName) }
+                            )
+                        }
+                    }
+                    LabeledSlider(
+                        label = "Eraser Size",
+                        valueText = "${config.eraserRadius.toInt()} pt",
+                        value = config.eraserRadius,
+                        range = 10f..70f,
+                        onValueChange = onSetEraserRadius
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Erase highlighter only", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = config.eraseHighlighterOnly, onCheckedChange = onSetHighlighterOnly)
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = { onClearPage(); onDismiss() },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Clear Current Page")
+                    }
+                }
+
+                tool == ToolType.SHAPE -> {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ShapeType.entries.forEach { st ->
+                            FilterChip(
+                                selected = config.shapeType == st,
+                                onClick = { onSetShapeType(st) },
+                                label = { Text(st.displayName) }
+                            )
+                        }
+                    }
+                    LabeledSlider(
+                        label = "Stroke Width",
+                        valueText = "${"%.1f".format(config.strokeWidth)} pt",
+                        value = config.strokeWidth,
+                        range = 1.5f..16f,
+                        onValueChange = onSetWidth
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Fill inside", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = config.shapeFillEnabled, onCheckedChange = onSetShapeFill)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Text("Dashed outline", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                        Switch(checked = config.shapeDashed, onCheckedChange = onSetShapeDashed)
+                    }
+                    ColorGrid(InkColorPalette.fullColors, config.colorArgb, onSetColor)
+                }
+
+                else -> {
+                    Text(
+                        "Tap or drag directly on the page to use ${tool.displayName}.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun LabeledSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit
+) {
+    Column {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.labelMedium)
+            Text(valueText, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Slider(value = value, onValueChange = onValueChange, valueRange = range)
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ColorGrid(
+    colors: List<Long>,
+    selectedArgb: Long,
+    onSelect: (Long) -> Unit
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+    ) {
+        colors.forEach { argb ->
+            val selected = argb == selectedArgb
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(Color(argb.toInt()))
+                    .border(
+                        width = if (selected) 2.5.dp else 1.dp,
+                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.2f),
+                        shape = CircleShape
+                    )
+                    .clickable { onSelect(argb) }
+            )
+        }
+    }
+}

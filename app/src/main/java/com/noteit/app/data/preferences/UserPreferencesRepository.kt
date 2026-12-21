@@ -1,0 +1,152 @@
+package com.noteit.app.data.preferences
+
+import android.content.Context
+import androidx.datastore.core.DataStore
+import androidx.datastore.preferences.core.Preferences
+import androidx.datastore.preferences.core.booleanPreferencesKey
+import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.longPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.preferencesDataStore
+import com.noteit.app.model.PalmRejectionMode
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.ThemeMode
+import com.noteit.app.model.ToolbarDockPosition
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "noteit_prefs")
+
+data class UserPreferences(
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
+    val motionPredictionEnabled: Boolean = true,
+    val autoShapeSnapEnabled: Boolean = true,
+    val twoFingerUndoEnabled: Boolean = true,
+    val threeFingerRedoEnabled: Boolean = true,
+    val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
+    val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
+    val defaultPaperColorHex: String = "#FFFFFF",
+    val googleAccountEmail: String? = null,
+    val driveRootFolderId: String? = null,
+    val autoSyncEnabled: Boolean = true,
+    val exportPdfOnSync: Boolean = true,
+    val lastSyncTimestampMs: Long = 0L,
+    val lastSyncMessage: String = "Not synced yet"
+)
+
+class UserPreferencesRepository(private val context: Context) {
+    private object Keys {
+        val THEME_MODE = stringPreferencesKey("theme_mode")
+        val PALM_REJECTION = stringPreferencesKey("palm_rejection")
+        val MOTION_PREDICTION = booleanPreferencesKey("motion_prediction")
+        val AUTO_SHAPE_SNAP = booleanPreferencesKey("auto_shape_snap")
+        val TWO_FINGER_UNDO = booleanPreferencesKey("two_finger_undo")
+        val THREE_FINGER_REDO = booleanPreferencesKey("three_finger_redo")
+        val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
+        val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
+        val DEFAULT_PAPER_COLOR = stringPreferencesKey("default_paper_color")
+        val GOOGLE_EMAIL = stringPreferencesKey("google_email")
+        val DRIVE_ROOT_ID = stringPreferencesKey("drive_root_id")
+        val AUTO_SYNC = booleanPreferencesKey("auto_sync")
+        val EXPORT_PDF_ON_SYNC = booleanPreferencesKey("export_pdf_on_sync")
+        val LAST_SYNC_TS = longPreferencesKey("last_sync_ts")
+        val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
+    }
+
+    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
+        UserPreferences(
+            themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
+            palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
+            motionPredictionEnabled = p[Keys.MOTION_PREDICTION] ?: true,
+            autoShapeSnapEnabled = p[Keys.AUTO_SHAPE_SNAP] ?: true,
+            twoFingerUndoEnabled = p[Keys.TWO_FINGER_UNDO] ?: true,
+            threeFingerRedoEnabled = p[Keys.THREE_FINGER_REDO] ?: true,
+            toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
+            defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
+            defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
+            googleAccountEmail = p[Keys.GOOGLE_EMAIL]?.takeIf { it.isNotBlank() },
+            driveRootFolderId = p[Keys.DRIVE_ROOT_ID]?.takeIf { it.isNotBlank() },
+            autoSyncEnabled = p[Keys.AUTO_SYNC] ?: true,
+            exportPdfOnSync = p[Keys.EXPORT_PDF_ON_SYNC] ?: true,
+            lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
+            lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet"
+        )
+    }
+
+    suspend fun current(): UserPreferences = preferencesFlow.first()
+
+    suspend fun setThemeMode(mode: ThemeMode) {
+        context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
+    }
+
+    suspend fun setPalmRejectionMode(mode: PalmRejectionMode) {
+        context.dataStore.edit { it[Keys.PALM_REJECTION] = mode.name }
+    }
+
+    suspend fun setMotionPrediction(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.MOTION_PREDICTION] = enabled }
+    }
+
+    suspend fun setAutoShapeSnap(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SHAPE_SNAP] = enabled }
+    }
+
+    suspend fun setTwoFingerUndo(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.TWO_FINGER_UNDO] = enabled }
+    }
+
+    suspend fun setThreeFingerRedo(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.THREE_FINGER_REDO] = enabled }
+    }
+
+    suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {
+        context.dataStore.edit { it[Keys.TOOLBAR_DOCK] = position.name }
+    }
+
+    suspend fun setDefaultTemplate(template: PaperTemplate) {
+        context.dataStore.edit { it[Keys.DEFAULT_TEMPLATE] = template.name }
+    }
+
+    suspend fun setDefaultPaperColorHex(hex: String) {
+        context.dataStore.edit { it[Keys.DEFAULT_PAPER_COLOR] = hex }
+    }
+
+    suspend fun setGoogleAccountEmail(email: String?) {
+        context.dataStore.edit {
+            if (email.isNullOrBlank()) {
+                it.remove(Keys.GOOGLE_EMAIL)
+                it.remove(Keys.DRIVE_ROOT_ID)
+            } else {
+                it[Keys.GOOGLE_EMAIL] = email
+            }
+        }
+    }
+
+    suspend fun setDriveRootFolderId(folderId: String?) {
+        context.dataStore.edit {
+            if (folderId.isNullOrBlank()) it.remove(Keys.DRIVE_ROOT_ID) else it[Keys.DRIVE_ROOT_ID] = folderId
+        }
+    }
+
+    suspend fun setAutoSyncEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.AUTO_SYNC] = enabled }
+    }
+
+    suspend fun setExportPdfOnSync(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.EXPORT_PDF_ON_SYNC] = enabled }
+    }
+
+    suspend fun setLastSync(timestampMs: Long, message: String) {
+        context.dataStore.edit {
+            it[Keys.LAST_SYNC_TS] = timestampMs
+            it[Keys.LAST_SYNC_MSG] = message
+        }
+    }
+
+    private inline fun <reified T : Enum<T>> parseEnum(value: String?, fallback: T): T {
+        if (value == null) return fallback
+        return runCatching { enumValueOf<T>(value) }.getOrDefault(fallback)
+    }
+}

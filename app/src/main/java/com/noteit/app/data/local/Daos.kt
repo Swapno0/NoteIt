@@ -1,0 +1,177 @@
+package com.noteit.app.data.local
+
+import androidx.room.Dao
+import androidx.room.Delete
+import androidx.room.Insert
+import androidx.room.OnConflictStrategy
+import androidx.room.Query
+import androidx.room.Update
+import kotlinx.coroutines.flow.Flow
+
+@Dao
+interface FolderDao {
+    @Query("SELECT * FROM folders WHERE isDeleted = 0 ORDER BY name COLLATE NOCASE ASC")
+    fun observeAllActive(): Flow<List<FolderEntity>>
+
+    @Query("SELECT * FROM folders WHERE isDeleted = 0")
+    suspend fun getAllActive(): List<FolderEntity>
+
+    @Query("SELECT * FROM folders")
+    suspend fun getAllIncludingDeleted(): List<FolderEntity>
+
+    @Query("SELECT * FROM folders WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): FolderEntity?
+
+    @Query("SELECT * FROM folders WHERE driveFolderId = :driveFolderId LIMIT 1")
+    suspend fun getByDriveId(driveFolderId: String): FolderEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(folder: FolderEntity)
+
+    @Update
+    suspend fun update(folder: FolderEntity)
+
+    @Query("UPDATE folders SET isDeleted = 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun markDeleted(id: String, status: String, now: Long)
+
+    @Query("DELETE FROM folders WHERE id = :id")
+    suspend fun hardDelete(id: String)
+}
+
+@Dao
+interface NotebookDao {
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 0 ORDER BY updatedAt DESC")
+    fun observeAllActive(): Flow<List<NotebookEntity>>
+
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 ORDER BY updatedAt DESC")
+    fun observeTrash(): Flow<List<NotebookEntity>>
+
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 0")
+    suspend fun getAllActive(): List<NotebookEntity>
+
+    @Query("SELECT * FROM notebooks")
+    suspend fun getAllIncludingDeleted(): List<NotebookEntity>
+
+    @Query("SELECT * FROM notebooks WHERE id = :id LIMIT 1")
+    fun observeById(id: String): Flow<NotebookEntity?>
+
+    @Query("SELECT * FROM notebooks WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): NotebookEntity?
+
+    @Query("SELECT * FROM notebooks WHERE driveFileId = :driveFileId LIMIT 1")
+    suspend fun getByDriveFileId(driveFileId: String): NotebookEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(notebook: NotebookEntity)
+
+    @Update
+    suspend fun update(notebook: NotebookEntity)
+
+    @Query("UPDATE notebooks SET isDeleted = 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun moveToTrash(id: String, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET isDeleted = 0, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun restoreFromTrash(id: String, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET isFavorite = :favorite, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun setFavorite(id: String, favorite: Boolean, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET folderId = :folderId, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun moveToFolder(id: String, folderId: String?, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET title = :title, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun rename(id: String, title: String, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET lastOpenedAt = :now WHERE id = :id")
+    suspend fun touchLastOpened(id: String, now: Long)
+
+    @Query("UPDATE notebooks SET pageCount = :count, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun updatePageCountAndDirty(id: String, count: Int, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET syncStatus = :status, updatedAt = :now WHERE id = :id")
+    suspend fun markDirty(id: String, status: String, now: Long)
+
+    @Query("UPDATE notebooks SET thumbnailPath = :path WHERE id = :id")
+    suspend fun updateThumbnail(id: String, path: String?)
+
+    @Query("DELETE FROM notebooks WHERE id = :id")
+    suspend fun hardDelete(id: String)
+
+    @Query("DELETE FROM notebooks WHERE isDeleted = 1")
+    suspend fun emptyTrash()
+}
+
+@Dao
+interface PageDao {
+    @Query("SELECT * FROM pages WHERE notebookId = :notebookId ORDER BY pageIndex ASC")
+    fun observePages(notebookId: String): Flow<List<PageEntity>>
+
+    @Query("SELECT * FROM pages WHERE notebookId = :notebookId ORDER BY pageIndex ASC")
+    suspend fun getPages(notebookId: String): List<PageEntity>
+
+    @Query("SELECT * FROM pages WHERE id = :pageId LIMIT 1")
+    suspend fun getById(pageId: String): PageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(page: PageEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(pages: List<PageEntity>)
+
+    @Query("UPDATE pages SET contentJson = :contentJson, updatedAt = :now WHERE id = :pageId")
+    suspend fun updateContent(pageId: String, contentJson: String, now: Long)
+
+    @Query("UPDATE pages SET template = :template, paperColorHex = :paperColorHex, updatedAt = :now WHERE id = :pageId")
+    suspend fun updateStyle(pageId: String, template: String, paperColorHex: String, now: Long)
+
+    @Query("DELETE FROM pages WHERE id = :pageId")
+    suspend fun deleteById(pageId: String)
+
+    @Query("DELETE FROM pages WHERE notebookId = :notebookId")
+    suspend fun deleteByNotebookId(notebookId: String)
+}
+
+@Dao
+interface PenPresetDao {
+    @Query("SELECT * FROM pen_presets ORDER BY sortOrder ASC")
+    fun observeAll(): Flow<List<PenPresetEntity>>
+
+    @Query("SELECT * FROM pen_presets ORDER BY sortOrder ASC")
+    suspend fun getAll(): List<PenPresetEntity>
+
+    @Query("SELECT COUNT(*) FROM pen_presets")
+    suspend fun count(): Int
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(preset: PenPresetEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(presets: List<PenPresetEntity>)
+
+    @Delete
+    suspend fun delete(preset: PenPresetEntity)
+
+    @Query("DELETE FROM pen_presets WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("DELETE FROM pen_presets")
+    suspend fun clearAll()
+}
+
+@Dao
+interface SyncedBlockDao {
+    @Query("SELECT * FROM synced_blocks")
+    fun observeAll(): Flow<List<SyncedBlockEntity>>
+
+    @Query("SELECT * FROM synced_blocks")
+    suspend fun getAll(): List<SyncedBlockEntity>
+
+    @Query("SELECT * FROM synced_blocks WHERE syncGroupId = :id LIMIT 1")
+    suspend fun getById(id: String): SyncedBlockEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: SyncedBlockEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAll(items: List<SyncedBlockEntity>)
+}

@@ -1,0 +1,409 @@
+package com.noteit.app.model
+
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+
+@Serializable
+enum class ToolType(val displayName: String) {
+    FOUNTAIN("Fountain"),
+    BALLPOINT("Ballpoint"),
+    BRUSH("Brush"),
+    PENCIL("Pencil"),
+    HIGHLIGHTER("Highlighter"),
+    ERASER("Eraser"),
+    LASSO("Lasso"),
+    SHAPE("Shape"),
+    TEXT("Text"),
+    BLOCK("Blocks"),
+    IMAGE("Image"),
+    LASER("Laser"),
+    HAND("Pan / Zoom");
+
+    val isInkPen: Boolean
+        get() = this == FOUNTAIN || this == BALLPOINT || this == BRUSH || this == PENCIL
+
+    val isDrawingTool: Boolean
+        get() = isInkPen || this == HIGHLIGHTER
+}
+
+@Serializable
+enum class EraserMode(val displayName: String) {
+    STROKE("Whole Stroke"),
+    PARTIAL("Partial")
+}
+
+@Serializable
+enum class ShapeType(val displayName: String) {
+    LINE("Line"),
+    ARROW("Arrow"),
+    RECTANGLE("Rectangle"),
+    ROUNDED_RECT("Rounded"),
+    OVAL("Circle"),
+    TRIANGLE("Triangle"),
+    STAR("Star")
+}
+
+@Serializable
+enum class PaperTemplate(val displayName: String) {
+    BLANK("Blank"),
+    RULED("Lined"),
+    GRID("Grid"),
+    DOTTED("Dotted"),
+    CORNELL("Cornell"),
+    TODO_LIST("To-Do")
+}
+
+@Serializable
+enum class CoverStyle(val displayName: String) {
+    MINIMAL("Minimal"),
+    LEATHER("Leather"),
+    GRADIENT("Gradient"),
+    LINEN("Linen")
+}
+
+@Serializable
+enum class SyncStatus {
+    LOCAL_ONLY,
+    SYNCED,
+    DIRTY,
+    CONFLICT
+}
+
+@Serializable
+enum class ThemeMode(val displayName: String) {
+    SYSTEM("System"),
+    LIGHT("Light"),
+    DARK("Dark")
+}
+
+@Serializable
+enum class PalmRejectionMode(val displayName: String) {
+    AUTO_STYLUS_PRIORITY("Auto (Stylus Priority)"),
+    STYLUS_ONLY("Stylus Only"),
+    OFF("Allow Finger & Stylus")
+}
+
+@Serializable
+enum class ToolbarDockPosition(val displayName: String) {
+    TOP("Top"),
+    LEFT("Left"),
+    RIGHT("Right"),
+    FLOATING("Floating")
+}
+
+@Serializable
+data class StrokePoint(
+    val x: Float,
+    val y: Float,
+    val pressure: Float = 0.5f,
+    val timestampMs: Long = 0L
+)
+
+@Serializable
+data class InkStroke(
+    val id: String,
+    val toolType: ToolType,
+    val colorArgb: Long,
+    val strokeWidth: Float,
+    val opacity: Float = 1f,
+    val pressureSensitivity: Float = 0.65f,
+    val smoothing: Float = 0.45f,
+    val points: List<StrokePoint>
+)
+
+@Serializable
+data class CanvasShape(
+    val id: String,
+    val shapeType: ShapeType,
+    val startX: Float,
+    val startY: Float,
+    val endX: Float,
+    val endY: Float,
+    val strokeColorArgb: Long,
+    val fillColorArgb: Long? = null,
+    val strokeWidth: Float = 4f,
+    val opacity: Float = 1f,
+    val dashed: Boolean = false
+)
+
+@Serializable
+data class CanvasTextBox(
+    val id: String,
+    val x: Float,
+    val y: Float,
+    val width: Float = 360f,
+    val text: String,
+    val fontSizeSp: Float = 22f,
+    val colorArgb: Long = 0xFF1E293B,
+    val backgroundColorArgb: Long? = null,
+    val isBold: Boolean = false,
+    val isItalic: Boolean = false
+)
+
+@Serializable
+data class CanvasImage(
+    val id: String,
+    val fileName: String,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val rotationDeg: Float = 0f,
+    val opacity: Float = 1f
+)
+
+@Serializable
+enum class BlockType(val displayName: String) {
+    HEADER_1("Heading 1"),
+    HEADER_2("Heading 2"),
+    HEADER_3("Heading 3"),
+    CALLOUT("Callout"),
+    QUOTE("Quote"),
+    TABS("Tabs"),
+    COLUMNS("Columns"),
+    TOGGLE("Toggle"),
+    COLOR_SECTION("Color Box")
+}
+
+@Serializable
+enum class NotionColor(
+    val displayName: String,
+    val lightBgArgb: Long,
+    val darkBgArgb: Long,
+    val accentArgb: Long,
+    val borderArgb: Long
+) {
+    DEFAULT("Default", 0xFFF8FAFC, 0xFF1F2430, 0xFF475569, 0xFFE2E8F0),
+    GRAY("Gray", 0xFFF1F1EF, 0xFF2D3139, 0xFF787774, 0xFFDADAD6),
+    BROWN("Brown", 0xFFF4EEEE, 0xFF3E2D26, 0xFF9F6B53, 0xFFE3D2CC),
+    ORANGE("Orange", 0xFFFBECDD, 0xFF47301F, 0xFFD9730D, 0xFFF3CFA8),
+    YELLOW("Yellow", 0xFFFBF3DB, 0xFF463B22, 0xFFCB912F, 0xFFF2DC9B),
+    GREEN("Green", 0xFFEDF3EC, 0xFF21382C, 0xFF448361, 0xFFC5DFC2),
+    BLUE("Blue", 0xFFE7F3F8, 0xFF1D3347, 0xFF337EA9, 0xFFB8DDF0),
+    PURPLE("Purple", 0xFFF6F3F9, 0xFF342742, 0xFF9065B0, 0xFFDACAE8),
+    PINK("Pink", 0xFFFAF1F5, 0xFF432535, 0xFFC14C8A, 0xFFECBDD3),
+    RED("Red", 0xFFFDEBEC, 0xFF472726, 0xFFD44C47, 0xFFF5BFC2)
+}
+
+@Serializable
+data class TabItem(
+    val id: String,
+    val title: String,
+    val body: String = ""
+)
+
+@Serializable
+data class ColumnItem(
+    val id: String,
+    val header: String = "",
+    val body: String = "",
+    val color: NotionColor = NotionColor.DEFAULT
+)
+
+@Serializable
+data class CanvasBlock(
+    val id: String,
+    val blockType: BlockType,
+    val x: Float,
+    val y: Float,
+    val width: Float,
+    val height: Float,
+    val title: String = "",
+    val body: String = "",
+    val icon: String = "💡",
+    val color: NotionColor = NotionColor.BLUE,
+    val tabs: List<TabItem> = emptyList(),
+    val activeTabIndex: Int = 0,
+    val columns: List<ColumnItem> = emptyList(),
+    val isExpanded: Boolean = true,
+    val syncGroupId: String? = null,
+    val sourceNotebookId: String? = null,
+    val sourceNotebookTitle: String? = null,
+    val sourcePageIndex: Int? = null
+)
+
+@Serializable
+data class PenPresetBundle(
+    val id: String,
+    val label: String,
+    val toolType: String,
+    val colorArgb: Long,
+    val strokeWidth: Float,
+    val opacity: Float,
+    val pressureSensitivity: Float,
+    val smoothing: Float,
+    val sortOrder: Int
+)
+
+@Serializable
+data class AccountPresetsPayload(
+    val updatedAt: Long,
+    val presets: List<PenPresetBundle>
+)
+
+@Serializable
+data class SyncedBlockPayload(
+    val blockType: BlockType,
+    val title: String = "",
+    val body: String = "",
+    val icon: String = "💡",
+    val color: NotionColor = NotionColor.BLUE,
+    val tabs: List<TabItem> = emptyList(),
+    val activeTabIndex: Int = 0,
+    val columns: List<ColumnItem> = emptyList(),
+    val isExpanded: Boolean = true
+)
+
+@Serializable
+data class SyncedBlockRecord(
+    val syncGroupId: String,
+    val payload: SyncedBlockPayload,
+    val updatedAt: Long
+)
+
+@Serializable
+data class AccountSyncedBlocksPayload(
+    val updatedAt: Long,
+    val items: List<SyncedBlockRecord>
+)
+
+@Serializable
+data class PageContent(
+    val strokes: List<InkStroke> = emptyList(),
+    val shapes: List<CanvasShape> = emptyList(),
+    val textBoxes: List<CanvasTextBox> = emptyList(),
+    val images: List<CanvasImage> = emptyList(),
+    val blocks: List<CanvasBlock> = emptyList()
+) {
+    val isEmpty: Boolean
+        get() = strokes.isEmpty() && shapes.isEmpty() && textBoxes.isEmpty() && images.isEmpty() && blocks.isEmpty()
+}
+
+object PageContentSerializer {
+    val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = true
+        isLenient = true
+    }
+
+    fun encode(content: PageContent): String = json.encodeToString(content)
+
+    fun decode(raw: String): PageContent {
+        if (raw.isBlank()) return PageContent()
+        return runCatching { json.decodeFromString<PageContent>(raw) }.getOrDefault(PageContent())
+    }
+}
+
+@Serializable
+data class PageExportBundle(
+    val id: String,
+    val pageIndex: Int,
+    val widthPt: Float,
+    val heightPt: Float,
+    val template: String,
+    val paperColorHex: String,
+    val pdfPageIndex: Int?,
+    val content: PageContent,
+    val updatedAt: Long
+)
+
+@Serializable
+data class NotebookExportBundle(
+    val schemaVersion: Int = 1,
+    val id: String,
+    val title: String,
+    val folderId: String?,
+    val coverColorHex: String,
+    val coverStyle: String,
+    val defaultTemplate: String,
+    val defaultPaperColorHex: String,
+    val isFavorite: Boolean,
+    val hasPdfBackground: Boolean,
+    val pdfFileName: String?,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val pages: List<PageExportBundle>,
+    val embeddedImagesBase64: Map<String, String> = emptyMap()
+)
+
+object PaperColorPalette {
+    val options = listOf(
+        "#FFFFFF" to "Pure White",
+        "#FAF6EE" to "Warm Cream",
+        "#F1F1EF" to "Notion Gray",
+        "#FBF3DB" to "Notion Yellow",
+        "#EDF3EC" to "Notion Green",
+        "#E7F3F8" to "Notion Blue",
+        "#F6F3F9" to "Notion Purple",
+        "#FAF1F5" to "Notion Pink",
+        "#FBECDD" to "Notion Orange",
+        "#1E222B" to "Dark Slate",
+        "#12141A" to "Midnight"
+    )
+
+    fun isDarkPaper(hex: String): Boolean {
+        return try {
+            val clean = hex.removePrefix("#")
+            val rgb = clean.toLong(16)
+            val r = (rgb shr 16) and 0xFF
+            val g = (rgb shr 8) and 0xFF
+            val b = rgb and 0xFF
+            val luminance = 0.299 * r + 0.587 * g + 0.114 * b
+            luminance < 128.0
+        } catch (_: Exception) {
+            false
+        }
+    }
+}
+
+object CoverColorPalette {
+    val options = listOf(
+        "#4F46E5", // Indigo
+        "#0EA5E9", // Sky
+        "#10B981", // Emerald
+        "#F59E0B", // Amber
+        "#EF4444", // Coral Red
+        "#8B5CF6", // Violet
+        "#EC4899", // Rose
+        "#334155", // Slate
+        "#78350F", // Espresso
+        "#0F766E"  // Teal
+    )
+}
+
+object InkColorPalette {
+    val quickColors = listOf(
+        0xFF1E293B, // Graphite Black
+        0xFF2563EB, // Cobalt Blue
+        0xFFDC2626, // Crimson
+        0xFF16A34A, // Forest Green
+        0xFF7C3AED  // Royal Purple
+    )
+
+    val fullColors = listOf(
+        0xFF000000, 0xFF1E293B, 0xFF475569, 0xFF94A3B8, 0xFFFFFFFF,
+        0xFFDC2626, 0xFFEA580C, 0xFFD97706, 0xFFEAB308, 0xFF65A30D,
+        0xFF16A34A, 0xFF0D9488, 0xFF0284C7, 0xFF2563EB, 0xFF4F46E5,
+        0xFF7C3AED, 0xFF9333EA, 0xFFC026D3, 0xFFDB2777, 0xFF92400E
+    )
+
+    val highlighterColors = listOf(
+        0xFFFDE047, // Sunny Yellow
+        0xFF86EFAC, // Mint Green
+        0xFF93C5FD, // Sky Blue
+        0xFFF9A8D4, // Soft Pink
+        0xFFFDBA74, // Peach Orange
+        0xFFC4B5FD  // Lavender
+    )
+}
+
+object PageSizes {
+    // Base logical canvas coordinates (A4 portrait ratio)
+    const val A4_WIDTH = 1200f
+    const val A4_HEIGHT = 1697f
+    const val A4_LANDSCAPE_WIDTH = 1697f
+    const val A4_LANDSCAPE_HEIGHT = 1200f
+    const val LETTER_WIDTH = 1200f
+    const val LETTER_HEIGHT = 1553f
+}

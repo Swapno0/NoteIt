@@ -1,0 +1,448 @@
+package com.noteit.app.data.repository
+
+import android.content.Context
+import android.net.Uri
+import com.noteit.app.data.local.FolderEntity
+import com.noteit.app.data.local.NoteItDatabase
+import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.local.PageEntity
+import com.noteit.app.data.local.PenPresetEntity
+import com.noteit.app.data.local.SyncedBlockEntity
+import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CoverStyle
+import com.noteit.app.model.NotionPageTemplate
+import com.noteit.app.model.NotionTemplates
+import com.noteit.app.model.PageContent
+import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageSizes
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.SyncedBlockPayload
+import com.noteit.app.model.SyncStatus
+import com.noteit.app.model.ToolType
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
+import java.io.File
+import java.util.UUID
+
+class NoteRepository(
+    private val context: Context,
+    private val db: NoteItDatabase
+) {
+    private val folderDao = db.folderDao()
+    private val notebookDao = db.notebookDao()
+    private val pageDao = db.pageDao()
+    private val penPresetDao = db.penPresetDao()
+    private val syncedBlockDao = db.syncedBlockDao()
+
+    var onLocalDataChanged: (() -> Unit)? = null
+
+    private fun notifyChanged() {
+        onLocalDataChanged?.invoke()
+    }
+
+    val pdfDir: File get() = File(context.filesDir, "pdfs").apply { mkdirs() }
+    val imageDir: File get() = File(context.filesDir, "images").apply { mkdirs() }
+    val thumbnailDir: File get() = File(context.filesDir, "thumbnails").apply { mkdirs() }
+
+    fun observeFolders(): Flow<List<FolderEntity>> = folderDao.observeAllActive()
+    fun observeNotebooks(): Flow<List<NotebookEntity>> = notebookDao.observeAllActive()
+    fun observeTrash(): Flow<List<NotebookEntity>> = notebookDao.observeTrash()
+    fun observeNotebook(id: String): Flow<NotebookEntity?> = notebookDao.observeById(id)
+    fun observePages(notebookId: String): Flow<List<PageEntity>> = pageDao.observePages(notebookId)
+    fun observePenPresets(): Flow<List<PenPresetEntity>> = penPresetDao.observeAll()
+
+    suspend fun getAllFoldersIncludingDeleted(): List<FolderEntity> = folderDao.getAllIncludingDeleted()
+    suspend fun getAllNotebooksIncludingDeleted(): List<NotebookEntity> = notebookDao.getAllIncludingDeleted()
+    suspend fun getFolderById(id: String): FolderEntity? = folderDao.getById(id)
+    suspend fun getNotebookById(id: String): NotebookEntity? = notebookDao.getById(id)
+    suspend fun getPages(notebookId: String): List<PageEntity> = pageDao.getPages(notebookId)
+
+    suspend fun createFolder(
+        name: String,
+        parentFolderId: String? = null,
+        colorHex: String = "#4F46E5"
+    ): FolderEntity {
+        val now = System.currentTimeMillis()
+        val folder = FolderEntity(
+            id = UUID.randomUUID().toString(),
+            name = name.trim().ifEmpty { "Untitled Folder" },
+            parentFolderId = parentFolderId,
+            colorHex = colorHex,
+            syncStatus = SyncStatus.DIRTY.name,
+            createdAt = now,
+            updatedAt = now
+        )
+        folderDao.upsert(folder)
+        notifyChanged()
+        return folder
+    }
+
+    suspend fun renameFolder(id: String, newName: String) {
+        val folder = folderDao.getById(id) ?: return
+        folderDao.update(
+            folder.copy(
+                name = newName.trim().ifEmpty { folder.name },
+                syncStatus = SyncStatus.DIRTY.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+    }
+
+    suspend fun deleteFolder(id: String) {
+        val now = System.currentTimeMillis()
+        // Move child notebooks to root safely before soft-deleting folder
+        val notebooks = notebookDao.getAllActive().filter { it.folderId == id }
+        notebooks.forEach {
+            notebookDao.moveToFolder(it.id, null, SyncStatus.DIRTY.name, now)
+        }
+        val childFolders = folderDao.getAllActive().filter { it.parentFolderId == id }
+        childFolders.forEach {
+            folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
+        }
+        folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
+    }
+
+    suspend fun createNotebook(
+        title: String,
+        folderId: String? = null,
+        coverColorHex: String = "#4F46E5",
+        coverStyle: CoverStyle = CoverStyle.MINIMAL,
+        template: PaperTemplate = PaperTemplate.RULED,
+        paperColorHex: String = "#FFFFFF",
+        widthPt: Float = PageSizes.A4_WIDTH,
+        heightPt: Float = PageSizes.A4_HEIGHT,
+        initialPageCount: Int = 1,
+        notionStarter: NotionPageTemplate? = null
+    ): NotebookEntity {
+        val now = System.currentTimeMillis()
+        val notebookId = UUID.randomUUID().toString()
+        val count = initialPageCount.coerceAtLeast(1)
+        val effectivePaperHex = notionStarter?.paperColorHex ?: paperColorHex
+        val effectiveTemplate = if (notionStarter != null) PaperTemplate.BLANK else template
+        val notebook = NotebookEntity(
+            id = notebookId,
+            title = title.trim().ifEmpty { "Untitled Note" },
+            folderId = folderId,
+            coverColorHex = coverColorHex,
+            coverStyle = coverStyle.name,
+            defaultTemplate = effectiveTemplate.name,
+            defaultPaperColorHex = effectivePaperHex,
+            pageCount = count,
+            syncStatus = SyncStatus.DIRTY.name,
+            createdAt = now,
+            updatedAt = now,
+            lastOpenedAt = now
+        )
+        notebookDao.upsert(notebook)
+        val starterJson = notionStarter?.let {
+            PageContentSerializer.encode(NotionTemplates.createTemplateContent(it))
+        }
+        val pages = (0 until count).map { idx ->
+            PageEntity(
+                id = UUID.randomUUID().toString(),
+                notebookId = notebookId,
+                pageIndex = idx,
+                widthPt = widthPt,
+                heightPt = heightPt,
+                template = effectiveTemplate.name,
+                paperColorHex = effectivePaperHex,
+                contentJson = if (idx == 0 && starterJson != null) starterJson else "",
+                updatedAt = now
+            )
+        }
+        pageDao.upsertAll(pages)
+        return notebook
+    }
+
+    suspend fun duplicateNotebook(notebookId: String): NotebookEntity? {
+        val src = notebookDao.getById(notebookId) ?: return null
+        val srcPages = pageDao.getPages(notebookId)
+        val now = System.currentTimeMillis()
+        val newId = UUID.randomUUID().toString()
+        val newPdfName = if (src.pdfFileName != null) {
+            val srcFile = File(pdfDir, src.pdfFileName)
+            if (srcFile.exists()) {
+                val targetName = "$newId.pdf"
+                srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
+                targetName
+            } else null
+        } else null
+
+        val copy = src.copy(
+            id = newId,
+            title = "${src.title} (Copy)",
+            pdfFileName = newPdfName,
+            driveFileId = null,
+            drivePdfFileId = null,
+            syncStatus = SyncStatus.DIRTY.name,
+            createdAt = now,
+            updatedAt = now,
+            lastOpenedAt = now,
+            lastSyncedAt = 0L
+        )
+        notebookDao.upsert(copy)
+        pageDao.upsertAll(
+            srcPages.map { p ->
+                p.copy(
+                    id = UUID.randomUUID().toString(),
+                    notebookId = newId,
+                    updatedAt = now
+                )
+            }
+        )
+        return copy
+    }
+
+    suspend fun renameNotebook(id: String, title: String) {
+        notebookDao.rename(id, title.trim().ifEmpty { "Untitled Note" }, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun moveNotebookToFolder(id: String, folderId: String?) {
+        notebookDao.moveToFolder(id, folderId, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun setFavorite(id: String, favorite: Boolean) {
+        notebookDao.setFavorite(id, favorite, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun moveToTrash(id: String) {
+        notebookDao.moveToTrash(id, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun restoreFromTrash(id: String) {
+        notebookDao.restoreFromTrash(id, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun deletePermanently(id: String) {
+        val nb = notebookDao.getById(id)
+        nb?.pdfFileName?.let { File(pdfDir, it).delete() }
+        nb?.thumbnailPath?.let { File(it).delete() }
+        pageDao.deleteByNotebookId(id)
+        notebookDao.hardDelete(id)
+    }
+
+    suspend fun emptyTrash() {
+        val trashed = notebookDao.getAllIncludingDeleted().filter { it.isDeleted }
+        trashed.forEach { deletePermanently(it.id) }
+    }
+
+    suspend fun touchOpened(notebookId: String) {
+        notebookDao.touchLastOpened(notebookId, System.currentTimeMillis())
+    }
+
+    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent) {
+        val now = System.currentTimeMillis()
+        pageDao.updateContent(pageId, PageContentSerializer.encode(content), now)
+        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        notifyChanged()
+    }
+
+    suspend fun updatePageStyle(
+        notebookId: String,
+        pageId: String,
+        template: PaperTemplate,
+        paperColorHex: String
+    ) {
+        val now = System.currentTimeMillis()
+        pageDao.updateStyle(pageId, template.name, paperColorHex, now)
+        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+    }
+
+    suspend fun addPage(
+        notebookId: String,
+        afterIndex: Int? = null,
+        template: PaperTemplate? = null,
+        paperColorHex: String? = null
+    ): PageEntity {
+        val nb = notebookDao.getById(notebookId)
+        val existing = pageDao.getPages(notebookId).toMutableList()
+        val now = System.currentTimeMillis()
+        val insertAt = (afterIndex?.plus(1) ?: existing.size).coerceIn(0, existing.size)
+        val newPage = PageEntity(
+            id = UUID.randomUUID().toString(),
+            notebookId = notebookId,
+            pageIndex = insertAt,
+            widthPt = existing.lastOrNull()?.widthPt ?: PageSizes.A4_WIDTH,
+            heightPt = existing.lastOrNull()?.heightPt ?: PageSizes.A4_HEIGHT,
+            template = template?.name ?: nb?.defaultTemplate ?: PaperTemplate.RULED.name,
+            paperColorHex = paperColorHex ?: nb?.defaultPaperColorHex ?: "#FFFFFF",
+            contentJson = "",
+            updatedAt = now
+        )
+        existing.add(insertAt, newPage)
+        val reindexed = existing.mapIndexed { idx, p -> p.copy(pageIndex = idx) }
+        pageDao.upsertAll(reindexed)
+        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
+        return reindexed[insertAt]
+    }
+
+    suspend fun duplicatePage(notebookId: String, pageId: String): PageEntity? {
+        val existing = pageDao.getPages(notebookId).toMutableList()
+        val idx = existing.indexOfFirst { it.id == pageId }
+        if (idx < 0) return null
+        val src = existing[idx]
+        val now = System.currentTimeMillis()
+        val copy = src.copy(
+            id = UUID.randomUUID().toString(),
+            updatedAt = now
+        )
+        existing.add(idx + 1, copy)
+        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i) }
+        pageDao.upsertAll(reindexed)
+        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
+        return reindexed[idx + 1]
+    }
+
+    suspend fun deletePage(notebookId: String, pageId: String): Boolean {
+        val existing = pageDao.getPages(notebookId).toMutableList()
+        if (existing.size <= 1) return false
+        val removed = existing.removeAll { it.id == pageId }
+        if (!removed) return false
+        val now = System.currentTimeMillis()
+        pageDao.deleteById(pageId)
+        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i) }
+        pageDao.upsertAll(reindexed)
+        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
+        return true
+    }
+
+    suspend fun reorderPage(notebookId: String, fromIndex: Int, toIndex: Int) {
+        val existing = pageDao.getPages(notebookId).toMutableList()
+        if (fromIndex !in existing.indices || toIndex !in existing.indices || fromIndex == toIndex) return
+        val moved = existing.removeAt(fromIndex)
+        existing.add(toIndex, moved)
+        val now = System.currentTimeMillis()
+        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i, updatedAt = now) }
+        pageDao.upsertAll(reindexed)
+        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+    }
+
+    suspend fun savePenPreset(
+        label: String,
+        toolType: ToolType,
+        colorArgb: Long,
+        strokeWidth: Float,
+        opacity: Float,
+        pressureSensitivity: Float,
+        smoothing: Float
+    ): PenPresetEntity {
+        val count = penPresetDao.count()
+        val preset = PenPresetEntity(
+            id = UUID.randomUUID().toString(),
+            label = label.ifBlank { toolType.displayName },
+            toolType = toolType.name,
+            colorArgb = colorArgb,
+            strokeWidth = strokeWidth,
+            opacity = opacity,
+            pressureSensitivity = pressureSensitivity,
+            smoothing = smoothing,
+            sortOrder = count
+        )
+        penPresetDao.upsert(preset)
+        notifyChanged()
+        return preset
+    }
+
+    suspend fun deletePenPreset(id: String) {
+        penPresetDao.deleteById(id)
+        notifyChanged()
+    }
+
+    suspend fun getAllPenPresets(): List<PenPresetEntity> = penPresetDao.getAll()
+
+    suspend fun replacePenPresetsFromCloud(presets: List<PenPresetEntity>) {
+        if (presets.isEmpty()) return
+        penPresetDao.clearAll()
+        penPresetDao.upsertAll(presets)
+    }
+
+    // Live Synced Blocks across multiple notebooks
+    fun observeSyncedBlocks(): Flow<Map<String, SyncedBlockPayload>> {
+        return syncedBlockDao.observeAll().map { rows ->
+            rows.mapNotNull { row ->
+                runCatching {
+                    row.syncGroupId to PageContentSerializer.json.decodeFromString<SyncedBlockPayload>(row.payloadJson)
+                }.getOrNull()
+            }.toMap()
+        }
+    }
+
+    suspend fun getAllSyncedBlockEntities(): List<SyncedBlockEntity> = syncedBlockDao.getAll()
+
+    suspend fun upsertSyncedBlock(
+        syncGroupId: String,
+        payload: SyncedBlockPayload,
+        updatedAt: Long = System.currentTimeMillis()
+    ) {
+        val json = PageContentSerializer.json.encodeToString(payload)
+        syncedBlockDao.upsert(SyncedBlockEntity(syncGroupId, json, updatedAt))
+        notifyChanged()
+    }
+
+    suspend fun upsertSyncedBlockEntities(items: List<SyncedBlockEntity>) {
+        if (items.isEmpty()) return
+        syncedBlockDao.upsertAll(items)
+    }
+
+    /**
+     * Appends a block (e.g., mirrored synced block or Flexcil reference callout) onto a page in another notebook.
+     */
+    suspend fun appendBlockToPage(notebookId: String, pageIndex: Int, block: CanvasBlock): Boolean {
+        val pages = pageDao.getPages(notebookId)
+        if (pages.isEmpty()) return false
+        val target = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return false
+        val current = PageContentSerializer.decode(target.contentJson)
+        val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
+        val placed = block.copy(
+            id = UUID.randomUUID().toString(),
+            x = 70f,
+            y = yOffset
+        )
+        val updated = current.copy(blocks = current.blocks + placed)
+        savePageContent(notebookId, target.id, updated)
+        return true
+    }
+
+    /**
+     * Removes the untouched seeded welcome sample when restoring a user's existing Drive library on a fresh install.
+     */
+    suspend fun removeUntouchedSeededStarter() {
+        notebookDao.getById("notebook-welcome")?.let { deletePermanently(it.id) }
+        folderDao.getById("folder-getting-started")?.let { folderDao.hardDelete(it.id) }
+    }
+
+    suspend fun importImageFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val fileName = "img_${UUID.randomUUID()}.png"
+            val target = File(imageDir, fileName)
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            } ?: return@runCatching null
+            fileName
+        }.getOrNull()
+    }
+
+    fun imageFile(fileName: String): File = File(imageDir, fileName)
+    fun pdfFile(fileName: String): File = File(pdfDir, fileName)
+
+    suspend fun upsertSyncedFolder(folder: FolderEntity) = folderDao.upsert(folder)
+    suspend fun hardDeleteFolder(id: String) = folderDao.hardDelete(id)
+    suspend fun upsertSyncedNotebook(notebook: NotebookEntity, pages: List<PageEntity>) {
+        notebookDao.upsert(notebook)
+        pageDao.deleteByNotebookId(notebook.id)
+        pageDao.upsertAll(pages)
+    }
+    suspend fun updateNotebookSyncState(notebook: NotebookEntity) = notebookDao.upsert(notebook)
+    suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
+}

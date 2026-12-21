@@ -1,0 +1,344 @@
+package com.noteit.app.ui.library
+
+import android.content.Intent
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.noteit.app.AppContainer
+import com.noteit.app.data.local.FolderEntity
+import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.model.CoverStyle
+import com.noteit.app.model.NotionPageTemplate
+import com.noteit.app.model.PageSizes
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.sync.AuthResult
+import com.noteit.app.sync.SyncUiState
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import java.io.File
+
+enum class LibraryFilter(val label: String) {
+    ALL("All Notes"),
+    FAVORITES("Favorites"),
+    RECENT("Recent"),
+    PDFS("PDFs"),
+    TRASH("Trash")
+}
+
+enum class SortOption(val label: String) {
+    UPDATED("Recently Modified"),
+    OPENED("Recently Opened"),
+    TITLE("Title A–Z"),
+    PAGES("Page Count")
+}
+
+data class LibraryUiState(
+    val filter: LibraryFilter = LibraryFilter.ALL,
+    val selectedFolderId: String? = null,
+    val searchQuery: String = "",
+    val sortOption: SortOption = SortOption.UPDATED,
+    val isGridView: Boolean = true,
+    val folders: List<FolderEntity> = emptyList(),
+    val childFolders: List<FolderEntity> = emptyList(),
+    val breadcrumbs: List<FolderEntity> = emptyList(),
+    val notebooks: List<NotebookEntity> = emptyList(),
+    val trashCount: Int = 0,
+    val allCount: Int = 0,
+    val favCount: Int = 0,
+    val pdfCount: Int = 0,
+    val preferences: UserPreferences = UserPreferences(),
+    val syncState: SyncUiState = SyncUiState(),
+    val statusMessage: String? = null
+)
+
+class LibraryViewModel(private val container: AppContainer) : ViewModel() {
+
+    private val repo = container.noteRepository
+    private val prefsRepo = container.preferencesRepository
+    private val syncManager = container.driveSyncManager
+
+    private val _filter = MutableStateFlow(LibraryFilter.ALL)
+    private val _selectedFolderId = MutableStateFlow<String?>(null)
+    private val _searchQuery = MutableStateFlow("")
+    private val _sortOption = MutableStateFlow(SortOption.UPDATED)
+    private val _isGridView = MutableStateFlow(true)
+    private val _statusMessage = MutableStateFlow<String?>(null)
+    val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+
+    val uiState: StateFlow<LibraryUiState> = combine(
+        combine(_filter, _selectedFolderId, _searchQuery, _sortOption, _isGridView) { f, fid, q, s, g ->
+            FilterParams(f, fid, q, s, g)
+        },
+        repo.observeFolders(),
+        repo.observeNotebooks(),
+        repo.observeTrash(),
+        prefsRepo.preferencesFlow,
+        syncManager.uiState
+    ) { arr ->
+        val params = arr[0] as FilterParams
+        @Suppress("UNCHECKED_CAST")
+        val allFolders = arr[1] as List<FolderEntity>
+        @Suppress("UNCHECKED_CAST")
+        val allNotebooks = arr[2] as List<NotebookEntity>
+        @Suppress("UNCHECKED_CAST")
+        val trash = arr[3] as List<NotebookEntity>
+        val prefs = arr[4] as UserPreferences
+        val syncState = arr[5] as SyncUiState
+
+        val folderMap = allFolders.associateBy { it.id }
+        val breadcrumbs = buildBreadcrumbs(params.folderId, folderMap)
+
+        val childFolders = if (params.filter == LibraryFilter.ALL && params.query.isBlank()) {
+            allFolders.filter { it.parentFolderId == params.folderId }
+        } else emptyList()
+
+        val source = when (params.filter) {
+            LibraryFilter.TRASH -> trash
+            LibraryFilter.FAVORITES -> allNotebooks.filter { it.isFavorite }
+            LibraryFilter.PDFS -> allNotebooks.filter { it.pdfFileName != null }
+            LibraryFilter.RECENT -> allNotebooks.sortedByDescending { it.lastOpenedAt }.take(20)
+            LibraryFilter.ALL -> {
+                if (params.folderId != null) {
+                    allNotebooks.filter { it.folderId == params.folderId }
+                } else if (params.query.isNotBlank()) {
+                    allNotebooks
+                } else {
+                    allNotebooks
+                }
+            }
+        }
+
+        val filtered = if (params.query.isNotBlank()) {
+            val q = params.query.trim().lowercase()
+            source.filter { it.title.lowercase().contains(q) }
+        } else source
+
+        val sorted = when (params.sort) {
+            SortOption.UPDATED -> filtered.sortedByDescending { it.updatedAt }
+            SortOption.OPENED -> filtered.sortedByDescending { it.lastOpenedAt }
+            SortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
+            SortOption.PAGES -> filtered.sortedByDescending { it.pageCount }
+        }
+
+        LibraryUiState(
+            filter = params.filter,
+            selectedFolderId = params.folderId,
+            searchQuery = params.query,
+            sortOption = params.sort,
+            isGridView = params.isGrid,
+            folders = allFolders,
+            childFolders = childFolders,
+            breadcrumbs = breadcrumbs,
+            notebooks = sorted,
+            trashCount = trash.size,
+            allCount = allNotebooks.size,
+            favCount = allNotebooks.count { it.isFavorite },
+            pdfCount = allNotebooks.count { it.pdfFileName != null },
+            preferences = prefs,
+            syncState = syncState
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryUiState())
+
+    private data class FilterParams(
+        val filter: LibraryFilter,
+        val folderId: String?,
+        val query: String,
+        val sort: SortOption,
+        val isGrid: Boolean
+    )
+
+    private fun buildBreadcrumbs(folderId: String?, map: Map<String, FolderEntity>): List<FolderEntity> {
+        val list = mutableListOf<FolderEntity>()
+        var currId = folderId
+        val visited = mutableSetOf<String>()
+        while (currId != null && visited.add(currId)) {
+            val f = map[currId] ?: break
+            list.add(f)
+            currId = f.parentFolderId
+        }
+        return list.reversed()
+    }
+
+    fun selectFilter(filter: LibraryFilter) {
+        _filter.value = filter
+        _selectedFolderId.value = null
+    }
+
+    fun selectFolder(folderId: String?) {
+        _filter.value = LibraryFilter.ALL
+        _selectedFolderId.value = folderId
+    }
+
+    fun setSearchQuery(query: String) {
+        _searchQuery.value = query
+    }
+
+    fun setSortOption(option: SortOption) {
+        _sortOption.value = option
+    }
+
+    fun toggleViewMode() {
+        _isGridView.value = !_isGridView.value
+    }
+
+    fun clearStatusMessage() {
+        _statusMessage.value = null
+    }
+
+    fun createFolder(name: String, colorHex: String, parentFolderId: String? = _selectedFolderId.value) {
+        viewModelScope.launch {
+            repo.createFolder(name, parentFolderId, colorHex)
+            _statusMessage.value = "Folder created"
+        }
+    }
+
+    fun renameFolder(folderId: String, newName: String) {
+        viewModelScope.launch {
+            repo.renameFolder(folderId, newName)
+        }
+    }
+
+    fun deleteFolder(folderId: String) {
+        viewModelScope.launch {
+            if (_selectedFolderId.value == folderId) _selectedFolderId.value = null
+            repo.deleteFolder(folderId)
+            _statusMessage.value = "Folder removed (notes moved to root)"
+        }
+    }
+
+    fun createNotebook(
+        title: String,
+        coverColorHex: String,
+        coverStyle: CoverStyle,
+        template: PaperTemplate,
+        paperColorHex: String,
+        isLandscape: Boolean,
+        pageCount: Int,
+        notionStarter: NotionPageTemplate? = null,
+        onCreated: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val nb = repo.createNotebook(
+                title = title,
+                folderId = _selectedFolderId.value,
+                coverColorHex = coverColorHex,
+                coverStyle = coverStyle,
+                template = template,
+                paperColorHex = paperColorHex,
+                widthPt = if (isLandscape) PageSizes.A4_LANDSCAPE_WIDTH else PageSizes.A4_WIDTH,
+                heightPt = if (isLandscape) PageSizes.A4_LANDSCAPE_HEIGHT else PageSizes.A4_HEIGHT,
+                initialPageCount = pageCount,
+                notionStarter = notionStarter
+            )
+            onCreated(nb.id)
+        }
+    }
+
+    fun importPdf(uri: Uri, onImported: (String) -> Unit) {
+        viewModelScope.launch {
+            _statusMessage.value = "Importing PDF…"
+            val nb = container.pdfImportManager.importPdf(uri, _selectedFolderId.value)
+            if (nb != null) {
+                _statusMessage.value = "Imported \"${nb.title}\" (${nb.pageCount} pages)"
+                onImported(nb.id)
+            } else {
+                _statusMessage.value = "Could not import PDF file"
+            }
+        }
+    }
+
+    fun toggleFavorite(notebook: NotebookEntity) {
+        viewModelScope.launch {
+            repo.setFavorite(notebook.id, !notebook.isFavorite)
+        }
+    }
+
+    fun renameNotebook(id: String, title: String) {
+        viewModelScope.launch {
+            repo.renameNotebook(id, title)
+        }
+    }
+
+    fun moveNotebook(id: String, folderId: String?) {
+        viewModelScope.launch {
+            repo.moveNotebookToFolder(id, folderId)
+            _statusMessage.value = "Notebook moved"
+        }
+    }
+
+    fun duplicateNotebook(id: String) {
+        viewModelScope.launch {
+            repo.duplicateNotebook(id)
+            _statusMessage.value = "Notebook duplicated"
+        }
+    }
+
+    fun moveToTrash(id: String) {
+        viewModelScope.launch {
+            repo.moveToTrash(id)
+            _statusMessage.value = "Moved to Trash"
+        }
+    }
+
+    fun restoreFromTrash(id: String) {
+        viewModelScope.launch {
+            repo.restoreFromTrash(id)
+            _statusMessage.value = "Restored from Trash"
+        }
+    }
+
+    fun deletePermanently(id: String) {
+        viewModelScope.launch {
+            repo.deletePermanently(id)
+            _statusMessage.value = "Deleted permanently"
+        }
+    }
+
+    fun emptyTrash() {
+        viewModelScope.launch {
+            repo.emptyTrash()
+            _statusMessage.value = "Trash emptied"
+        }
+    }
+
+    fun exportPdfToCache(notebookId: String, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            val nb = repo.getNotebookById(notebookId) ?: return@launch
+            val pages = repo.getPages(notebookId)
+            val file = container.pdfExportManager.exportToCacheFile(nb, pages)
+            if (file != null) onReady(file) else _statusMessage.value = "PDF export failed"
+        }
+    }
+
+    fun syncNow() {
+        viewModelScope.launch {
+            syncManager.syncNow()
+        }
+    }
+
+    fun getGoogleSignInIntent(): Intent = container.driveAuthManager.getSignInIntent()
+
+    fun handleGoogleSignInResult(data: Intent?) {
+        when (val result = container.driveAuthManager.handleSignInResult(data)) {
+            is AuthResult.Success -> {
+                viewModelScope.launch {
+                    prefsRepo.setGoogleAccountEmail(result.email)
+                    if (prefsRepo.current().autoSyncEnabled) {
+                        syncManager.schedulePeriodicSync(true)
+                    }
+                    _statusMessage.value = "Signed in as ${result.email} — restoring from Google Drive…"
+                    syncManager.syncNow()
+                }
+            }
+            is AuthResult.Error -> {
+                _statusMessage.value = result.message
+            }
+        }
+    }
+}

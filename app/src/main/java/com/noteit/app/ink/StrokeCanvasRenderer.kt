@@ -1,0 +1,760 @@
+package com.noteit.app.ink
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.DashPathEffect
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffXfermode
+import android.graphics.RectF
+import android.graphics.Typeface
+import android.text.Layout
+import android.text.StaticLayout
+import android.text.TextPaint
+import android.util.LruCache
+import com.noteit.app.model.BlockType
+import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CanvasImage
+import com.noteit.app.model.CanvasShape
+import com.noteit.app.model.CanvasTextBox
+import com.noteit.app.model.InkStroke
+import com.noteit.app.model.NotionColor
+import com.noteit.app.model.PageContent
+import com.noteit.app.model.ShapeType
+import com.noteit.app.model.ToolType
+import java.io.File
+import kotlin.math.PI
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sin
+
+object StrokeCanvasRenderer {
+
+    private val imageCache = LruCache<String, Bitmap>(24)
+
+    fun clearImageCache() {
+        imageCache.evictAll()
+    }
+
+    fun renderPageContent(
+        canvas: Canvas,
+        content: PageContent,
+        imageDir: File?,
+        isDarkPaper: Boolean
+    ) {
+        // Draw images first (behind blocks, ink & annotations)
+        if (imageDir != null) {
+            content.images.forEach { img ->
+                drawImage(canvas, img, imageDir)
+            }
+        }
+
+        // Draw Notion-style structured blocks (headers, tabs, callouts, quotes, columns, toggles, color boxes)
+        content.blocks.forEach { block ->
+            drawBlock(canvas, block, isDarkPaper)
+        }
+
+        // Draw highlighters beneath regular ink so black ink stays crisp over yellow highlighter
+        content.strokes.forEach { stroke ->
+            if (stroke.toolType == ToolType.HIGHLIGHTER) {
+                drawStroke(canvas, stroke, isDarkPaper)
+            }
+        }
+
+        // Draw shapes
+        content.shapes.forEach { shape ->
+            drawShape(canvas, shape)
+        }
+
+        // Draw ink strokes (Fountain, Ballpoint, Brush, Pencil)
+        content.strokes.forEach { stroke ->
+            if (stroke.toolType != ToolType.HIGHLIGHTER) {
+                drawStroke(canvas, stroke, isDarkPaper)
+            }
+        }
+
+        // Draw text boxes on top
+        content.textBoxes.forEach { textBox ->
+            drawTextBox(canvas, textBox)
+        }
+    }
+
+    fun drawStroke(canvas: Canvas, stroke: InkStroke, isDarkPaper: Boolean) {
+        val rawPts = stroke.points
+        if (rawPts.isEmpty()) return
+
+        val colorInt = applyOpacity(stroke.colorArgb.toInt(), stroke.opacity)
+        if (stroke.toolType == ToolType.HIGHLIGHTER) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = colorInt
+                style = Paint.Style.STROKE
+                strokeWidth = stroke.strokeWidth
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                // On dark paper, MULTIPLY turns highlighter dark/invisible; use translucent SRC_OVER instead.
+                xfermode = if (isDarkPaper) null else PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+            }
+            val path = buildSmoothCenterlinePath(StrokeSmoother.smoothPoints(rawPts, stroke.smoothing))
+            if (rawPts.size == 1) {
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(rawPts[0].x, rawPts[0].y, stroke.strokeWidth * 0.5f, paint)
+            } else {
+                canvas.drawPath(path, paint)
+            }
+            return
+        }
+
+        if (stroke.toolType == ToolType.BALLPOINT) {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = colorInt
+                style = Paint.Style.STROKE
+                strokeWidth = stroke.strokeWidth
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+            }
+            if (rawPts.size == 1) {
+                paint.style = Paint.Style.FILL
+                canvas.drawCircle(rawPts[0].x, rawPts[0].y, stroke.strokeWidth * 0.5f, paint)
+            } else {
+                val path = buildSmoothCenterlinePath(StrokeSmoother.smoothPoints(rawPts, stroke.smoothing))
+                canvas.drawPath(path, paint)
+            }
+            return
+        }
+
+        // Variable-width ribbon fill for FOUNTAIN, BRUSH, and PENCIL
+        val smoothed = StrokeSmoother.smoothPoints(rawPts, stroke.smoothing)
+        val dense = if (smoothed.size in 3..250) {
+            StrokeSmoother.interpolateCatmullRom(smoothed, maxSegmentLength = 7f)
+        } else {
+            smoothed
+        }
+
+        val ribbon = StrokeSmoother.buildRibbonPolygon(
+            points = dense,
+            baseWidth = stroke.strokeWidth,
+            toolType = stroke.toolType,
+            pressureSensitivity = stroke.pressureSensitivity
+        )
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = if (stroke.toolType == ToolType.PENCIL) {
+                applyOpacity(stroke.colorArgb.toInt(), stroke.opacity * 0.86f)
+            } else {
+                colorInt
+            }
+            style = Paint.Style.FILL
+        }
+
+        if (dense.size == 1) {
+            canvas.drawCircle(
+                ribbon.startCapCenter.x,
+                ribbon.startCapCenter.y,
+                max(0.8f, ribbon.startCapRadius),
+                paint
+            )
+            return
+        }
+
+        val path = Path()
+        path.moveTo(ribbon.left[0].x, ribbon.left[0].y)
+        for (i in 1 until ribbon.left.size) {
+            val prev = ribbon.left[i - 1]
+            val curr = ribbon.left[i]
+            val mx = (prev.x + curr.x) * 0.5f
+            val my = (prev.y + curr.y) * 0.5f
+            path.quadTo(prev.x, prev.y, mx, my)
+        }
+        val lastL = ribbon.left.last()
+        path.lineTo(lastL.x, lastL.y)
+
+        val lastR = ribbon.right.last()
+        path.lineTo(lastR.x, lastR.y)
+        for (i in ribbon.right.lastIndex - 1 downTo 0) {
+            val prev = ribbon.right[i + 1]
+            val curr = ribbon.right[i]
+            val mx = (prev.x + curr.x) * 0.5f
+            val my = (prev.y + curr.y) * 0.5f
+            path.quadTo(prev.x, prev.y, mx, my)
+        }
+        path.lineTo(ribbon.right[0].x, ribbon.right[0].y)
+        path.close()
+
+        canvas.drawPath(path, paint)
+        canvas.drawCircle(ribbon.startCapCenter.x, ribbon.startCapCenter.y, ribbon.startCapRadius, paint)
+        canvas.drawCircle(ribbon.endCapCenter.x, ribbon.endCapCenter.y, ribbon.endCapRadius, paint)
+    }
+
+    fun drawShape(canvas: Canvas, shape: CanvasShape) {
+        val left = min(shape.startX, shape.endX)
+        val top = min(shape.startY, shape.endY)
+        val right = max(shape.startX, shape.endX)
+        val bottom = max(shape.startY, shape.endY)
+        val rect = RectF(left, top, right, bottom)
+
+        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = applyOpacity(shape.strokeColorArgb.toInt(), shape.opacity)
+            style = Paint.Style.STROKE
+            strokeWidth = shape.strokeWidth
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+            if (shape.dashed) {
+                pathEffect = DashPathEffect(floatArrayOf(shape.strokeWidth * 3.5f, shape.strokeWidth * 2.5f), 0f)
+            }
+        }
+
+        val fillPaint = shape.fillColorArgb?.let { fillArgb ->
+            Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = applyOpacity(fillArgb.toInt(), shape.opacity)
+                style = Paint.Style.FILL
+            }
+        }
+
+        when (shape.shapeType) {
+            ShapeType.LINE -> {
+                canvas.drawLine(shape.startX, shape.startY, shape.endX, shape.endY, strokePaint)
+            }
+
+            ShapeType.ARROW -> {
+                canvas.drawLine(shape.startX, shape.startY, shape.endX, shape.endY, strokePaint)
+                val angle = atan2(shape.endY - shape.startY, shape.endX - shape.startX)
+                val headLen = max(18f, shape.strokeWidth * 4.5f)
+                val spread = Math.toRadians(28.0).toFloat()
+                val x1 = shape.endX - headLen * cos(angle - spread)
+                val y1 = shape.endY - headLen * sin(angle - spread)
+                val x2 = shape.endX - headLen * cos(angle + spread)
+                val y2 = shape.endY - headLen * sin(angle + spread)
+                val head = Path().apply {
+                    moveTo(x1, y1)
+                    lineTo(shape.endX, shape.endY)
+                    lineTo(x2, y2)
+                }
+                val headPaint = Paint(strokePaint).apply { pathEffect = null }
+                canvas.drawPath(head, headPaint)
+            }
+
+            ShapeType.RECTANGLE -> {
+                fillPaint?.let { canvas.drawRect(rect, it) }
+                canvas.drawRect(rect, strokePaint)
+            }
+
+            ShapeType.ROUNDED_RECT -> {
+                val r = min(rect.width(), rect.height()).coerceAtLeast(16f) * 0.14f
+                fillPaint?.let { canvas.drawRoundRect(rect, r, r, it) }
+                canvas.drawRoundRect(rect, r, r, strokePaint)
+            }
+
+            ShapeType.OVAL -> {
+                fillPaint?.let { canvas.drawOval(rect, it) }
+                canvas.drawOval(rect, strokePaint)
+            }
+
+            ShapeType.TRIANGLE -> {
+                val path = Path().apply {
+                    moveTo((left + right) * 0.5f, top)
+                    lineTo(right, bottom)
+                    lineTo(left, bottom)
+                    close()
+                }
+                fillPaint?.let { canvas.drawPath(path, it) }
+                canvas.drawPath(path, strokePaint)
+            }
+
+            ShapeType.STAR -> {
+                val path = buildStarPath(rect.centerX(), rect.centerY(), min(rect.width(), rect.height()) * 0.5f)
+                fillPaint?.let { canvas.drawPath(path, it) }
+                canvas.drawPath(path, strokePaint)
+            }
+        }
+    }
+
+    fun drawTextBox(canvas: Canvas, textBox: CanvasTextBox) {
+        if (textBox.text.isBlank()) return
+        val styleFlags = when {
+            textBox.isBold && textBox.isItalic -> Typeface.BOLD_ITALIC
+            textBox.isBold -> Typeface.BOLD
+            textBox.isItalic -> Typeface.ITALIC
+            else -> Typeface.NORMAL
+        }
+        val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = textBox.colorArgb.toInt()
+            textSize = textBox.fontSizeSp
+            typeface = Typeface.create(Typeface.SANS_SERIF, styleFlags)
+        }
+        val widthPx = textBox.width.toInt().coerceAtLeast(80)
+        val layout = StaticLayout.Builder
+            .obtain(textBox.text, 0, textBox.text.length, textPaint, widthPx)
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(0f, 1.18f)
+            .setIncludePad(false)
+            .build()
+
+        canvas.save()
+        canvas.translate(textBox.x, textBox.y)
+        textBox.backgroundColorArgb?.let { bg ->
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = bg.toInt()
+                style = Paint.Style.FILL
+            }
+            val bgRect = RectF(-10f, -6f, textBox.width + 10f, layout.height + 8f)
+            canvas.drawRoundRect(bgRect, 12f, 12f, bgPaint)
+        }
+        layout.draw(canvas)
+        canvas.restore()
+    }
+
+    fun drawImage(canvas: Canvas, image: CanvasImage, imageDir: File) {
+        val file = File(imageDir, image.fileName)
+        if (!file.exists()) return
+        val key = "${file.absolutePath}:${file.lastModified()}"
+        val bitmap = imageCache.get(key) ?: runCatching {
+            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
+            BitmapFactory.decodeFile(file.absolutePath, opts)?.also { imageCache.put(key, it) }
+        }.getOrNull() ?: return
+
+        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+            alpha = (image.opacity.coerceIn(0f, 1f) * 255).toInt()
+        }
+        val dst = RectF(image.x, image.y, image.x + image.width, image.y + image.height)
+        canvas.save()
+        if (image.rotationDeg != 0f) {
+            canvas.rotate(image.rotationDeg, dst.centerX(), dst.centerY())
+        }
+        canvas.drawBitmap(bitmap, null, dst, paint)
+        canvas.restore()
+    }
+
+    fun drawBlock(canvas: Canvas, block: CanvasBlock, isDarkPaper: Boolean) {
+        val bgColor = (if (isDarkPaper) block.color.darkBgArgb else block.color.lightBgArgb).toInt()
+        val accentColor = block.color.accentArgb.toInt()
+        val borderColor = if (isDarkPaper) {
+            applyOpacity(block.color.accentArgb.toInt(), 0.38f)
+        } else {
+            block.color.borderArgb.toInt()
+        }
+        val textColor = if (isDarkPaper) 0xFFF1F5F9.toInt() else 0xFF0F172A.toInt()
+        val subTextColor = if (isDarkPaper) 0xFFCBD5E1.toInt() else 0xFF475569.toInt()
+
+        val effH = LassoGeometry.effectiveBlockHeight(block)
+        val rect = RectF(block.x, block.y, block.x + block.width, block.y + effH)
+
+        val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = bgColor
+            style = Paint.Style.FILL
+        }
+        val borderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = borderColor
+            style = Paint.Style.STROKE
+            strokeWidth = 2f
+        }
+        val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = accentColor
+            style = Paint.Style.FILL
+        }
+
+        when (block.blockType) {
+            BlockType.HEADER_1, BlockType.HEADER_2, BlockType.HEADER_3 -> {
+                val radius = 16f
+                if (block.color != NotionColor.DEFAULT) {
+                    canvas.drawRoundRect(rect, radius, radius, bgPaint)
+                    canvas.drawRoundRect(rect, radius, radius, borderPaint)
+                }
+                val titleSize = when (block.blockType) {
+                    BlockType.HEADER_1 -> 40f
+                    BlockType.HEADER_2 -> 31f
+                    else -> 24f
+                }
+                val padX = if (block.color != NotionColor.DEFAULT) 24f else 6f
+                val displayTitle = if (block.icon.isNotBlank()) "${block.icon}  ${block.title}" else block.title
+                val titleH = drawWrappedText(
+                    canvas = canvas,
+                    text = displayTitle,
+                    x = block.x + padX,
+                    y = block.y + (if (block.body.isNotBlank()) 18f else 22f),
+                    maxWidth = (block.width - padX * 2f).coerceAtLeast(80f),
+                    textSize = titleSize,
+                    color = textColor,
+                    isBold = true,
+                    isItalic = false
+                )
+                if (block.body.isNotBlank()) {
+                    drawWrappedText(
+                        canvas = canvas,
+                        text = block.body,
+                        x = block.x + padX,
+                        y = block.y + 22f + titleH + 6f,
+                        maxWidth = (block.width - padX * 2f).coerceAtLeast(80f),
+                        textSize = 20f,
+                        color = subTextColor,
+                        isBold = false,
+                        isItalic = false
+                    )
+                }
+                if (block.blockType == BlockType.HEADER_1 || block.blockType == BlockType.HEADER_2) {
+                    val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = applyOpacity(accentColor, 0.55f)
+                        strokeWidth = if (block.blockType == BlockType.HEADER_1) 4f else 2.6f
+                        strokeCap = Paint.Cap.ROUND
+                    }
+                    canvas.drawLine(block.x + padX, block.y + effH - 8f, block.x + block.width - padX, block.y + effH - 8f, linePaint)
+                }
+            }
+
+            BlockType.CALLOUT -> {
+                canvas.drawRoundRect(rect, 18f, 18f, bgPaint)
+                canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+                var contentX = block.x + 24f
+                if (block.icon.isNotBlank()) {
+                    val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        textSize = 34f
+                        color = textColor
+                    }
+                    canvas.drawText(block.icon, contentX, block.y + 58f, iconPaint)
+                    contentX += 54f
+                }
+                val innerW = (block.x + block.width - 24f - contentX).coerceAtLeast(80f)
+                var textY = block.y + 26f
+                if (block.title.isNotBlank()) {
+                    val th = drawWrappedText(canvas, block.title, contentX, textY, innerW, 25f, textColor, isBold = true, isItalic = false)
+                    textY += th + 8f
+                }
+                if (block.body.isNotBlank()) {
+                    drawWrappedText(canvas, block.body, contentX, textY, innerW, 22f, subTextColor, isBold = false, isItalic = false)
+                }
+            }
+
+            BlockType.QUOTE -> {
+                if (block.color != NotionColor.DEFAULT) {
+                    canvas.drawRoundRect(rect, 14f, 14f, bgPaint)
+                }
+                // Signature Notion thick vertical quote bar
+                val barRect = RectF(block.x + 12f, block.y + 14f, block.x + 20f, block.y + effH - 14f)
+                canvas.drawRoundRect(barRect, 4f, 4f, accentPaint)
+                val innerX = block.x + 38f
+                val innerW = (block.width - 58f).coerceAtLeast(80f)
+                var textY = block.y + 24f
+                if (block.body.isNotBlank()) {
+                    val bh = drawWrappedText(canvas, block.body, innerX, textY, innerW, 26f, textColor, isBold = false, isItalic = true)
+                    textY += bh + 10f
+                }
+                if (block.title.isNotBlank()) {
+                    drawWrappedText(canvas, block.title, innerX, textY, innerW, 20f, subTextColor, isBold = true, isItalic = false)
+                }
+            }
+
+            BlockType.TABS -> {
+                val cardBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = if (isDarkPaper) 0xFF1A1E28.toInt() else 0xFFFFFFFF.toInt()
+                    style = Paint.Style.FILL
+                }
+                canvas.drawRoundRect(rect, 18f, 18f, cardBg)
+                canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+
+                val tabBarH = 56f
+                // Soft tab bar backdrop
+                canvas.save()
+                val clipPath = Path().apply { addRoundRect(rect, 18f, 18f, Path.Direction.CW) }
+                canvas.clipPath(clipPath)
+                canvas.drawRect(block.x, block.y, block.x + block.width, block.y + tabBarH, bgPaint)
+
+                val tabs = block.tabs
+                if (tabs.isNotEmpty()) {
+                    val activeIdx = block.activeTabIndex.coerceIn(0, tabs.lastIndex)
+                    val tabW = block.width / tabs.size.toFloat()
+                    tabs.forEachIndexed { idx, tab ->
+                        val tx = block.x + idx * tabW
+                        val isActive = idx == activeIdx
+                        if (isActive) {
+                            val pill = RectF(tx + 6f, block.y + 6f, tx + tabW - 6f, block.y + tabBarH - 6f)
+                            canvas.drawRoundRect(pill, 10f, 10f, cardBg)
+                            val underline = RectF(tx + 18f, block.y + tabBarH - 4f, tx + tabW - 18f, block.y + tabBarH)
+                            canvas.drawRoundRect(underline, 2f, 2f, accentPaint)
+                        }
+                        val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = if (isActive) textColor else subTextColor
+                            textSize = 21f
+                            typeface = Typeface.create(Typeface.SANS_SERIF, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                        }
+                        val maxLabelW = (tabW - 20f).coerceAtLeast(30f)
+                        val truncated = android.text.TextUtils.ellipsize(tab.title, labelPaint, maxLabelW, android.text.TextUtils.TruncateAt.END).toString()
+                        val textW = labelPaint.measureText(truncated)
+                        canvas.drawText(truncated, tx + (tabW - textW) * 0.5f, block.y + tabBarH * 0.62f, labelPaint)
+                    }
+
+                    // Hairline divider under tab bar
+                    val divPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = borderColor
+                        strokeWidth = 1.8f
+                    }
+                    canvas.drawLine(block.x, block.y + tabBarH, block.x + block.width, block.y + tabBarH, divPaint)
+
+                    // Active tab body
+                    val activeTab = tabs[activeIdx]
+                    if (activeTab.body.isNotBlank()) {
+                        drawWrappedText(
+                            canvas = canvas,
+                            text = activeTab.body,
+                            x = block.x + 26f,
+                            y = block.y + tabBarH + 22f,
+                            maxWidth = (block.width - 52f).coerceAtLeast(80f),
+                            textSize = 22f,
+                            color = subTextColor,
+                            isBold = false,
+                            isItalic = false
+                        )
+                    }
+                }
+                canvas.restore()
+            }
+
+            BlockType.COLUMNS -> {
+                val cols = block.columns
+                if (cols.isEmpty()) {
+                    canvas.drawRoundRect(rect, 18f, 18f, bgPaint)
+                    canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+                } else {
+                    val gutter = 16f
+                    val colW = ((block.width - gutter * (cols.size - 1)) / cols.size.toFloat()).coerceAtLeast(80f)
+                    cols.forEachIndexed { idx, col ->
+                        val cx = block.x + idx * (colW + gutter)
+                        val colRect = RectF(cx, block.y, cx + colW, block.y + effH)
+                        val cBg = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = (if (isDarkPaper) col.color.darkBgArgb else col.color.lightBgArgb).toInt()
+                            style = Paint.Style.FILL
+                        }
+                        val cBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                            color = if (isDarkPaper) applyOpacity(col.color.accentArgb.toInt(), 0.36f) else col.color.borderArgb.toInt()
+                            style = Paint.Style.STROKE
+                            strokeWidth = 2f
+                        }
+                        canvas.drawRoundRect(colRect, 16f, 16f, cBg)
+                        canvas.drawRoundRect(colRect, 16f, 16f, cBorder)
+
+                        var cy = block.y + 22f
+                        val innerW = (colW - 36f).coerceAtLeast(40f)
+                        if (col.header.isNotBlank()) {
+                            val hh = drawWrappedText(canvas, col.header, cx + 18f, cy, innerW, 23f, textColor, isBold = true, isItalic = false)
+                            cy += hh + 8f
+                            val div = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                                color = applyOpacity(col.color.accentArgb.toInt(), 0.4f)
+                                strokeWidth = 2f
+                            }
+                            canvas.drawLine(cx + 18f, cy, cx + colW - 18f, cy, div)
+                            cy += 14f
+                        }
+                        if (col.body.isNotBlank()) {
+                            drawWrappedText(canvas, col.body, cx + 18f, cy, innerW, 21f, subTextColor, isBold = false, isItalic = false)
+                        }
+                    }
+                }
+            }
+
+            BlockType.TOGGLE -> {
+                canvas.drawRoundRect(rect, 16f, 16f, bgPaint)
+                canvas.drawRoundRect(rect, 16f, 16f, borderPaint)
+
+                // Draw crisp vector triangle indicator (▼ expanded / ▶ collapsed)
+                val triPath = Path()
+                val tx = block.x + 26f
+                val ty = block.y + 31f
+                if (block.isExpanded) {
+                    triPath.moveTo(tx - 8f, ty - 5f)
+                    triPath.lineTo(tx + 8f, ty - 5f)
+                    triPath.lineTo(tx, ty + 6f)
+                } else {
+                    triPath.moveTo(tx - 5f, ty - 8f)
+                    triPath.lineTo(tx + 6f, ty)
+                    triPath.lineTo(tx - 5f, ty + 8f)
+                }
+                triPath.close()
+                canvas.drawPath(triPath, accentPaint)
+
+                drawWrappedText(
+                    canvas = canvas,
+                    text = block.title.ifBlank { "Toggle Section" },
+                    x = block.x + 48f,
+                    y = block.y + 18f,
+                    maxWidth = (block.width - 70f).coerceAtLeast(60f),
+                    textSize = 23f,
+                    color = textColor,
+                    isBold = true,
+                    isItalic = false
+                )
+
+                if (block.isExpanded) {
+                    val div = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = borderColor
+                        strokeWidth = 1.6f
+                    }
+                    canvas.drawLine(block.x + 18f, block.y + 60f, block.x + block.width - 18f, block.y + 60f, div)
+                    if (block.body.isNotBlank()) {
+                        drawWrappedText(
+                            canvas = canvas,
+                            text = block.body,
+                            x = block.x + 26f,
+                            y = block.y + 76f,
+                            maxWidth = (block.width - 52f).coerceAtLeast(80f),
+                            textSize = 21f,
+                            color = subTextColor,
+                            isBold = false,
+                            isItalic = false
+                        )
+                    }
+                }
+            }
+
+            BlockType.COLOR_SECTION -> {
+                canvas.drawRoundRect(rect, 18f, 18f, bgPaint)
+                canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
+                var cy = block.y + 20f
+                if (block.title.isNotBlank()) {
+                    val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = accentColor
+                        textSize = 18f
+                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                    }
+                    canvas.drawText(block.title, block.x + 22f, cy + 16f, labelPaint)
+                    cy += 34f
+                }
+                if (block.body.isNotBlank()) {
+                    drawWrappedText(
+                        canvas = canvas,
+                        text = block.body,
+                        x = block.x + 22f,
+                        y = cy,
+                        maxWidth = (block.width - 44f).coerceAtLeast(80f),
+                        textSize = 21f,
+                        color = subTextColor,
+                        isBold = false,
+                        isItalic = false
+                    )
+                }
+            }
+        }
+
+        // Visual indicators for Live Synced Blocks and Flexcil Jump-Back Reference Links
+        if (block.syncGroupId != null) {
+            val syncBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = applyOpacity(0xFF4F46E5.toInt(), 0.72f)
+                style = Paint.Style.STROKE
+                strokeWidth = 3f
+            }
+            canvas.drawRoundRect(rect, 18f, 18f, syncBorder)
+
+            val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF4F46E5.toInt()
+                style = Paint.Style.FILL
+            }
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFFFFFFF.toInt()
+                textSize = 15f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val label = "⇄ Synced"
+            val tw = textPaint.measureText(label)
+            val pillRect = RectF(block.x + 12f, block.y - 12f, block.x + 12f + tw + 18f, block.y + 14f)
+            canvas.drawRoundRect(pillRect, 12f, 12f, pillPaint)
+            canvas.drawText(label, pillRect.left + 9f, pillRect.bottom - 7f, textPaint)
+        }
+
+        if (!block.sourceNotebookId.isNullOrBlank()) {
+            val badgePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFF2563EB.toInt()
+                style = Paint.Style.FILL
+            }
+            val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = 0xFFFFFFFF.toInt()
+                textSize = 15f
+                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+            }
+            val srcName = (block.sourceNotebookTitle ?: "Source").take(14)
+            val label = "↗ $srcName · p.${(block.sourcePageIndex ?: 0) + 1}"
+            val tw = textPaint.measureText(label)
+            val right = block.x + block.width - 10f
+            val left = (right - tw - 20f).coerceAtLeast(block.x + 10f)
+            val badgeRect = RectF(left, block.y + 8f, right, block.y + 34f)
+            canvas.drawRoundRect(badgeRect, 12f, 12f, badgePaint)
+            canvas.drawText(label, badgeRect.left + 10f, badgeRect.bottom - 7f, textPaint)
+        }
+    }
+
+    private fun drawWrappedText(
+        canvas: Canvas,
+        text: String,
+        x: Float,
+        y: Float,
+        maxWidth: Float,
+        textSize: Float,
+        color: Int,
+        isBold: Boolean,
+        isItalic: Boolean
+    ): Float {
+        if (text.isBlank()) return 0f
+        val styleFlags = when {
+            isBold && isItalic -> Typeface.BOLD_ITALIC
+            isBold -> Typeface.BOLD
+            isItalic -> Typeface.ITALIC
+            else -> Typeface.NORMAL
+        }
+        val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+            this.color = color
+            this.textSize = textSize
+            typeface = Typeface.create(Typeface.SANS_SERIF, styleFlags)
+        }
+        val layout = StaticLayout.Builder
+            .obtain(text, 0, text.length, paint, maxWidth.toInt().coerceAtLeast(40))
+            .setAlignment(Layout.Alignment.ALIGN_NORMAL)
+            .setLineSpacing(0f, 1.2f)
+            .setIncludePad(false)
+            .build()
+        canvas.save()
+        canvas.translate(x, y)
+        layout.draw(canvas)
+        canvas.restore()
+        return layout.height.toFloat()
+    }
+
+    private fun buildSmoothCenterlinePath(points: List<com.noteit.app.model.StrokePoint>): Path {
+        val path = Path()
+        if (points.isEmpty()) return path
+        path.moveTo(points[0].x, points[0].y)
+        if (points.size == 2) {
+            path.lineTo(points[1].x, points[1].y)
+            return path
+        }
+        for (i in 1 until points.size) {
+            val prev = points[i - 1]
+            val curr = points[i]
+            val midX = (prev.x + curr.x) * 0.5f
+            val midY = (prev.y + curr.y) * 0.5f
+            path.quadTo(prev.x, prev.y, midX, midY)
+        }
+        path.lineTo(points.last().x, points.last().y)
+        return path
+    }
+
+    private fun buildStarPath(cx: Float, cy: Float, outerR: Float): Path {
+        val path = Path()
+        val innerR = outerR * 0.42f
+        val points = 10
+        for (i in 0 until points) {
+            val angle = (-PI / 2.0) + i * (PI / 5.0)
+            val r = if (i % 2 == 0) outerR else innerR
+            val x = cx + (r * cos(angle)).toFloat()
+            val y = cy + (r * sin(angle)).toFloat()
+            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+        }
+        path.close()
+        return path
+    }
+
+    private fun applyOpacity(colorArgb: Int, opacity: Float): Int {
+        val baseAlpha = (colorArgb ushr 24) and 0xFF
+        val combined = (baseAlpha * opacity.coerceIn(0f, 1f)).toInt().coerceIn(0, 255)
+        return (combined shl 24) or (colorArgb and 0x00FFFFFF)
+    }
+}
