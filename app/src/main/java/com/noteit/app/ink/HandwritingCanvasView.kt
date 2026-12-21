@@ -263,6 +263,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var lastPanFocusX = 0f
     private var lastPanFocusY = 0f
     private var lastStylusSeenTimeMs = 0L
+    private var endOverscrollPx = 0f
+    private var lastAutoAddPageMs = 0L
+    private val pullAddThresholdPx get() = 110f * resources.displayMetrics.density
 
     // Active stroke / gesture state
     private val activePoints = mutableListOf<StrokePoint>()
@@ -328,6 +331,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onToggleBlockExpand: ((blockId: String) -> Unit)? = null
     var onReferenceLinkClicked: ((notebookId: String, pageIndex: Int) -> Unit)? = null
     var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
+    var onPullAddPage: ((template: PaperTemplate, paperColorHex: String) -> Unit)? = null
+
+    private val pullAddBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+    private val pullAddTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 13.5f * resources.displayMetrics.scaledDensity
+        textAlign = Paint.Align.CENTER
+        typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
+    }
+    private val pullAddPillRect = RectF()
 
     private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(42, 15, 23, 42)
@@ -600,7 +614,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return false
     }
 
-    private fun moveViewport(dx: Float, dy: Float) {
+    private fun moveViewport(dx: Float, dy: Float, allowEndOverscroll: Boolean = false) {
         if (dx != 0f || dy != 0f) {
             flushWetStrokesBeforeTransform()
         }
@@ -628,8 +642,23 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val centerY = (height - bounds.height()) / 2f
         if (!horizontal || currentPageIndex == 0) panX = min(panX, max(centerX, marginX))
         if (horizontal || currentPageIndex == 0) panY = min(panY, max(centerY, marginY))
-        if (!horizontal || pageAt(currentPageIndex + 1) == null) panX = max(panX, min(centerX, 2 * centerX - marginX))
-        if (horizontal || pageAt(currentPageIndex + 1) == null) panY = max(panY, min(centerY, 2 * centerY - marginY))
+        val isLastPage = pageAt(currentPageIndex + 1) == null
+        val minPanX = min(centerX, 2 * centerX - marginX)
+        val minPanY = min(centerY, 2 * centerY - marginY)
+        if (!horizontal || isLastPage) panX = max(panX, minPanX)
+        if (horizontal || isLastPage) panY = max(panY, minPanY)
+
+        if (allowEndOverscroll && isLastPage) {
+            val deltaTowardEnd = if (!horizontal) -dy else -dx
+            val atEndEdge = if (!horizontal) panY <= minPanY + 1f else panX <= minPanX + 1f
+            if (deltaTowardEnd > 0f && atEndEdge) {
+                endOverscrollPx = (endOverscrollPx + deltaTowardEnd).coerceAtMost(pullAddThresholdPx * 1.6f)
+            } else if (deltaTowardEnd < 0f && endOverscrollPx > 0f) {
+                endOverscrollPx = (endOverscrollPx + deltaTowardEnd).coerceAtLeast(0f)
+            }
+        } else if (!isLastPage) {
+            endOverscrollPx = 0f
+        }
         invalidate()
     }
 
@@ -785,6 +814,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val isLastPage = pageAt(currentPageIndex + 1) == null
+        val overscroll = if (isLastPage) endOverscrollPx else 0f
+        val rubber = if (overscroll > 4f) {
+            (overscroll * 0.35f).coerceAtMost(pullAddThresholdPx * 0.55f)
+        } else 0f
+        val rubberX = if (horizontal) -rubber else 0f
+        val rubberY = if (!horizontal) -rubber else 0f
+
+        canvas.save()
+        if (rubber != 0f) {
+            canvas.translate(rubberX, rubberY)
+        }
         visitNeighbors { _, sheet, bounds -> drawAdjacentPageSheet(canvas, sheet, bounds) }
         updateMatrices()
         val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
@@ -980,6 +1021,47 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         canvas.restore()
+        canvas.restore()
+
+        if (overscroll > 4f) {
+            val armed = overscroll >= pullAddThresholdPx
+            val label = if (armed) {
+                "+ Release to add ${paperTemplate.displayName} page"
+            } else {
+                "+ Pull up to add ${paperTemplate.displayName} page"
+            }
+            val progress = (overscroll / pullAddThresholdPx).coerceIn(0f, 1f)
+            val padH = 18f * resources.displayMetrics.density
+            val pillW = pullAddTextPaint.measureText(label) + padH * 2f
+            val pillH = 38f * resources.displayMetrics.density
+            val pillCenterX = if (horizontal) {
+                (width - rubber * 0.6f).coerceIn(pillW * 0.5f + 16f, width - pillW * 0.5f - 16f)
+            } else {
+                width * 0.5f
+            }
+            val pillCenterY = if (horizontal) {
+                height * 0.5f
+            } else {
+                (height - max(pillH * 0.85f, rubber * 0.8f) - 48f * resources.displayMetrics.density)
+                    .coerceAtLeast(pillH)
+            }
+            pullAddPillRect.set(
+                pillCenterX - pillW * 0.5f,
+                pillCenterY - pillH * 0.5f,
+                pillCenterX + pillW * 0.5f,
+                pillCenterY + pillH * 0.5f
+            )
+            pullAddBgPaint.color = if (armed) {
+                Color.argb((215 + progress * 40).toInt().coerceAtMost(255), 37, 99, 235)
+            } else {
+                Color.argb((140 + progress * 75).toInt().coerceAtMost(220), 15, 23, 42)
+            }
+            pullAddTextPaint.color = Color.WHITE
+            canvas.drawRoundRect(pullAddPillRect, pillH * 0.5f, pillH * 0.5f, pullAddBgPaint)
+            val fm = pullAddTextPaint.fontMetrics
+            val baselineY = pillCenterY - (fm.ascent + fm.descent) * 0.5f
+            canvas.drawText(label, pillCenterX, baselineY, pullAddTextPaint)
+        }
     }
 
     private fun drawAdjacentPageSheet(canvas: Canvas, sheet: PagePreviewData, bounds: RectF) {
@@ -1284,6 +1366,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastPanFocusY = event.y
                 fingerMovedSignificantly = false
                 isFingerSwipingPage = true
+                endOverscrollPx = 0f
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!isFingerSwipingPage) return
@@ -1295,7 +1378,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
 
                 if (fingerMovedSignificantly) {
-                    moveViewport(event.x - lastPanFocusX, event.y - lastPanFocusY)
+                    moveViewport(event.x - lastPanFocusX, event.y - lastPanFocusY, allowEndOverscroll = true)
                 }
                 lastPanFocusX = event.x
                 lastPanFocusY = event.y
@@ -1311,6 +1394,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
                 val wasSwiping = isFingerSwipingPage
                 isFingerSwipingPage = false
+
+                val pulledPastEnd = endOverscrollPx >= pullAddThresholdPx && pageAt(currentPageIndex + 1) == null
+                endOverscrollPx = 0f
+                if (pulledPastEnd) {
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastAutoAddPageMs > 600L) {
+                        lastAutoAddPageMs = now
+                        onPullAddPage?.invoke(paperTemplate, paperColorHex)
+                    }
+                    invalidate()
+                    return
+                }
 
                 if (!fingerMovedSignificantly) {
                     // Tap on empty canvas clears selected Notion block outline
@@ -1345,6 +1440,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 velocityTracker?.recycle()
                 velocityTracker = null
                 isFingerSwipingPage = false
+                endOverscrollPx = 0f
+                invalidate()
             }
         }
     }
@@ -2218,6 +2315,7 @@ fun HandwritingCanvas(
     onToggleBlockTab: (blockId: String, tabIndex: Int) -> Unit = { _, _ -> },
     onToggleBlockExpand: (blockId: String) -> Unit = {},
     onReferenceLinkClicked: (notebookId: String, pageIndex: Int) -> Unit = { _, _ -> },
+    onPullAddPage: (PaperTemplate, String) -> Unit = { _, _ -> },
 ) {
     AndroidView(
         modifier = modifier,
@@ -2245,6 +2343,7 @@ fun HandwritingCanvas(
             view.onToggleBlockTab = onToggleBlockTab
             view.onToggleBlockExpand = onToggleBlockExpand
             view.onReferenceLinkClicked = onReferenceLinkClicked
+            view.onPullAddPage = onPullAddPage
             if (view.tag != resetZoomTrigger) {
                 view.tag = resetZoomTrigger
                 view.resetZoom()

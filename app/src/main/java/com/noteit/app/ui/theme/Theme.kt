@@ -79,7 +79,7 @@ private fun nightColors(background: Color, surface: Color, accent: Color, second
     )
 
 private val Aurora = nightColors(Color(0xFF100E24), Color(0xFF201B3A), Color(0xFFC9ADFF), Color(0xFFFFAED5))
-private val Inkwell = nightColors(Color(0xFF181310), Color(0xFF281F1A), Color(0xFFFFCB86), Color(0xFFE4A38A))
+private val Inkwell = nightColors(Color(0xFF0B1324), Color(0xFF13203A), Color(0xFF7CB7FF), Color(0xFFA5C8FF))
 private val Circuit = nightColors(Color(0xFF041416), Color(0xFF0B2327), Color(0xFF56EAC8), Color(0xFF81D8FF))
 
 private val AuroraShapes = Shapes(

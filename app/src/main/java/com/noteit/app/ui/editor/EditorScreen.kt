@@ -34,7 +34,6 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
@@ -339,7 +338,8 @@ fun EditorScreen(
                                 onRequestEditBlock = { blk -> editingBlock = blk },
                                 onToggleBlockTab = viewModel::switchBlockTab,
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
-                                onReferenceLinkClicked = viewModel::jumpToReference
+                                onReferenceLinkClicked = viewModel::jumpToReference,
+                                onPullAddPage = { template, colorHex -> viewModel.addPage(template, colorHex) }
                             )
 
                             // Exit Fullscreen floating pill
@@ -537,25 +537,6 @@ fun EditorScreen(
                                         IconButton(onClick = viewModel::deleteSelection, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         }
-                                    }
-                                }
-                            } else if (state.hasClipboard) {
-                                Surface(
-                                    shape = MaterialTheme.shapes.extraLarge,
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shadowElevation = 6.dp,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(bottom = 70.dp)
-                                        .clickable { viewModel.pasteClipboard() }
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                    ) {
-                                        Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Paste selection", style = MaterialTheme.typography.labelMedium)
                                     }
                                 }
                             }

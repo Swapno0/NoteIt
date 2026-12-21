@@ -515,7 +515,14 @@ fun SecondaryNotePane(
                         saveAndPropagate(updated)
                         changed?.let { propagateSyncedBlock(it) }
                     },
-                    onReferenceLinkClicked = onReferenceLinkClicked
+                    onReferenceLinkClicked = onReferenceLinkClicked,
+                    onPullAddPage = { template, color ->
+                        scope.launch {
+                            val added = repo.addPage(notebookId, pageIndex, template, color)
+                            val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
+                            switchPage(updated.indexOfFirst { it.id == added.id })
+                        }
+                    }
                 )
 
                 // Bottom-right resize grip in floating popup mode
