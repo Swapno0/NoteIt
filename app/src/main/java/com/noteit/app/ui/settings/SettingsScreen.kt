@@ -63,6 +63,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.noteit.app.BuildConfig
+import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
@@ -155,7 +156,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "Visible folder: My Drive / NoteIt",
+                            "Editable data: hidden compressed App Data • PDFs: My Drive / NoteIt",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -199,8 +200,8 @@ fun SettingsScreen(
                     onCheckedChange = viewModel::setAutoSync
                 )
                 SwitchSettingRow(
-                    title = "Upload PDF backups",
-                    subtitle = "Saves a readable .pdf copy next to each .noteit.json file",
+                    title = "Upload readable PDF backups",
+                    subtitle = "Saves clean .pdf copies in My Drive / NoteIt (internal sync data stays hidden & GZIP-compressed)",
                     checked = prefs.exportPdfOnSync,
                     onCheckedChange = viewModel::setExportPdfOnSync
                 )
@@ -218,6 +219,18 @@ fun SettingsScreen(
                             selected = prefs.palmRejectionMode == mode,
                             onClick = { viewModel.setPalmRejectionMode(mode) },
                             label = { Text(mode.displayName) }
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(6.dp))
+                Text("Page Swipe Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PageScrollDirection.entries.forEach { dir ->
+                        FilterChip(
+                            selected = prefs.pageScrollDirection == dir,
+                            onClick = { viewModel.setPageScrollDirection(dir) },
+                            label = { Text(dir.displayName) }
                         )
                     }
                 }

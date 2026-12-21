@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
@@ -26,6 +27,7 @@ data class UserPreferences(
     val twoFingerUndoEnabled: Boolean = true,
     val threeFingerRedoEnabled: Boolean = true,
     val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
+    val pageScrollDirection: PageScrollDirection = PageScrollDirection.HORIZONTAL,
     val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
     val defaultPaperColorHex: String = "#FFFFFF",
     val googleAccountEmail: String? = null,
@@ -45,6 +47,7 @@ class UserPreferencesRepository(private val context: Context) {
         val TWO_FINGER_UNDO = booleanPreferencesKey("two_finger_undo")
         val THREE_FINGER_REDO = booleanPreferencesKey("three_finger_redo")
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
+        val PAGE_SCROLL_DIR = stringPreferencesKey("page_scroll_direction")
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val DEFAULT_PAPER_COLOR = stringPreferencesKey("default_paper_color")
         val GOOGLE_EMAIL = stringPreferencesKey("google_email")
@@ -64,6 +67,7 @@ class UserPreferencesRepository(private val context: Context) {
             twoFingerUndoEnabled = p[Keys.TWO_FINGER_UNDO] ?: true,
             threeFingerRedoEnabled = p[Keys.THREE_FINGER_REDO] ?: true,
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
+            pageScrollDirection = parseEnum(p[Keys.PAGE_SCROLL_DIR], PageScrollDirection.HORIZONTAL),
             defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
             defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
             googleAccountEmail = p[Keys.GOOGLE_EMAIL]?.takeIf { it.isNotBlank() },
@@ -103,6 +107,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {
         context.dataStore.edit { it[Keys.TOOLBAR_DOCK] = position.name }
+    }
+
+    suspend fun setPageScrollDirection(direction: PageScrollDirection) {
+        context.dataStore.edit { it[Keys.PAGE_SCROLL_DIR] = direction.name }
     }
 
     suspend fun setDefaultTemplate(template: PaperTemplate) {

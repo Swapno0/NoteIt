@@ -2,9 +2,13 @@ package com.noteit.app.ink
 
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.atan2
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 data class PointF2D(val x: Float, val y: Float)
 
@@ -19,6 +23,9 @@ data class RibbonGeometry(
 
 object StrokeSmoother {
 
+    // Classic 38-degree calligraphic fountain nib angle
+    private const val FOUNTAIN_NIB_ANGLE_RAD = 38.0 * PI / 180.0
+
     /**
      * Smooths raw stylus/touch points using an exponential moving average blended
      * according to [smoothing] (0..1). Endpoints are always preserved exactly so
@@ -29,7 +36,7 @@ object StrokeSmoother {
         val clamped = smoothing.coerceIn(0f, 0.92f)
         if (clamped < 0.02f) return raw
 
-        val alpha = (1f - clamped * 0.72f).coerceIn(0.18f, 1f)
+        val alpha = (1f - clamped * 0.65f).coerceIn(0.24f, 1f)
         val result = ArrayList<StrokePoint>(raw.size)
         result.add(raw.first())
 
@@ -41,7 +48,7 @@ object StrokeSmoother {
             val pt = raw[i]
             val sx = prevX + (pt.x - prevX) * alpha
             val sy = prevY + (pt.y - prevY) * alpha
-            val sp = prevP + (pt.pressure - prevP) * max(alpha, 0.45f)
+            val sp = prevP + (pt.pressure - prevP) * max(alpha, 0.55f)
             result.add(StrokePoint(sx, sy, sp.coerceIn(0.05f, 1f), pt.timestampMs))
             prevX = sx
             prevY = sy
@@ -67,7 +74,7 @@ object StrokeSmoother {
             val p3 = points[min(points.lastIndex, i + 2)]
 
             val dist = hypot(p2.x - p1.x, p2.y - p1.y)
-            val steps = (dist / maxSegmentLength).toInt().coerceIn(1, 6)
+            val steps = (dist / maxSegmentLength).toInt().coerceIn(1, 5)
 
             for (s in 1..steps) {
                 val t = s.toFloat() / steps.toFloat()
@@ -95,15 +102,20 @@ object StrokeSmoother {
     }
 
     /**
-     * Computes stroke half-width (radius) considering tool type, stylus pressure,
-     * stroke velocity, and user-configured pressure sensitivity.
+     * Computes stroke half-width (radius) with distinct physical feel per pen type:
+     * - FOUNTAIN: expressive calligraphic nib (~38°) + strong pressure & velocity variation
+     * - BALLPOINT: crisp, uniform everyday width with minimal pressure drift
+     * - BRUSH: wide dynamic swell & graceful tapering
+     * - PENCIL: subtle pressure variation with softer alpha
      */
     fun computeSegmentRadius(
         baseWidth: Float,
         toolType: ToolType,
         pressure: Float,
         velocityPxPerMs: Float,
-        pressureSensitivity: Float
+        pressureSensitivity: Float,
+        dx: Float = 0f,
+        dy: Float = 1f
     ): Float {
         val baseRadius = (baseWidth * 0.5f).coerceAtLeast(0.4f)
         val clampedPressure = pressure.coerceIn(0.05f, 1f)
@@ -111,30 +123,36 @@ object StrokeSmoother {
 
         val factor = when (toolType) {
             ToolType.FOUNTAIN -> {
-                // Blend pressure with subtle velocity thinning for natural calligraphy nib feel
-                val velocityThin = (1f - (velocityPxPerMs * 0.28f)).coerceIn(0.62f, 1.08f)
-                val pressureFactor = 0.45f + clampedPressure * 1.15f
-                val raw = pressureFactor * velocityThin
-                1f + (raw - 1f) * sens
+                // True calligraphic nib modulation based on stroke direction vs ~38° nib angle
+                val hasDir = (dx * dx + dy * dy) > 0.01f
+                val nibFactor = if (hasDir) {
+                    val strokeAngle = atan2(dy.toDouble(), dx.toDouble())
+                    0.34f + 0.92f * abs(sin(strokeAngle - FOUNTAIN_NIB_ANGLE_RAD)).toFloat()
+                } else 0.85f
+                val velocityThin = (1f - (velocityPxPerMs * 0.25f)).coerceIn(0.60f, 1.12f)
+                val pressureFactor = 0.30f + clampedPressure * 1.45f
+                val raw = nibFactor * pressureFactor * velocityThin
+                1f + (raw - 1f) * max(sens, 0.55f)
             }
             ToolType.BRUSH -> {
-                val velocityThin = (1f - (velocityPxPerMs * 0.22f)).coerceIn(0.55f, 1.1f)
-                val pressureFactor = 0.30f + clampedPressure * 1.65f
+                val velocityThin = (1f - (velocityPxPerMs * 0.22f)).coerceIn(0.50f, 1.14f)
+                val pressureFactor = 0.22f + clampedPressure * 2.15f
                 val raw = pressureFactor * velocityThin
-                1f + (raw - 1f) * sens
+                1f + (raw - 1f) * max(sens, 0.65f)
             }
             ToolType.PENCIL -> {
-                val pressureFactor = 0.72f + clampedPressure * 0.58f
+                val pressureFactor = 0.68f + clampedPressure * 0.64f
                 1f + (pressureFactor - 1f) * sens
             }
             ToolType.BALLPOINT -> {
-                val pressureFactor = 0.85f + clampedPressure * 0.30f
-                1f + (pressureFactor - 1f) * (sens * 0.5f)
+                // Clean, steady, uniform line — unmistakably distinct from fountain & brush
+                val pressureFactor = 0.89f + clampedPressure * 0.20f
+                1f + (pressureFactor - 1f) * (sens * 0.35f)
             }
             else -> 1f
         }
 
-        return (baseRadius * factor).coerceIn(baseRadius * 0.25f, baseRadius * 2.2f)
+        return (baseRadius * factor).coerceIn(baseRadius * 0.22f, baseRadius * 2.5f)
     }
 
     /**
@@ -184,11 +202,11 @@ object StrokeSmoother {
             val instantVel = stepDist / dt
             lastVelocity = lastVelocity * 0.6f + instantVel * 0.4f
 
-            // Subtle start/end taper for Fountain and Brush
+            // Expressive start/end taper for Fountain and Brush
             val progress = i.toFloat() / points.lastIndex.toFloat()
             val endTaper = if (toolType == ToolType.FOUNTAIN || toolType == ToolType.BRUSH) {
                 val tail = min(progress, 1f - progress)
-                if (tail < 0.08f && points.size > 6) 0.55f + (tail / 0.08f) * 0.45f else 1f
+                if (tail < 0.09f && points.size > 5) 0.42f + (tail / 0.09f) * 0.58f else 1f
             } else 1f
 
             val radius = computeSegmentRadius(
@@ -196,7 +214,9 @@ object StrokeSmoother {
                 toolType = toolType,
                 pressure = curr.pressure,
                 velocityPxPerMs = lastVelocity,
-                pressureSensitivity = pressureSensitivity
+                pressureSensitivity = pressureSensitivity,
+                dx = dx,
+                dy = dy
             ) * endTaper
 
             radii[i] = radius

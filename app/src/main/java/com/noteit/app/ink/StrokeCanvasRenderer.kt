@@ -35,9 +35,79 @@ import kotlin.math.sin
 object StrokeCanvasRenderer {
 
     private val imageCache = LruCache<String, Bitmap>(24)
+    private val liveFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val liveStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
+    }
+    private val liveSegPath = Path()
 
     fun clearImageCache() {
         imageCache.evictAll()
+    }
+
+    /**
+     * Ultra-fast incremental single-segment renderer for 120Hz live ink rendering on an offscreen live layer.
+     * Avoids re-smoothing or re-tessellating the entire active stroke on every ACTION_MOVE event.
+     */
+    fun drawLiveSegment(
+        canvas: Canvas,
+        p0: com.noteit.app.model.StrokePoint,
+        p1: com.noteit.app.model.StrokePoint,
+        strokeWidth: Float,
+        colorArgb: Long,
+        opacity: Float,
+        toolType: ToolType,
+        pressureSensitivity: Float,
+        isDarkPaper: Boolean
+    ) {
+        val effectiveOpacity = if (toolType == ToolType.PENCIL) opacity * 0.86f else opacity
+        val colorInt = applyOpacity(colorArgb.toInt(), effectiveOpacity)
+
+        if (toolType == ToolType.HIGHLIGHTER) {
+            liveStrokePaint.color = colorInt
+            liveStrokePaint.strokeWidth = strokeWidth
+            liveStrokePaint.xfermode = if (isDarkPaper) null else PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
+            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, liveStrokePaint)
+            liveStrokePaint.xfermode = null
+            return
+        }
+
+        if (toolType == ToolType.BALLPOINT) {
+            liveStrokePaint.color = colorInt
+            liveStrokePaint.strokeWidth = strokeWidth
+            liveStrokePaint.xfermode = null
+            canvas.drawLine(p0.x, p0.y, p1.x, p1.y, liveStrokePaint)
+            return
+        }
+
+        // Variable-width tapered quad segment for FOUNTAIN, BRUSH, and PENCIL
+        val dx = p1.x - p0.x
+        val dy = p1.y - p0.y
+        val len = kotlin.math.hypot(dx, dy)
+        val dt = max(1L, p1.timestampMs - p0.timestampMs).toFloat()
+        val vel = len / dt
+
+        val r0 = StrokeSmoother.computeSegmentRadius(strokeWidth, toolType, p0.pressure, vel, pressureSensitivity, dx, dy)
+        val r1 = StrokeSmoother.computeSegmentRadius(strokeWidth, toolType, p1.pressure, vel, pressureSensitivity, dx, dy)
+
+        liveFillPaint.color = colorInt
+        if (len < 0.01f) {
+            canvas.drawCircle(p1.x, p1.y, max(0.8f, r1), liveFillPaint)
+            return
+        }
+
+        val nx = -dy / len
+        val ny = dx / len
+        liveSegPath.rewind()
+        liveSegPath.moveTo(p0.x + nx * r0, p0.y + ny * r0)
+        liveSegPath.lineTo(p1.x + nx * r1, p1.y + ny * r1)
+        liveSegPath.lineTo(p1.x - nx * r1, p1.y - ny * r1)
+        liveSegPath.lineTo(p0.x - nx * r0, p0.y - ny * r0)
+        liveSegPath.close()
+        canvas.drawPath(liveSegPath, liveFillPaint)
+        canvas.drawCircle(p1.x, p1.y, r1, liveFillPaint)
     }
 
     fun renderPageContent(

@@ -224,6 +224,59 @@ class GoogleDriveApiClient(
         }
     }
 
+    suspend fun listAppDataFiles(token: String): List<RemoteDriveItem> = withContext(Dispatchers.IO) {
+        val results = mutableListOf<RemoteDriveItem>()
+        var pageToken: String? = null
+        do {
+            val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
+            val url = "$BASE_URL/files?spaces=appDataFolder&pageSize=100&fields=nextPageToken,files($FIELDS)$tokenParam"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+
+            httpClient.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) throw DriveApiException(res.code, "AppData query failed (${res.code}): $body")
+                val parsed = json.decodeFromString<DriveFileListResponse>(body)
+                results.addAll(parsed.files.map { it.toRemoteItem() })
+                pageToken = parsed.nextPageToken
+            }
+        } while (!pageToken.isNullOrBlank())
+        results
+    }
+
+    suspend fun uploadAppDataFile(
+        token: String,
+        existingFileId: String?,
+        name: String,
+        mimeType: String,
+        bytes: ByteArray,
+        appProperties: Map<String, String>
+    ): RemoteDriveItem = uploadFileMultipart(
+        token = token,
+        existingFileId = existingFileId,
+        name = name,
+        parentId = if (existingFileId == null) "appDataFolder" else null,
+        mimeType = mimeType,
+        bytes = bytes,
+        appProperties = appProperties
+    )
+
+    suspend fun deleteFilePermanently(token: String, fileId: String) = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$BASE_URL/files/$fileId")
+            .header("Authorization", "Bearer $token")
+            .delete()
+            .build()
+        httpClient.newCall(req).execute().use { res ->
+            if (!res.isSuccessful && res.code != 404) {
+                throw DriveApiException(res.code, "Delete failed (${res.code})")
+            }
+        }
+    }
+
     suspend fun trashFile(token: String, fileId: String) = withContext(Dispatchers.IO) {
         val meta = DriveMetadataPayload(name = "", trashed = true)
         val req = Request.Builder()

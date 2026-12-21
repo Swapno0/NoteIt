@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.noteit.app.AppContainer
 import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
@@ -123,6 +124,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setToolbarDock(dock: ToolbarDockPosition) {
         viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
+    }
+
+    fun setPageScrollDirection(direction: PageScrollDirection) {
+        viewModelScope.launch { prefsRepo.setPageScrollDirection(direction) }
     }
 
     fun setDefaultTemplate(template: PaperTemplate) {

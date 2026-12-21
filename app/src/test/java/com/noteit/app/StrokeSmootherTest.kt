@@ -70,4 +70,28 @@ class StrokeSmootherTest {
         assertEquals(0f, dense.first().x, 0.01f)
         assertEquals(80f, dense.last().x, 0.01f)
     }
+
+    @Test
+    fun fountainNibDiffersFromBallpointByStrokeAngle() {
+        // Vertical downstroke vs 38-degree diagonal cross-stroke along the nib axis
+        val fountainDown = StrokeSmoother.computeSegmentRadius(
+            baseWidth = 6f, toolType = ToolType.FOUNTAIN, pressure = 0.7f,
+            velocityPxPerMs = 0.3f, pressureSensitivity = 0.8f, dx = 0f, dy = 10f
+        )
+        val fountainEdge = StrokeSmoother.computeSegmentRadius(
+            baseWidth = 6f, toolType = ToolType.FOUNTAIN, pressure = 0.7f,
+            velocityPxPerMs = 0.3f, pressureSensitivity = 0.8f, dx = 10f, dy = 7.8f
+        )
+        val ballDown = StrokeSmoother.computeSegmentRadius(
+            baseWidth = 6f, toolType = ToolType.BALLPOINT, pressure = 0.7f,
+            velocityPxPerMs = 0.3f, pressureSensitivity = 0.8f, dx = 0f, dy = 10f
+        )
+        val ballEdge = StrokeSmoother.computeSegmentRadius(
+            baseWidth = 6f, toolType = ToolType.BALLPOINT, pressure = 0.7f,
+            velocityPxPerMs = 0.3f, pressureSensitivity = 0.8f, dx = 10f, dy = 7.8f
+        )
+
+        assertTrue("Fountain downstroke ($fountainDown) should be much thicker than edge ($fountainEdge)", fountainDown > fountainEdge * 1.4f)
+        assertEquals("Ballpoint should stay uniform regardless of stroke angle", ballDown, ballEdge, 0.01f)
+    }
 }

@@ -196,6 +196,20 @@ object LassoGeometry {
         if (pts.size == 1) {
             return hypot(pts[0].x - x, pts[0].y - y) <= hitRadius
         }
+        // Fast AABB rejection check before walking individual segments
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        for (p in pts) {
+            if (p.x < minX) minX = p.x
+            if (p.x > maxX) maxX = p.x
+            if (p.y < minY) minY = p.y
+            if (p.y > maxY) maxY = p.y
+        }
+        if (x < minX - hitRadius || x > maxX + hitRadius || y < minY - hitRadius || y > maxY + hitRadius) {
+            return false
+        }
         for (i in 1 until pts.size) {
             val d = pointToSegmentDistance(x, y, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y)
             if (d <= hitRadius) return true

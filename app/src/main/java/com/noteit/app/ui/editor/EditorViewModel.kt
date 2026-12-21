@@ -24,6 +24,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.NotionTemplates
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ShapeType
 import com.noteit.app.model.SyncedBlockPayload
@@ -106,6 +107,7 @@ class EditorViewModel(
                 toolbarDock = prefs.toolbarDockPosition,
                 toolConfig = _state.value.toolConfig.copy(
                     palmRejectionMode = prefs.palmRejectionMode,
+                    pageScrollDirection = prefs.pageScrollDirection,
                     motionPredictionEnabled = prefs.motionPredictionEnabled,
                     autoShapeSnapEnabled = prefs.autoShapeSnapEnabled,
                     twoFingerUndoEnabled = prefs.twoFingerUndoEnabled,
@@ -205,6 +207,30 @@ class EditorViewModel(
             resetZoomTrigger = _state.value.resetZoomTrigger + 1
         )
         loadPdfBitmapForPage(page)
+    }
+
+    fun swipeNextPage() {
+        val cur = _state.value
+        if (cur.pages.isEmpty()) return
+        if (cur.currentPageIndex < cur.pages.lastIndex) {
+            goToPage(cur.currentPageIndex + 1)
+        } else {
+            addPage()
+        }
+    }
+
+    fun swipePrevPage() {
+        val cur = _state.value
+        if (cur.currentPageIndex > 0) {
+            goToPage(cur.currentPageIndex - 1)
+        }
+    }
+
+    fun setPageScrollDirection(direction: PageScrollDirection) {
+        _state.value = _state.value.copy(
+            toolConfig = _state.value.toolConfig.copy(pageScrollDirection = direction)
+        )
+        viewModelScope.launch { prefsRepo.setPageScrollDirection(direction) }
     }
 
     fun addPage(template: PaperTemplate? = null, paperColorHex: String? = null) {

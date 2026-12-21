@@ -25,13 +25,14 @@ class GoogleDriveAuthManager(private val context: Context) {
 
     companion object {
         const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
-        private const val OAUTH_SCOPE_STRING = "oauth2:$DRIVE_FILE_SCOPE"
+        const val DRIVE_APPDATA_SCOPE = "https://www.googleapis.com/auth/drive.appdata"
+        private const val OAUTH_SCOPE_STRING = "oauth2:$DRIVE_FILE_SCOPE $DRIVE_APPDATA_SCOPE"
     }
 
     private fun buildClient(): GoogleSignInClient {
         val gso = GoogleSignInOptions.Builder(GoogleSignInOptions.DEFAULT_SIGN_IN)
             .requestEmail()
-            .requestScopes(Scope(DRIVE_FILE_SCOPE))
+            .requestScopes(Scope(DRIVE_FILE_SCOPE), Scope(DRIVE_APPDATA_SCOPE))
             .build()
         return GoogleSignIn.getClient(context, gso)
     }
@@ -40,6 +41,13 @@ class GoogleDriveAuthManager(private val context: Context) {
 
     fun getLastSignedInAccount(): GoogleSignInAccount? {
         return runCatching { GoogleSignIn.getLastSignedInAccount(context) }.getOrNull()
+    }
+
+    fun hasAppDataPermission(): Boolean {
+        val account = getLastSignedInAccount() ?: return false
+        return runCatching {
+            GoogleSignIn.hasPermissions(account, Scope(DRIVE_APPDATA_SCOPE))
+        }.getOrDefault(false)
     }
 
     fun handleSignInResult(data: Intent?): AuthResult {
@@ -54,7 +62,6 @@ class GoogleDriveAuthManager(private val context: Context) {
                 AuthResult.Success(email)
             }
         } catch (e: ApiException) {
-            // Status code 10 (DEVELOPER_ERROR) typically means SHA-1 / OAuth Client ID isn't registered yet
             val isSetup = e.statusCode == 10 || e.statusCode == 12500
             val msg = if (isSetup) {
                 "Google OAuth isn't configured for this build yet (status ${e.statusCode}). Follow GOOGLE_DRIVE_SETUP.md to register your Android OAuth Client ID and SHA-1."

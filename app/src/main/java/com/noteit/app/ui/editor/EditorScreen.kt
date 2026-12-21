@@ -87,6 +87,7 @@ import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.NotionColor
+import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
@@ -333,7 +334,9 @@ fun EditorScreen(
                                 onRequestEditBlock = { blk -> editingBlock = blk },
                                 onToggleBlockTab = viewModel::switchBlockTab,
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
-                                onReferenceLinkClicked = viewModel::jumpToReference
+                                onReferenceLinkClicked = viewModel::jumpToReference,
+                                onSwipeNextPage = viewModel::swipeNextPage,
+                                onSwipePrevPage = viewModel::swipePrevPage
                             )
 
                             // Exit Fullscreen floating pill
@@ -698,9 +701,11 @@ fun EditorScreen(
             currentPaperColor = currentPage?.paperColorHex ?: "#FFFFFF",
             isPdfPage = currentPage?.pdfPageIndex != null,
             currentDock = state.toolbarDock,
+            currentScrollDirection = state.toolConfig.pageScrollDirection,
             onDismiss = { showMoreSheet = false },
             onUpdateStyle = { t, c -> viewModel.updateCurrentPageStyle(t, c) },
             onUpdateDock = viewModel::setToolbarDock,
+            onUpdateScrollDirection = viewModel::setPageScrollDirection,
             onClearPage = {
                 viewModel.clearCurrentPage()
                 showMoreSheet = false
@@ -764,9 +769,11 @@ private fun PageOptionsDialog(
     currentPaperColor: String,
     isPdfPage: Boolean,
     currentDock: ToolbarDockPosition,
+    currentScrollDirection: PageScrollDirection,
     onDismiss: () -> Unit,
     onUpdateStyle: (PaperTemplate, String) -> Unit,
     onUpdateDock: (ToolbarDockPosition) -> Unit,
+    onUpdateScrollDirection: (PageScrollDirection) -> Unit,
     onClearPage: () -> Unit
 ) {
     var selectedTemplate by remember { mutableStateOf(currentTemplate) }
@@ -780,6 +787,17 @@ private fun PageOptionsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                Text("Page Swipe Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    PageScrollDirection.entries.forEach { dir ->
+                        FilterChip(
+                            selected = currentScrollDirection == dir,
+                            onClick = { onUpdateScrollDirection(dir) },
+                            label = { Text(dir.displayName) }
+                        )
+                    }
+                }
+
                 Text("Toolbar Position", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),

@@ -93,6 +93,12 @@ enum class ToolbarDockPosition(val displayName: String) {
 }
 
 @Serializable
+enum class PageScrollDirection(val displayName: String) {
+    HORIZONTAL("Horizontal"),
+    VERTICAL("Vertical")
+}
+
+@Serializable
 data class StrokePoint(
     val x: Float,
     val y: Float,
@@ -266,6 +272,24 @@ data class SyncedBlockRecord(
 data class AccountSyncedBlocksPayload(
     val updatedAt: Long,
     val items: List<SyncedBlockRecord>
+)
+
+@Serializable
+data class FolderSyncRecord(
+    val id: String,
+    val name: String,
+    val parentFolderId: String? = null,
+    val colorHex: String = "#4F46E5",
+    val iconName: String = "folder",
+    val isDeleted: Boolean = false,
+    val createdAt: Long = 0L,
+    val updatedAt: Long = 0L
+)
+
+@Serializable
+data class FoldersIndexPayload(
+    val updatedAt: Long,
+    val folders: List<FolderSyncRecord>
 )
 
 @Serializable
