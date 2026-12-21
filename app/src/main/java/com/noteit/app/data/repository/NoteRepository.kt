@@ -331,16 +331,21 @@ class NoteRepository(
         val now = System.currentTimeMillis()
         pageDao.updateContent(pageId, encodedJson, now)
         notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
-        notifyChanged()
     }
 
     /**
      * Persists page content on a repository-scoped IO coroutine so leaving the editor
      * or clearing its ViewModel never cancels an in-flight save.
      */
-    fun savePageContentDetached(notebookId: String, pageId: String, content: PageContent) {
+    fun savePageContentDetached(
+        notebookId: String,
+        pageId: String,
+        content: PageContent,
+        onComplete: (() -> Unit)? = null
+    ) {
         persistScope.launch {
             savePageContent(notebookId, pageId, content)
+            onComplete?.invoke()
         }
     }
 

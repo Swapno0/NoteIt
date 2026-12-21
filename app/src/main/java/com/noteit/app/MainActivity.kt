@@ -77,6 +77,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onStop() {
+        super.onStop()
+        (application as NoteItApplication).container.driveSyncManager.requestSyncOnAppBackground()
+    }
 }
 
 private fun <T : ViewModel> simpleFactory(creator: () -> T): ViewModelProvider.Factory {

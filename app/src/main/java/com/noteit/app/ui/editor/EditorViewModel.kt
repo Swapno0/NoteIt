@@ -102,6 +102,7 @@ class EditorViewModel(
     val imageDir: File get() = repo.imageDir
 
     init {
+        container.driveSyncManager.setEditorActive(true)
         viewModelScope.launch {
             repo.touchOpened(notebookId)
             val prefs = prefsRepo.current()
@@ -288,6 +289,7 @@ class EditorViewModel(
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
+        container.driveSyncManager.markEditedInEditor()
         scheduleDebouncedSave(page.id, updated)
     }
 
@@ -304,6 +306,7 @@ class EditorViewModel(
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
+        container.driveSyncManager.markEditedInEditor()
         scheduleDebouncedSave(page.id, restored)
     }
 
@@ -320,6 +323,7 @@ class EditorViewModel(
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
+        container.driveSyncManager.markEditedInEditor()
         scheduleDebouncedSave(page.id, restored)
     }
 
@@ -858,7 +862,7 @@ class EditorViewModel(
     fun syncNow() {
         viewModelScope.launch {
             flushSaveSuspending()
-            val ok = container.driveSyncManager.syncNow()
+            val ok = container.driveSyncManager.syncNow(allowPdfWhileEditing = true)
             _state.value = _state.value.copy(
                 statusMessage = if (ok) "Synced with Google Drive" else container.driveSyncManager.uiState.value.lastError ?: "Connect Google Drive in Settings"
             )
@@ -895,16 +899,38 @@ class EditorViewModel(
         repo.savePageContentEncoded(notebookId, page.id, encoded)
     }
 
-    fun flushSaveImmediately() {
+    fun flushSaveImmediately(triggerSyncOnComplete: Boolean = false) {
         saveJob?.cancel()
-        val page = currentPage() ?: return
-        if (!dirtyPageIds.remove(page.id)) return
-        val content = pageContentCache[page.id] ?: return
-        repo.savePageContentDetached(notebookId, page.id, content)
+        val page = currentPage()
+        if (page != null && dirtyPageIds.remove(page.id)) {
+            val content = pageContentCache[page.id]
+            if (content != null) {
+                repo.savePageContentDetached(notebookId, page.id, content) {
+                    if (triggerSyncOnComplete) {
+                        container.driveSyncManager.requestSyncOnAppBackground()
+                    }
+                }
+                return
+            }
+        }
+        if (triggerSyncOnComplete) {
+            container.driveSyncManager.requestSyncOnAppBackground()
+        }
     }
 
     override fun onCleared() {
-        flushSaveImmediately()
+        val page = currentPage()
+        if (page != null && dirtyPageIds.remove(page.id)) {
+            val content = pageContentCache[page.id]
+            if (content != null) {
+                repo.savePageContentDetached(notebookId, page.id, content) {
+                    container.driveSyncManager.requestSyncAfterEditorExit()
+                }
+                super.onCleared()
+                return
+            }
+        }
+        container.driveSyncManager.requestSyncAfterEditorExit()
         super.onCleared()
     }
 }

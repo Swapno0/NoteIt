@@ -72,6 +72,8 @@ class DriveSyncManager(
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var debouncedSyncJob: Job? = null
     private var activeSyncJob: Job? = null
+    @Volatile private var editorActive = false
+    @Volatile private var pendingSyncAfterEdit = false
 
     private val _uiState = MutableStateFlow(SyncUiState())
     val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -86,10 +88,48 @@ class DriveSyncManager(
         private const val SYNCED_BLOCKS_GZ_FILE = DriveSyncPlanner.SYNCED_BLOCKS_GZ_FILE
     }
 
+    fun setEditorActive(active: Boolean) {
+        editorActive = active
+        if (active) {
+            // Never trigger mid-sentence Drive sync or PDF exports while actively writing.
+            debouncedSyncJob?.cancel()
+        } else if (pendingSyncAfterEdit) {
+            pendingSyncAfterEdit = false
+            scheduleDeferredSync(1_500L)
+        }
+    }
+
+    fun markEditedInEditor() {
+        pendingSyncAfterEdit = true
+    }
+
+    fun requestSyncAfterEditorExit() {
+        editorActive = false
+        if (pendingSyncAfterEdit) {
+            pendingSyncAfterEdit = false
+            scheduleDeferredSync(1_500L)
+        }
+    }
+
+    fun requestSyncOnAppBackground() {
+        if (pendingSyncAfterEdit) {
+            pendingSyncAfterEdit = false
+            scheduleDeferredSync(1_500L)
+        }
+    }
+
     fun requestDebouncedSync() {
+        if (editorActive) {
+            pendingSyncAfterEdit = true
+            return
+        }
+        scheduleDeferredSync(15_000L)
+    }
+
+    private fun scheduleDeferredSync(delayMs: Long) {
         debouncedSyncJob?.cancel()
         debouncedSyncJob = syncScope.launch {
-            delay(6_000L)
+            delay(delayMs)
             val prefs = prefsRepo.current()
             if (prefs.autoSyncEnabled && !prefs.googleAccountEmail.isNullOrBlank()) {
                 launchBackgroundSync()
@@ -133,7 +173,7 @@ class DriveSyncManager(
         WorkManager.getInstance(context).enqueue(request)
     }
 
-    suspend fun syncNow(): Boolean = withContext(Dispatchers.IO) {
+    suspend fun syncNow(allowPdfWhileEditing: Boolean = false): Boolean = withContext(Dispatchers.IO) {
         if (syncMutex.isLocked) return@withContext false
         syncMutex.withLock {
             val prefs = prefsRepo.current()
@@ -313,8 +353,8 @@ class DriveSyncManager(
                 syncAccountSyncedBlocks(token, appDataItems)
                 syncAccountPenPresets(token, appDataItems)
 
-                // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (PDFs ONLY — no JSON clutter!)
-                if (prefs.exportPdfOnSync && legacyRootFolder != null) {
+                // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (skipped while actively writing unless manual)
+                if (prefs.exportPdfOnSync && legacyRootFolder != null && (allowPdfWhileEditing || !editorActive)) {
                     _uiState.value = _uiState.value.copy(progressMessage = "Updating readable PDF backups…")
                     syncVisiblePdfBackups(token, legacyRootFolder.id)
                 }
