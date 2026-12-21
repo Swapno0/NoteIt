@@ -1,11 +1,17 @@
 package com.noteit.app
 
+import com.noteit.app.model.NotebookExportBundle
+import com.noteit.app.model.PageContent
+import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.sync.DriveSyncPlanner
 import com.noteit.app.sync.LocalFolderSnapshot
 import com.noteit.app.sync.LocalNotebookSnapshot
+import com.noteit.app.sync.LocalPageSnapshot
 import com.noteit.app.sync.RemoteDriveItem
 import com.noteit.app.sync.SyncAction
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -118,5 +124,66 @@ class DriveSyncPlannerTest {
         val plan = DriveSyncPlanner.plan(emptyList(), listOf(localDirtyEmpty), listOf(remote))
         assertTrue(plan.actions.any { it is SyncAction.DownloadNotebook && it.remote.id == "drive-n1" })
         assertTrue(plan.actions.none { it is SyncAction.UploadNotebook })
+    }
+
+    @Test
+    fun filtersOutSystemAppDataFilesAndKeepsRealNotebooks() {
+        val items = listOf(
+            RemoteDriveItem("sys-1", "folders_index.noteit.gz", "application/gzip", null, 1L, false, "account-folders-index", "folders_index"),
+            RemoteDriveItem("sys-2", "pen_presets.noteit.gz", "application/gzip", null, 1L, false, "account-pen-presets", "pen_presets"),
+            RemoteDriveItem("sys-3", "synced_blocks.noteit.gz", "application/gzip", null, 1L, false, "account-synced-blocks", "synced_blocks"),
+            RemoteDriveItem("sys-4", "n1.source.pdf", "application/pdf", null, 1L, false, "n1", "source_pdf"),
+            RemoteDriveItem("sys-5", "folders_index.noteit.gz", "application/gzip", null, 1L, false, null, null),
+            RemoteDriveItem("nb-1", "n1.noteit.gz", "application/gzip", null, 1L, false, "n1", "notebook"),
+            RemoteDriveItem("nb-2", "n2.noteit.gz", "application/gzip", null, 1L, false, "n2", null)
+        )
+        val filtered = DriveSyncPlanner.filterRemoteAppDataNotebooks(items)
+        assertEquals(listOf("nb-1", "nb-2"), filtered.map { it.id })
+    }
+
+    @Test
+    fun detectsIdenticalVsDifferentNotebookContent() {
+        val localPages = listOf(
+            LocalPageSnapshot(
+                pageIndex = 0,
+                template = "BLANK",
+                paperColorHex = "#FFFFFF",
+                contentJson = """{ "strokes" : [], "blocks" : [] }"""
+            )
+        )
+        val identicalBundle = NotebookExportBundle(
+            id = "n1",
+            title = "Welcome to NoteIt",
+            folderId = null,
+            coverColorHex = "#4F46E5",
+            coverStyle = "MINIMAL",
+            defaultTemplate = "BLANK",
+            defaultPaperColorHex = "#FFFFFF",
+            isFavorite = false,
+            hasPdfBackground = false,
+            pdfFileName = null,
+            createdAt = 100L,
+            updatedAt = 999L,
+            pages = listOf(
+                PageExportBundle(
+                    id = "p1",
+                    pageIndex = 0,
+                    widthPt = 1200f,
+                    heightPt = 1697f,
+                    template = "BLANK",
+                    paperColorHex = "#FFFFFF",
+                    pdfPageIndex = null,
+                    content = PageContent(),
+                    updatedAt = 555L
+                )
+            )
+        )
+        assertTrue(DriveSyncPlanner.hasIdenticalNotebookContent("Welcome to NoteIt", localPages, identicalBundle))
+        assertFalse(DriveSyncPlanner.hasIdenticalNotebookContent("Renamed", localPages, identicalBundle))
+
+        val differentTemplate = identicalBundle.copy(
+            pages = listOf(identicalBundle.pages.first().copy(template = "RULED"))
+        )
+        assertFalse(DriveSyncPlanner.hasIdenticalNotebookContent("Welcome to NoteIt", localPages, differentTemplate))
     }
 }

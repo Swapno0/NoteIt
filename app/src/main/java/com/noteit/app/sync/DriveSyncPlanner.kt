@@ -1,6 +1,15 @@
 package com.noteit.app.sync
 
+import com.noteit.app.model.NotebookExportBundle
+import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.SyncStatus
+
+data class LocalPageSnapshot(
+    val pageIndex: Int,
+    val template: String,
+    val paperColorHex: String,
+    val contentJson: String
+)
 
 data class LocalFolderSnapshot(
     val id: String,
@@ -87,15 +96,56 @@ object DriveSyncPlanner {
     const val MIME_JSON = "application/json"
     const val MIME_PDF = "application/pdf"
     const val NOTEBOOK_SUFFIX = ".noteit.json"
+    const val KIND_FOLDERS_INDEX = "folders_index"
     const val KIND_SOURCE_PDF = "source_pdf"
     const val KIND_PDF_BACKUP = "pdf_backup"
     const val KIND_PEN_PRESETS = "pen_presets"
     const val KIND_SYNCED_BLOCKS = "synced_blocks"
     const val PEN_PRESETS_FILE = "pen_presets.noteit.json"
     const val SYNCED_BLOCKS_FILE = "synced_blocks.noteit.json"
+    const val NOTEBOOK_GZ_SUFFIX = ".noteit.gz"
+    const val FOLDERS_INDEX_GZ_FILE = "folders_index.noteit.gz"
+    const val PEN_PRESETS_GZ_FILE = "pen_presets.noteit.gz"
+    const val SYNCED_BLOCKS_GZ_FILE = "synced_blocks.noteit.gz"
 
-    private val SPECIAL_KINDS = setOf(KIND_SOURCE_PDF, KIND_PDF_BACKUP, KIND_PEN_PRESETS, KIND_SYNCED_BLOCKS)
-    private val SPECIAL_FILES = setOf(PEN_PRESETS_FILE, SYNCED_BLOCKS_FILE)
+    private val SPECIAL_KINDS = setOf(KIND_FOLDERS_INDEX, KIND_SOURCE_PDF, KIND_PDF_BACKUP, KIND_PEN_PRESETS, KIND_SYNCED_BLOCKS)
+    private val SPECIAL_FILES = setOf(PEN_PRESETS_FILE, SYNCED_BLOCKS_FILE, FOLDERS_INDEX_GZ_FILE, PEN_PRESETS_GZ_FILE, SYNCED_BLOCKS_GZ_FILE)
+
+    /**
+     * Filters hidden Drive `appDataFolder` items down to actual notebook payloads only,
+     * excluding system index/metadata `.noteit.gz` files and `.source.pdf` backups.
+     */
+    fun filterRemoteAppDataNotebooks(appDataItems: List<RemoteDriveItem>): List<RemoteDriveItem> {
+        return appDataItems.filter { item ->
+            !item.trashed &&
+                item.itemKind !in SPECIAL_KINDS &&
+                item.name !in SPECIAL_FILES &&
+                (item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_GZ_SUFFIX))
+        }
+    }
+
+    /**
+     * Returns true when local title and page contents are semantically identical to the downloaded remote bundle,
+     * avoiding spurious `(Conflict)` copies caused by timestamp skew or re-serialisation.
+     */
+    fun hasIdenticalNotebookContent(
+        localTitle: String,
+        localPages: List<LocalPageSnapshot>,
+        remoteBundle: NotebookExportBundle
+    ): Boolean {
+        if (localTitle != remoteBundle.title) return false
+        val sortedLocal = localPages.sortedBy { it.pageIndex }
+        val sortedRemote = remoteBundle.pages.sortedBy { it.pageIndex }
+        if (sortedLocal.size != sortedRemote.size) return false
+        return sortedLocal.indices.all { i ->
+            val l = sortedLocal[i]
+            val r = sortedRemote[i]
+            l.pageIndex == r.pageIndex &&
+                l.template == r.template &&
+                l.paperColorHex == r.paperColorHex &&
+                PageContentSerializer.decode(l.contentJson) == r.content
+        }
+    }
 
     /**
      * Detects a brand-new reinstall state where local DB holds only the untouched default welcome sample

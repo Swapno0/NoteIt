@@ -81,6 +81,7 @@ class EditorViewModel(
     private val pageContentCache = mutableMapOf<String, PageContent>()
     private var latestSyncedBlocks: Map<String, SyncedBlockPayload> = emptyMap()
     private var lastSavedJsonByPage = mutableMapOf<String, String>()
+    private val dirtyPageIds = mutableSetOf<String>()
     private var clipboard: PageContent? = null
     private var saveJob: Job? = null
     private var versionCounter = 1L
@@ -891,16 +892,19 @@ class EditorViewModel(
     private fun scheduleDebouncedSave(pageId: String, content: PageContent) {
         val encoded = PageContentSerializer.encode(content)
         lastSavedJsonByPage[pageId] = encoded
+        dirtyPageIds.add(pageId)
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(300L)
             repo.savePageContent(notebookId, pageId, content)
+            dirtyPageIds.remove(pageId)
         }
     }
 
     private suspend fun flushSaveSuspending() {
         saveJob?.cancel()
         val page = currentPage() ?: return
+        if (!dirtyPageIds.remove(page.id)) return
         val content = pageContentCache[page.id] ?: return
         lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
         repo.savePageContent(notebookId, page.id, content)
@@ -909,6 +913,7 @@ class EditorViewModel(
     fun flushSaveImmediately() {
         saveJob?.cancel()
         val page = currentPage() ?: return
+        if (!dirtyPageIds.remove(page.id)) return
         val content = pageContentCache[page.id] ?: return
         lastSavedJsonByPage[page.id] = PageContentSerializer.encode(content)
         repo.savePageContentDetached(notebookId, page.id, content)

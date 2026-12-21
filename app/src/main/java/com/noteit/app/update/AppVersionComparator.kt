@@ -3,7 +3,7 @@ package com.noteit.app.update
 object AppVersionComparator {
 
     fun normalize(raw: String): String {
-        return raw.trim().removePrefix("v").removePrefix("V").trim()
+        return raw.trim().trimStart('v', 'V', '.', ' ').trim()
     }
 
     fun parseParts(raw: String): List<Int> {

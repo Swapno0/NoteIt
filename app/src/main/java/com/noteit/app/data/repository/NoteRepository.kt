@@ -201,6 +201,86 @@ class NoteRepository(
         return copy
     }
 
+    /**
+     * Creates a conflict copy without triggering `notifyChanged()` so an in-flight sync
+     * never gets cancelled or re-triggered by its own conflict resolution.
+     */
+    suspend fun createConflictCopySilent(notebookId: String, conflictTitle: String): NotebookEntity? {
+        val src = notebookDao.getById(notebookId) ?: return null
+        val srcPages = pageDao.getPages(notebookId)
+        val now = System.currentTimeMillis()
+        val newId = UUID.randomUUID().toString()
+        val newPdfName = if (src.pdfFileName != null) {
+            val srcFile = File(pdfDir, src.pdfFileName)
+            if (srcFile.exists()) {
+                val targetName = "$newId.pdf"
+                srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
+                targetName
+            } else null
+        } else null
+
+        val copy = src.copy(
+            id = newId,
+            title = conflictTitle.trim().ifEmpty { "${src.title} (Conflict)" },
+            pdfFileName = newPdfName,
+            driveFileId = null,
+            drivePdfFileId = null,
+            driveSourcePdfFileId = null,
+            syncStatus = SyncStatus.DIRTY.name,
+            createdAt = now,
+            updatedAt = now,
+            lastOpenedAt = now,
+            lastSyncedAt = 0L
+        )
+        notebookDao.upsert(copy)
+        pageDao.upsertAll(
+            srcPages.map { p ->
+                p.copy(
+                    id = UUID.randomUUID().toString(),
+                    notebookId = newId,
+                    updatedAt = now
+                )
+            }
+        )
+        return copy
+    }
+
+    /**
+     * Removes unsynced accidental `(Conflict)` copies whose pages are 100% identical to an active original notebook.
+     */
+    suspend fun pruneIdenticalUnsyncedConflictCopies(): Int {
+        val active = notebookDao.getAllActive()
+        val originalsByTitle = active
+            .filterNot { it.title.endsWith(" (Conflict)") }
+            .groupBy { it.title }
+        val conflictCandidates = active.filter {
+            it.title.endsWith(" (Conflict)") && it.driveFileId == null
+        }
+        var removed = 0
+        for (nb in conflictCandidates) {
+            val baseTitle = nb.title.removeSuffix(" (Conflict)")
+            val matchingOriginals = originalsByTitle[baseTitle]?.filter { it.id != nb.id }.orEmpty()
+            if (matchingOriginals.isEmpty()) continue
+            val candidatePages = pageDao.getPages(nb.id).sortedBy { it.pageIndex }
+            val isExactDuplicate = matchingOriginals.any { orig ->
+                val origPages = pageDao.getPages(orig.id).sortedBy { it.pageIndex }
+                candidatePages.size == origPages.size && candidatePages.indices.all { i ->
+                    val a = candidatePages[i]
+                    val b = origPages[i]
+                    a.pageIndex == b.pageIndex &&
+                        a.template == b.template &&
+                        a.paperColorHex == b.paperColorHex &&
+                        PageContentSerializer.decode(a.contentJson) == PageContentSerializer.decode(b.contentJson)
+                }
+            }
+            if (isExactDuplicate) {
+                deletePermanently(nb.id)
+                removed++
+            }
+        }
+        return removed
+    }
+
     suspend fun renameNotebook(id: String, title: String) {
         notebookDao.rename(id, title.trim().ifEmpty { "Untitled Note" }, SyncStatus.DIRTY.name, System.currentTimeMillis())
         notifyChanged()

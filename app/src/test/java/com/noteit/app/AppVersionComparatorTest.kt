@@ -1,6 +1,7 @@
 package com.noteit.app
 
 import com.noteit.app.update.AppVersionComparator
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -28,5 +29,11 @@ class AppVersionComparatorTest {
         assertFalse(AppVersionComparator.isNewer("", "1.0.1"))
         assertFalse(AppVersionComparator.isNewer("nightly", "1.0.1"))
         assertFalse(AppVersionComparator.isNewer("v1.2.0", "invalid"))
+    }
+
+    @Test
+    fun toleratesDotAfterVersionPrefix() {
+        assertEquals("1.0.3", AppVersionComparator.normalize("v.1.0.3"))
+        assertTrue(AppVersionComparator.isNewer("v.1.0.4", "1.0.3"))
     }
 }

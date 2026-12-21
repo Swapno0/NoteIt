@@ -112,6 +112,7 @@ fun SecondaryNotePane(
     var selectedBlockId by remember(notebookId) { mutableStateOf<String?>(null) }
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
     var lastLocalJson by remember(notebookId) { mutableStateOf("") }
+    var hasUnsavedEdits by remember(notebookId) { mutableStateOf(false) }
     val undoManager = remember(notebookId) { UndoRedoManager(40) }
     var canUndo by remember(notebookId) { mutableStateOf(false) }
 
@@ -145,6 +146,7 @@ fun SecondaryNotePane(
 
     fun saveAndPropagate(updated: PageContent) {
         val page = pages.getOrNull(pageIndex) ?: return
+        hasUnsavedEdits = false
         lastLocalJson = PageContentSerializer.encode(updated)
         scope.launch {
             repo.savePageContent(notebookId, page.id, updated)
@@ -212,7 +214,9 @@ fun SecondaryNotePane(
 
     DisposableEffect(notebookId) {
         onDispose {
+            if (!hasUnsavedEdits) return@onDispose
             val page = pages.getOrNull(pageIndex) ?: return@onDispose
+            hasUnsavedEdits = false
             scope.launch { repo.savePageContent(notebookId, page.id, currentContent) }
         }
     }
@@ -220,7 +224,9 @@ fun SecondaryNotePane(
     fun switchPage(newIdx: Int) {
         if (pages.isEmpty()) return
         val safe = newIdx.coerceIn(0, pages.lastIndex)
-        saveAndPropagate(currentContent)
+        if (hasUnsavedEdits) {
+            saveAndPropagate(currentContent)
+        }
         pageIndex = safe
         onCurrentPageChanged(safe)
         val page = pages[safe]

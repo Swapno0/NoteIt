@@ -75,6 +75,9 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         viewModelScope.launch {
+            repo.pruneIdenticalUnsyncedConflictCopies()
+        }
+        viewModelScope.launch {
             container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
         }
     }
