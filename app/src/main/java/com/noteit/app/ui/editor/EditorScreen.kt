@@ -322,6 +322,10 @@ fun EditorScreen(
                                 selection = state.activeSelection,
                                 selectedBlockId = state.selectedBlockId,
                                 resetZoomTrigger = state.resetZoomTrigger,
+                                currentPageIndex = state.currentPageIndex,
+                                totalPageCount = state.pages.size,
+                                prevPagePreview = state.prevPagePreview,
+                                nextPagePreview = state.nextPagePreview,
                                 onContentMutated = viewModel::onContentMutated,
                                 onSelectionChanged = viewModel::setSelection,
                                 onRequestTextInput = { px, py, existing ->

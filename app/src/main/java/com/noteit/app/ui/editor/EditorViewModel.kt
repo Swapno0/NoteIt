@@ -11,6 +11,7 @@ import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.LassoGeometry
+import com.noteit.app.ink.PagePreviewData
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
@@ -49,6 +50,8 @@ data class EditorUiState(
     val currentContent: PageContent = PageContent(),
     val contentVersion: Long = 0L,
     val currentPdfBitmap: Bitmap? = null,
+    val prevPagePreview: PagePreviewData? = null,
+    val nextPagePreview: PagePreviewData? = null,
     val toolConfig: CanvasToolConfig = CanvasToolConfig(),
     val activeSelection: SelectionSet = SelectionSet(),
     val selectedBlockId: String? = null,
@@ -157,11 +160,14 @@ class EditorViewModel(
                     currentPageIndex = safeIdx,
                     currentContent = if (contentChanged) mergedContent else cur.currentContent,
                     contentVersion = nextVersion,
+                    prevPagePreview = pages.getOrNull(safeIdx - 1)?.let { buildPagePreview(it, syncedMap) },
+                    nextPagePreview = pages.getOrNull(safeIdx + 1)?.let { buildPagePreview(it, syncedMap) },
                     canUndo = page?.let { undoManager(it.id).canUndo } ?: false,
                     canRedo = page?.let { undoManager(it.id).canRedo } ?: false
                 )
                 if (isNewPage && page != null) {
                     loadPdfBitmapForPage(page)
+                    loadAdjacentPdfBitmaps(pages, safeIdx, syncedMap)
                 }
             }
         }
@@ -189,6 +195,56 @@ class EditorViewModel(
         }
     }
 
+    private fun buildPagePreview(
+        page: PageEntity,
+        syncedMap: Map<String, SyncedBlockPayload>,
+        pdfBitmap: Bitmap? = null
+    ): PagePreviewData {
+        val raw = pageContentCache[page.id] ?: PageContentSerializer.decode(page.contentJson)
+        val merged = SyncedBlockMerger.mergeIntoPage(raw, syncedMap)
+        val tpl = runCatching { PaperTemplate.valueOf(page.template) }.getOrDefault(PaperTemplate.RULED)
+        return PagePreviewData(
+            pageId = page.id,
+            widthPt = page.widthPt,
+            heightPt = page.heightPt,
+            template = tpl,
+            paperColorHex = page.paperColorHex,
+            content = merged,
+            pdfBitmap = pdfBitmap
+        )
+    }
+
+    private fun loadAdjacentPdfBitmaps(
+        pages: List<PageEntity>,
+        currentIndex: Int,
+        syncedMap: Map<String, SyncedBlockPayload>
+    ) {
+        val pdfFileName = _state.value.notebook?.pdfFileName ?: return
+        val file = repo.pdfFile(pdfFileName)
+        val prevPage = pages.getOrNull(currentIndex - 1)
+        val nextPage = pages.getOrNull(currentIndex + 1)
+        if (prevPage?.pdfPageIndex != null) {
+            viewModelScope.launch {
+                val bmp = container.pdfPageCache.renderPage(file, prevPage.pdfPageIndex, targetWidthPx = 2000)
+                if (_state.value.currentPageIndex == currentIndex && bmp != null) {
+                    _state.value = _state.value.copy(
+                        prevPagePreview = buildPagePreview(prevPage, syncedMap, pdfBitmap = bmp)
+                    )
+                }
+            }
+        }
+        if (nextPage?.pdfPageIndex != null) {
+            viewModelScope.launch {
+                val bmp = container.pdfPageCache.renderPage(file, nextPage.pdfPageIndex, targetWidthPx = 2000)
+                if (_state.value.currentPageIndex == currentIndex && bmp != null) {
+                    _state.value = _state.value.copy(
+                        nextPagePreview = buildPagePreview(nextPage, syncedMap, pdfBitmap = bmp)
+                    )
+                }
+            }
+        }
+    }
+
     fun goToPage(index: Int) {
         val pages = _state.value.pages
         if (pages.isEmpty()) return
@@ -201,6 +257,8 @@ class EditorViewModel(
             currentPageIndex = safeIdx,
             currentContent = content,
             contentVersion = ++versionCounter,
+            prevPagePreview = pages.getOrNull(safeIdx - 1)?.let { buildPagePreview(it, latestSyncedBlocks) },
+            nextPagePreview = pages.getOrNull(safeIdx + 1)?.let { buildPagePreview(it, latestSyncedBlocks) },
             activeSelection = SelectionSet(),
             selectedBlockId = null,
             canUndo = um.canUndo,
@@ -208,6 +266,7 @@ class EditorViewModel(
             resetZoomTrigger = _state.value.resetZoomTrigger + 1
         )
         loadPdfBitmapForPage(page)
+        loadAdjacentPdfBitmaps(pages, safeIdx, latestSyncedBlocks)
     }
 
     fun swipeNextPage() {

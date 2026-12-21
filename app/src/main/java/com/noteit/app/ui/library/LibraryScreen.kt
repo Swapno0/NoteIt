@@ -14,16 +14,22 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
@@ -45,7 +51,9 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -140,6 +148,7 @@ fun LibraryScreen(
 
     var showNewNotebookDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
+    var newFolderParentId by remember { mutableStateOf<String?>(null) }
     var renameNotebookTarget by remember { mutableStateOf<NotebookEntity?>(null) }
     var moveNotebookTarget by remember { mutableStateOf<NotebookEntity?>(null) }
     var renameFolderTarget by remember { mutableStateOf<FolderEntity?>(null) }
@@ -197,7 +206,18 @@ fun LibraryScreen(
                     viewModel.selectFolder(it)
                     if (!isWideScreen) scope.launch { drawerState.close() }
                 },
-                onNewFolder = { showNewFolderDialog = true },
+                onOpenNotebook = { id ->
+                    if (!isWideScreen) scope.launch { drawerState.close() }
+                    onOpenNotebook(id)
+                },
+                onNewFolder = {
+                    newFolderParentId = state.selectedFolderId
+                    showNewFolderDialog = true
+                },
+                onNewSubfolder = { parentId ->
+                    newFolderParentId = parentId
+                    showNewFolderDialog = true
+                },
                 onRenameFolder = { renameFolderTarget = it },
                 onDeleteFolder = { viewModel.deleteFolder(it.id) },
                 onSyncNow = {
@@ -291,7 +311,10 @@ fun LibraryScreen(
                                 }
 
                                 // Quick actions
-                                IconButton(onClick = { showNewFolderDialog = true }) {
+                                IconButton(onClick = {
+                                    newFolderParentId = state.selectedFolderId
+                                    showNewFolderDialog = true
+                                }) {
                                     Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
                                 }
                                 IconButton(onClick = { pdfLauncher.launch(arrayOf("application/pdf")) }) {
@@ -470,16 +493,29 @@ fun LibraryScreen(
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
-                                FolderGridCard(
-                                    folder = folder,
-                                    noteCount = state.allCount.takeIf { false } ?: 0,
-                                    onClick = { viewModel.selectFolder(folder.id) },
-                                    onRename = { renameFolderTarget = folder },
-                                    onDelete = { viewModel.deleteFolder(folder.id) }
-                                )
+                            if (state.childFolders.isNotEmpty()) {
+                                item(key = "hdr-folders", span = { GridItemSpan(maxLineSpan) }) {
+                                    ShelfSectionHeader(title = "Folders", count = state.childFolders.size)
+                                }
+                                items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
+                                    FolderGridCard(
+                                        folder = folder,
+                                        noteCount = state.allNotebooks.count { it.folderId == folder.id },
+                                        onClick = { viewModel.selectFolder(folder.id) },
+                                        onRename = { renameFolderTarget = folder },
+                                        onDelete = { viewModel.deleteFolder(folder.id) }
+                                    )
+                                }
                             }
-                            items(state.notebooks, key = { "nb-${it.id}" }) { nb ->
+                            if (state.notebooks.isNotEmpty()) {
+                                item(key = "hdr-notebooks", span = { GridItemSpan(maxLineSpan) }) {
+                                    ShelfSectionHeader(
+                                        title = if (state.filter == LibraryFilter.TRASH) "Trash" else "Notebooks",
+                                        count = state.notebooks.size,
+                                        topSpacing = state.childFolders.isNotEmpty()
+                                    )
+                                }
+                                items(state.notebooks, key = { "nb-${it.id}" }) { nb ->
                                 NotebookGridCard(
                                     notebook = nb,
                                     isTrash = state.filter == LibraryFilter.TRASH,
@@ -493,6 +529,7 @@ fun LibraryScreen(
                                     onRestore = { viewModel.restoreFromTrash(nb.id) },
                                     onDeleteForever = { viewModel.deletePermanently(nb.id) }
                                 )
+                                }
                             }
                         }
                     } else {
@@ -501,13 +538,27 @@ fun LibraryScreen(
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.fillMaxSize()
                         ) {
-                            items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
-                                FolderListRow(
-                                    folder = folder,
-                                    onClick = { viewModel.selectFolder(folder.id) },
-                                    onRename = { renameFolderTarget = folder },
-                                    onDelete = { viewModel.deleteFolder(folder.id) }
-                                )
+                            if (state.childFolders.isNotEmpty()) {
+                                item(key = "hdr-folders") {
+                                    ShelfSectionHeader(title = "Folders", count = state.childFolders.size)
+                                }
+                                items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
+                                    FolderListRow(
+                                        folder = folder,
+                                        onClick = { viewModel.selectFolder(folder.id) },
+                                        onRename = { renameFolderTarget = folder },
+                                        onDelete = { viewModel.deleteFolder(folder.id) }
+                                    )
+                                }
+                            }
+                            if (state.notebooks.isNotEmpty()) {
+                                item(key = "hdr-notebooks") {
+                                    ShelfSectionHeader(
+                                        title = if (state.filter == LibraryFilter.TRASH) "Trash" else "Notebooks",
+                                        count = state.notebooks.size,
+                                        topSpacing = state.childFolders.isNotEmpty()
+                                    )
+                                }
                             }
                             items(state.notebooks, key = { "nb-${it.id}" }) { nb ->
                                 NotebookListRow(
@@ -539,7 +590,15 @@ fun LibraryScreen(
                         .fillMaxHeight()
                         .border(width = 1.dp, color = MaterialTheme.colorScheme.outlineVariant)
                 ) {
-                    sidebarContent()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(
+                                WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
+                            )
+                    ) {
+                        sidebarContent()
+                    }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     mainContent()
@@ -575,13 +634,18 @@ fun LibraryScreen(
 
     if (showNewFolderDialog) {
         FolderEditorDialog(
-            dialogTitle = "New Folder",
+            dialogTitle = if (newFolderParentId != null) "New Subfolder" else "New Folder",
             initialName = "",
             initialColor = "#4F46E5",
-            onDismiss = { showNewFolderDialog = false },
-            onConfirm = { name, colorHex ->
+            onDismiss = {
                 showNewFolderDialog = false
-                viewModel.createFolder(name, colorHex)
+                newFolderParentId = null
+            },
+            onConfirm = { name, colorHex ->
+                val parentId = newFolderParentId
+                showNewFolderDialog = false
+                newFolderParentId = null
+                viewModel.createFolder(name, colorHex, parentId)
             }
         )
     }
@@ -628,12 +692,30 @@ private fun LibrarySidebar(
     state: LibraryUiState,
     onSelectFilter: (LibraryFilter) -> Unit,
     onSelectFolder: (String?) -> Unit,
+    onOpenNotebook: (String) -> Unit,
     onNewFolder: () -> Unit,
+    onNewSubfolder: (String) -> Unit,
     onRenameFolder: (FolderEntity) -> Unit,
     onDeleteFolder: (FolderEntity) -> Unit,
     onSyncNow: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    var expandedFolderIds by remember { mutableStateOf(setOf<String>()) }
+
+    LaunchedEffect(state.selectedFolderId, state.breadcrumbs) {
+        if (state.breadcrumbs.isNotEmpty()) {
+            expandedFolderIds = expandedFolderIds + state.breadcrumbs.map { it.id }
+        }
+    }
+
+    val foldersByParent = remember(state.folders) {
+        state.folders.groupBy { it.parentFolderId }
+            .mapValues { (_, list) -> list.sortedBy { it.name.lowercase() } }
+    }
+    val notebooksByFolder = remember(state.allNotebooks) {
+        state.allNotebooks.groupBy { it.folderId }
+            .mapValues { (_, list) -> list.sortedBy { it.title.lowercase() } }
+    }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -739,49 +821,25 @@ private fun LibrarySidebar(
                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
                 )
             } else {
-                state.folders.forEach { folder ->
-                    var menuOpen by remember { mutableStateOf(false) }
-                    val selected = state.selectedFolderId == folder.id
-                    val depth = if (folder.parentFolderId != null) 1 else 0
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable { onSelectFolder(folder.id) }
-                            .padding(start = (10 + depth * 14).dp, end = 4.dp, top = 8.dp, bottom = 8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(parseHexColor(folder.colorHex))
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            folder.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Box {
-                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(26.dp)) {
-                                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(16.dp))
-                            }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Rename") },
-                                    onClick = { menuOpen = false; onRenameFolder(folder) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Delete") },
-                                    onClick = { menuOpen = false; onDeleteFolder(folder) }
-                                )
-                            }
-                        }
-                    }
+                val rootFolders = foldersByParent[null].orEmpty()
+                rootFolders.forEach { folder ->
+                    SidebarFolderTreeNode(
+                        folder = folder,
+                        depth = 0,
+                        selectedFolderId = state.selectedFolderId,
+                        expandedFolderIds = expandedFolderIds,
+                        foldersByParent = foldersByParent,
+                        notebooksByFolder = notebooksByFolder,
+                        visited = emptySet(),
+                        onToggleExpand = { id ->
+                            expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
+                        },
+                        onSelectFolder = onSelectFolder,
+                        onOpenNotebook = onOpenNotebook,
+                        onNewSubfolder = onNewSubfolder,
+                        onRenameFolder = onRenameFolder,
+                        onDeleteFolder = onDeleteFolder
+                    )
                 }
             }
         }
@@ -845,6 +903,186 @@ private fun LibrarySidebar(
                     Text(
                         if (connected) (if (state.syncState.isSyncing) "Syncing…" else "Sync Now") else "Set Up",
                         style = MaterialTheme.typography.labelMedium
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShelfSectionHeader(
+    title: String,
+    count: Int,
+    topSpacing: Boolean = false
+) {
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = if (topSpacing) 12.dp else 0.dp, bottom = 2.dp)
+    ) {
+        Text(
+            text = title.uppercase(),
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            letterSpacing = 0.8.sp
+        )
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = CircleShape
+        ) {
+            Text(
+                text = "$count",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SidebarFolderTreeNode(
+    folder: FolderEntity,
+    depth: Int,
+    selectedFolderId: String?,
+    expandedFolderIds: Set<String>,
+    foldersByParent: Map<String?, List<FolderEntity>>,
+    notebooksByFolder: Map<String?, List<NotebookEntity>>,
+    visited: Set<String>,
+    onToggleExpand: (String) -> Unit,
+    onSelectFolder: (String?) -> Unit,
+    onOpenNotebook: (String) -> Unit,
+    onNewSubfolder: (String) -> Unit,
+    onRenameFolder: (FolderEntity) -> Unit,
+    onDeleteFolder: (FolderEntity) -> Unit
+) {
+    if (folder.id in visited) return
+    val nextVisited = visited + folder.id
+    val childFolders = foldersByParent[folder.id].orEmpty()
+    val childNotebooks = notebooksByFolder[folder.id].orEmpty()
+    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty()
+    val isExpanded = folder.id in expandedFolderIds
+    val selected = selectedFolderId == folder.id
+    var menuOpen by remember { mutableStateOf(false) }
+    val indentDp = (depth.coerceAtMost(5) * 14).dp
+    val tint = parseHexColor(folder.colorHex)
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .clickable { onSelectFolder(folder.id) }
+            .padding(start = indentDp + 2.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+    ) {
+        IconButton(
+            onClick = { onToggleExpand(folder.id) },
+            modifier = Modifier.size(24.dp)
+        ) {
+            Icon(
+                imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                contentDescription = if (isExpanded) "Collapse folder" else "Expand folder",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (hasChildren) 1f else 0.38f),
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        Icon(
+            imageVector = if (isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(18.dp)
+        )
+        Spacer(Modifier.width(7.dp))
+        Text(
+            folder.name,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (hasChildren) {
+            Text(
+                "${childFolders.size + childNotebooks.size}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(end = 2.dp)
+            )
+        }
+        Box {
+            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
+                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(15.dp))
+            }
+            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                DropdownMenuItem(
+                    text = { Text("New Subfolder") },
+                    onClick = { menuOpen = false; onNewSubfolder(folder.id) }
+                )
+                DropdownMenuItem(
+                    text = { Text("Rename") },
+                    onClick = { menuOpen = false; onRenameFolder(folder) }
+                )
+                DropdownMenuItem(
+                    text = { Text("Delete") },
+                    onClick = { menuOpen = false; onDeleteFolder(folder) }
+                )
+            }
+        }
+    }
+
+    if (isExpanded) {
+        if (!hasChildren) {
+            Text(
+                "Empty",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.padding(start = indentDp + 44.dp, top = 3.dp, bottom = 5.dp)
+            )
+        } else {
+            childFolders.forEach { child ->
+                SidebarFolderTreeNode(
+                    folder = child,
+                    depth = depth + 1,
+                    selectedFolderId = selectedFolderId,
+                    expandedFolderIds = expandedFolderIds,
+                    foldersByParent = foldersByParent,
+                    notebooksByFolder = notebooksByFolder,
+                    visited = nextVisited,
+                    onToggleExpand = onToggleExpand,
+                    onSelectFolder = onSelectFolder,
+                    onOpenNotebook = onOpenNotebook,
+                    onNewSubfolder = onNewSubfolder,
+                    onRenameFolder = onRenameFolder,
+                    onDeleteFolder = onDeleteFolder
+                )
+            }
+            childNotebooks.forEach { nb ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable { onOpenNotebook(nb.id) }
+                        .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (nb.pdfFileName != null) Icons.Default.PictureAsPdf else Icons.Default.Description,
+                        contentDescription = null,
+                        tint = if (nb.pdfFileName != null) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        nb.title,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
