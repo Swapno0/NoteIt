@@ -11,23 +11,40 @@ import com.noteit.app.model.ThemeMode
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
+import com.noteit.app.update.AvailableRelease
+import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import java.io.File
 
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val prefsRepo = container.preferencesRepository
     private val authManager = container.driveAuthManager
     private val syncManager = container.driveSyncManager
+    private val updateManager = container.appUpdateManager
 
     val preferences: StateFlow<UserPreferences> = prefsRepo.preferencesFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
     val syncState: StateFlow<SyncUiState> = syncManager.uiState
+    val updateState: StateFlow<UpdateCheckState> = updateManager.state
+
+    fun checkForUpdates() {
+        viewModelScope.launch { updateManager.checkForUpdates(silentIfNoRelease = false) }
+    }
+
+    fun downloadUpdate(release: AvailableRelease) {
+        viewModelScope.launch { updateManager.downloadUpdate(release) }
+    }
+
+    fun canInstallPackages(): Boolean = updateManager.canInstallPackages()
+    fun createInstallIntent(apkFile: File): Intent = updateManager.createInstallApkIntent(apkFile)
+    fun createUnknownSourcesIntent(): Intent = updateManager.createUnknownSourcesSettingsIntent()
 
     private val _message = MutableStateFlow<String?>(null)
     val message: StateFlow<String?> = _message.asStateFlow()

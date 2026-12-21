@@ -1,5 +1,7 @@
 package com.noteit.app.ui.settings
 
+import android.content.Intent
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -25,7 +27,9 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -34,6 +38,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -54,8 +59,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.noteit.app.BuildConfig
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
@@ -65,6 +72,7 @@ import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.theme.DriveBlue
 import com.noteit.app.ui.theme.SuccessGreen
+import com.noteit.app.update.UpdateCheckState
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -74,9 +82,18 @@ fun SettingsScreen(
 ) {
     val prefs by viewModel.preferences.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
     val message by viewModel.message.collectAsState()
+    val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showSetupGuide by remember { mutableStateOf(false) }
+
+    LaunchedEffect(updateState) {
+        val ready = updateState as? UpdateCheckState.ReadyToInstall ?: return@LaunchedEffect
+        if (viewModel.canInstallPackages()) {
+            runCatching { context.startActivity(viewModel.createInstallIntent(ready.apkFile)) }
+        }
+    }
 
     val signInLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -295,6 +312,150 @@ fun SettingsScreen(
                             label = { Text(mode.displayName) }
                         )
                     }
+                }
+            }
+
+            // App Updates (GitHub Releases)
+            SettingsSectionCard(title = "App Updates") {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "NoteIt v${BuildConfig.VERSION_NAME}",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "Source: github.com/Swapno0/NoteIt/releases",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                when (val u = updateState) {
+                    UpdateCheckState.Idle -> Unit
+                    UpdateCheckState.Checking -> {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text("Checking GitHub Releases…", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                    is UpdateCheckState.UpToDate -> {
+                        Text(
+                            text = if (u.latestTag == null) {
+                                "No releases published on GitHub yet. You're running v${u.currentVersion}."
+                            } else {
+                                "You're up to date (latest: ${u.latestTag})."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SuccessGreen
+                        )
+                    }
+                    is UpdateCheckState.UpdateAvailable -> {
+                        val rel = u.release
+                        val sizeMb = if (rel.apkSizeBytes > 0L) " • ${"%.1f".format(rel.apkSizeBytes / (1024f * 1024f))} MB" else ""
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    "Update available: ${rel.title}$sizeMb",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                if (rel.releaseNotes.isNotBlank()) {
+                                    Text(
+                                        rel.releaseNotes.take(260),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        enabled = rel.apkDownloadUrl != null,
+                                        onClick = { viewModel.downloadUpdate(rel) }
+                                    ) {
+                                        Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Download & Install")
+                                    }
+                                    TextButton(onClick = {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(rel.htmlUrl)))
+                                        }
+                                    }) {
+                                        Text("View on GitHub")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    is UpdateCheckState.Downloading -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                "Downloading ${u.release.versionTag}… ${u.progressPercent}%",
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                            LinearProgressIndicator(
+                                progress = { u.progressPercent / 100f },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                    is UpdateCheckState.ReadyToInstall -> {
+                        val canInstall = viewModel.canInstallPackages()
+                        Text(
+                            if (canInstall) "Update ${u.release.versionTag} downloaded and ready to install."
+                            else "Allow NoteIt to install unknown apps, then tap Install Update.",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (!canInstall) {
+                                OutlinedButton(onClick = {
+                                    runCatching { context.startActivity(viewModel.createUnknownSourcesIntent()) }
+                                }) {
+                                    Text("Allow Install Permission")
+                                }
+                            }
+                            Button(onClick = {
+                                val intent = if (viewModel.canInstallPackages()) {
+                                    viewModel.createInstallIntent(u.apkFile)
+                                } else {
+                                    viewModel.createUnknownSourcesIntent()
+                                }
+                                runCatching { context.startActivity(intent) }
+                            }) {
+                                Text("Install Update")
+                            }
+                        }
+                    }
+                    is UpdateCheckState.Error -> {
+                        Text(
+                            u.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(4.dp))
+                OutlinedButton(
+                    enabled = updateState !is UpdateCheckState.Checking && updateState !is UpdateCheckState.Downloading,
+                    onClick = viewModel::checkForUpdates
+                ) {
+                    Text("Check for Updates")
                 }
             }
         }

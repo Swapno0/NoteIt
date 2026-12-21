@@ -119,6 +119,7 @@ import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.theme.DriveBlue
 import com.noteit.app.ui.theme.SuccessGreen
 import com.noteit.app.ui.theme.WarningAmber
+import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -130,6 +131,8 @@ fun LibraryScreen(
 ) {
     val state by viewModel.uiState.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
+    val updateState by viewModel.updateState.collectAsState()
+    var dismissUpdateBanner by remember { mutableStateOf(false) }
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -352,6 +355,39 @@ fun LibraryScreen(
                                         Spacer(Modifier.width(6.dp))
                                         Text("Empty")
                                     }
+                                }
+                            }
+                        }
+                    }
+
+                    // Compact update notification pill when a newer GitHub Release is available
+                    val availableUpdate = updateState as? UpdateCheckState.UpdateAvailable
+                    if (availableUpdate != null && !dismissUpdateBanner) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    "New NoteIt update available (${availableUpdate.release.versionTag})",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    modifier = Modifier.weight(1f)
+                                )
+                                Button(
+                                    onClick = onOpenSettings,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                                ) {
+                                    Text("Update")
+                                }
+                                TextButton(onClick = { dismissUpdateBanner = true }) {
+                                    Text("Later")
                                 }
                             }
                         }

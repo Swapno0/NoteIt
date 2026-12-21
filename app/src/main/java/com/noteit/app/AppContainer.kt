@@ -10,6 +10,7 @@ import com.noteit.app.pdf.PdfPageCache
 import com.noteit.app.sync.DriveSyncManager
 import com.noteit.app.sync.GoogleDriveApiClient
 import com.noteit.app.sync.GoogleDriveAuthManager
+import com.noteit.app.update.AppUpdateManager
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
@@ -26,6 +27,7 @@ class AppContainer(context: Context) {
     }
     val driveAuthManager: GoogleDriveAuthManager by lazy { GoogleDriveAuthManager(appContext) }
     val driveApiClient: GoogleDriveApiClient by lazy { GoogleDriveApiClient() }
+    val appUpdateManager: AppUpdateManager by lazy { AppUpdateManager(appContext) }
     val driveSyncManager: DriveSyncManager by lazy {
         DriveSyncManager(
             context = appContext,

@@ -14,6 +14,7 @@ import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
+import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -70,6 +71,13 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     private val _isGridView = MutableStateFlow(true)
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+    val updateState: StateFlow<UpdateCheckState> = container.appUpdateManager.state
+
+    init {
+        viewModelScope.launch {
+            container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
+        }
+    }
 
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(_filter, _selectedFolderId, _searchQuery, _sortOption, _isGridView) { f, fid, q, s, g ->
