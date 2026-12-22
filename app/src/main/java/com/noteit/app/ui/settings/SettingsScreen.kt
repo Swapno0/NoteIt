@@ -196,7 +196,7 @@ fun SettingsScreen(
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                 SwitchSettingRow(
                     title = "Auto-sync in background",
-                    subtitle = "Syncs every 30 minutes when connected to Wi-Fi/network",
+                    subtitle = "Syncs automatically after you leave a note or app (never while writing)",
                     checked = prefs.autoSyncEnabled,
                     onCheckedChange = viewModel::setAutoSync
                 )

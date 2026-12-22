@@ -886,19 +886,26 @@ private fun LibrarySidebar(
                     }
                 }
                 Spacer(Modifier.height(4.dp))
+                val syncError = state.syncState.lastError
                 Text(
-                    text = if (connected) {
-                        "My Drive / NoteIt • ${formatRelativeTime(state.preferences.lastSyncTimestampMs)}"
-                    } else {
-                        "Sync folders & notes directly to Drive"
+                    text = when {
+                        !connected -> "Sync folders & notes directly to Drive"
+                        state.syncState.isSyncing -> state.syncState.progressMessage.ifBlank { "Syncing…" }
+                        syncError != null -> syncError
+                        else -> "My Drive / NoteIt • ${formatRelativeTime(state.preferences.lastSyncTimestampMs)}"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (connected && !state.syncState.isSyncing && syncError != null) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Spacer(Modifier.height(8.dp))
                 OutlinedButton(
+                    enabled = !connected || !state.syncState.isSyncing,
                     onClick = onSyncNow,
                     contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
                     modifier = Modifier.fillMaxWidth().height(34.dp)

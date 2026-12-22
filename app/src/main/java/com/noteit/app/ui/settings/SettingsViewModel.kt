@@ -62,7 +62,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                         syncManager.schedulePeriodicSync(true)
                     }
                     _message.value = "Connected as ${result.email}"
-                    syncManager.syncNow()
+                    syncManager.startManualSync(allowPdfWhileEditing = true)
                 }
             }
             is AuthResult.Error -> {
@@ -81,9 +81,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun syncNow() {
-        viewModelScope.launch {
-            syncManager.syncNow()
-        }
+        syncManager.startManualSync(allowPdfWhileEditing = true)
     }
 
     fun setAutoSync(enabled: Boolean) {

@@ -671,5 +671,8 @@ class NoteRepository(
             lastSyncedAt = notebook.lastSyncedAt
         )
     }
+    suspend fun updateNotebookDrivePdfFileId(id: String, drivePdfFileId: String?) {
+        notebookDao.updateDrivePdfFileId(id, drivePdfFileId)
+    }
     suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
 }

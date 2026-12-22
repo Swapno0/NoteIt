@@ -186,4 +186,120 @@ class DriveSyncPlannerTest {
         )
         assertFalse(DriveSyncPlanner.hasIdenticalNotebookContent("Welcome to NoteIt", localPages, differentTemplate))
     }
+
+    @Test
+    fun shouldUploadVisiblePdfCoversAllUpdateCases() {
+        val existingPdf = RemoteDriveItem(
+            id = "pdf-1",
+            name = "Notes.pdf",
+            mimeType = DriveSyncPlanner.MIME_PDF,
+            parentId = "root",
+            modifiedTimeMs = 10_000L,
+            trashed = false,
+            noteItId = "n1",
+            itemKind = DriveSyncPlanner.KIND_PDF_BACKUP
+        )
+
+        // Missing remote PDF
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 5_000L,
+                notebookLastSyncedAt = 5_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = null,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = false
+            )
+        )
+
+        // Uploaded in current sync even when tablet clock is behind Drive server clock
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 8_000L,
+                notebookLastSyncedAt = 8_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = true,
+                pendingPdfRetry = false,
+                manual = false
+            )
+        )
+
+        // Pending PDF retry from prior failure/deferred edit
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 8_000L,
+                notebookLastSyncedAt = 8_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = true,
+                manual = false
+            )
+        )
+
+        // Edited 500ms after existing PDF (no +2000ms skip)
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 10_500L,
+                notebookLastSyncedAt = 9_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = false
+            )
+        )
+
+        // Renamed notebook
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 9_000L,
+                notebookLastSyncedAt = 9_000L,
+                expectedPdfName = "Renamed.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = false
+            )
+        )
+
+        // Manual sync catches stale PDF older than lastSyncedAt
+        assertTrue(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 9_000L,
+                notebookLastSyncedAt = 13_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = true
+            )
+        )
+
+        // Unchanged notebook does not re-upload
+        assertFalse(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 9_000L,
+                notebookLastSyncedAt = 10_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = false
+            )
+        )
+        assertFalse(
+            DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = 9_000L,
+                notebookLastSyncedAt = 11_000L,
+                expectedPdfName = "Notes.pdf",
+                existingPdf = existingPdf,
+                uploadedInThisSync = false,
+                pendingPdfRetry = false,
+                manual = true
+            )
+        )
+    }
 }

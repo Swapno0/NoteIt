@@ -331,7 +331,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     fun syncNow() {
         viewModelScope.launch {
-            syncManager.syncNow()
+            syncManager.syncNow(allowPdfWhileEditing = true, manual = true)
+            val ui = syncManager.uiState.value
+            val msg = ui.lastError ?: ui.progressMessage.takeIf { it.isNotBlank() }
+            if (msg != null) _statusMessage.value = msg
         }
     }
 
@@ -346,7 +349,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                         syncManager.schedulePeriodicSync(true)
                     }
                     _statusMessage.value = "Signed in as ${result.email} — restoring from Google Drive…"
-                    syncManager.syncNow()
+                    syncManager.syncNow(allowPdfWhileEditing = true, manual = true)
+                    val ui = syncManager.uiState.value
+                    val msg = ui.lastError ?: ui.progressMessage.takeIf { it.isNotBlank() }
+                    if (msg != null) _statusMessage.value = msg
                 }
             }
             is AuthResult.Error -> {

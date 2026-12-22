@@ -79,6 +79,9 @@ interface NotebookDao {
         lastSyncedAt: Long
     )
 
+    @Query("UPDATE notebooks SET drivePdfFileId = :drivePdfFileId WHERE id = :id")
+    suspend fun updateDrivePdfFileId(id: String, drivePdfFileId: String?)
+
     @Update
     suspend fun update(notebook: NotebookEntity)
 

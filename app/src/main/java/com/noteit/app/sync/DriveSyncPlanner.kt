@@ -125,6 +125,26 @@ object DriveSyncPlanner {
     }
 
     /**
+     * Determines whether a notebook's visible readable PDF backup in `My Drive / NoteIt/` needs uploading.
+     */
+    fun shouldUploadVisiblePdf(
+        notebookUpdatedAt: Long,
+        notebookLastSyncedAt: Long,
+        expectedPdfName: String,
+        existingPdf: RemoteDriveItem?,
+        uploadedInThisSync: Boolean,
+        pendingPdfRetry: Boolean,
+        manual: Boolean
+    ): Boolean {
+        if (existingPdf == null) return true
+        if (uploadedInThisSync || pendingPdfRetry) return true
+        if (existingPdf.name != expectedPdfName) return true
+        if (notebookUpdatedAt > existingPdf.modifiedTimeMs) return true
+        if (manual && notebookLastSyncedAt > existingPdf.modifiedTimeMs + 2000L) return true
+        return false
+    }
+
+    /**
      * Returns true when local title and page contents are semantically identical to the downloaded remote bundle,
      * avoiding spurious `(Conflict)` copies caused by timestamp skew or re-serialisation.
      */

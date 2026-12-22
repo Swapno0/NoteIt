@@ -31,9 +31,11 @@ import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.pdf.PdfPageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -52,7 +54,9 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.PushbackInputStream
+import java.util.Collections
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
@@ -85,8 +89,17 @@ class DriveSyncManager(
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var debouncedSyncJob: Job? = null
     private var activeSyncJob: Job? = null
+    private var activeManualSyncJob: Deferred<Boolean>? = null
+    private val manualSyncQueued = AtomicBoolean(false)
+    private val pendingPdfNotebookIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     @Volatile private var editorActive = false
     @Volatile private var pendingSyncAfterEdit = false
+
+    private data class PdfSyncResult(
+        val uploadedCount: Int = 0,
+        val failedNames: List<String> = emptyList(),
+        val skippedLargeNames: List<String> = emptyList()
+    )
 
     private val _uiState = MutableStateFlow(SyncUiState())
     val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -107,9 +120,6 @@ class DriveSyncManager(
         if (active) {
             // Never trigger mid-sentence Drive sync or PDF exports while actively writing.
             debouncedSyncJob?.cancel()
-        } else if (pendingSyncAfterEdit) {
-            pendingSyncAfterEdit = false
-            scheduleDeferredSync(1_500L)
         }
     }
 
@@ -125,8 +135,9 @@ class DriveSyncManager(
         }
     }
 
-    fun requestSyncOnAppBackground() {
-        if (pendingSyncAfterEdit) {
+    fun requestSyncOnAppBackground(fromSaveFlush: Boolean = false) {
+        editorActive = false
+        if (pendingSyncAfterEdit || fromSaveFlush) {
             pendingSyncAfterEdit = false
             scheduleDeferredSync(1_500L)
         }
@@ -158,6 +169,22 @@ class DriveSyncManager(
         }
     }
 
+    /**
+     * Runs a user-initiated manual sync on the app-level [syncScope] so navigating away
+     * from Settings, Library, or the Editor never cancels it.
+     */
+    fun startManualSync(allowPdfWhileEditing: Boolean = true): Deferred<Boolean> {
+        debouncedSyncJob?.cancel()
+        if (syncMutex.isLocked && !manualSyncQueued.compareAndSet(false, true)) {
+            return activeManualSyncJob ?: syncScope.async { true }
+        }
+        val job = syncScope.async {
+            runSyncInternal(allowPdfWhileEditing = allowPdfWhileEditing, manual = true)
+        }
+        activeManualSyncJob = job
+        return job
+    }
+
     fun schedulePeriodicSync(enabled: Boolean) {
         val wm = WorkManager.getInstance(context)
         if (!enabled) {
@@ -187,9 +214,22 @@ class DriveSyncManager(
         WorkManager.getInstance(context).enqueue(request)
     }
 
-    suspend fun syncNow(allowPdfWhileEditing: Boolean = false): Boolean = withContext(Dispatchers.IO) {
-        if (syncMutex.isLocked) return@withContext false
-        syncMutex.withLock {
+    suspend fun syncNow(allowPdfWhileEditing: Boolean = false, manual: Boolean = false): Boolean {
+        return if (manual) {
+            startManualSync(allowPdfWhileEditing = true).await()
+        } else {
+            withContext(Dispatchers.IO) {
+                runSyncInternal(allowPdfWhileEditing = allowPdfWhileEditing, manual = false)
+            }
+        }
+    }
+
+    private suspend fun runSyncInternal(allowPdfWhileEditing: Boolean, manual: Boolean): Boolean {
+        if (!manual && syncMutex.isLocked) return false
+        return syncMutex.withLock {
+            if (manual) {
+                manualSyncQueued.set(false)
+            }
             val prefs = prefsRepo.current()
             val account = authManager.getLastSignedInAccount()
             if (account == null || prefs.googleAccountEmail.isNullOrBlank()) {
@@ -209,6 +249,7 @@ class DriveSyncManager(
 
             _uiState.value = SyncUiState(isSyncing = true, progressMessage = "Connecting to Google Drive…")
             var token: String? = null
+            var finishedCleanly = false
             try {
                 token = authManager.getAccessToken()
                 if (token.isNullOrBlank()) {
@@ -217,175 +258,28 @@ class DriveSyncManager(
                         lastError = "Unable to obtain Google Drive access token. Please reconnect in Settings.",
                         needsSignIn = true
                     )
+                    finishedCleanly = true
                     return@withLock false
                 }
 
-                // 1. Scan hidden compressed appDataFolder
-                _uiState.value = _uiState.value.copy(progressMessage = "Scanning hidden cloud storage…")
-                var appDataItems = apiClient.listAppDataFiles(token)
-
-                // 2. One-time seamless migration & cleanup from legacy visible `My Drive / NoteIt/`
-                val legacyRootFolder = runCatching { apiClient.findOrCreateRootFolder(token, "NoteIt") }.getOrNull()
-                if (legacyRootFolder != null) {
-                    prefsRepo.setDriveRootFolderId(legacyRootFolder.id)
-                    val migrated = migrateAndCleanLegacyVisibleFiles(token, legacyRootFolder.id)
-                    if (migrated) {
-                        appDataItems = apiClient.listAppDataFiles(token)
+                val ok = try {
+                    executeSyncPass(token, prefs.exportPdfOnSync, allowPdfWhileEditing, manual)
+                } catch (e: DriveApiException) {
+                    if (e.code == 401) {
+                        authManager.invalidateToken(token)
+                        val refreshed = authManager.getAccessToken()
+                        if (refreshed.isNullOrBlank()) {
+                            throw e
+                        }
+                        token = refreshed
+                        _uiState.value = _uiState.value.copy(progressMessage = "Refreshing Google Drive session…")
+                        executeSyncPass(refreshed, prefs.exportPdfOnSync, allowPdfWhileEditing, manual)
+                    } else {
+                        throw e
                     }
                 }
-
-                // 3. Reconcile full folder tree via single tiny `folders_index.noteit.gz`
-                var syncedCount = syncFoldersIndex(token, appDataItems)
-
-                // Clean up any accidental identical unsynced `(Conflict)` copies before reading local state
-                repository.pruneIdenticalUnsyncedConflictCopies()
-
-                var localNotebooks = repository.getAllNotebooksIncludingDeleted()
-                val localFolders = repository.getAllFoldersIncludingDeleted()
-
-                // Index remote hidden appData notebooks & source PDFs (excluding system `.noteit.gz` metadata files)
-                val remoteNotebookItems = DriveSyncPlanner.filterRemoteAppDataNotebooks(appDataItems)
-                val remoteSourcePdfsByNoteId = appDataItems
-                    .filter { it.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF && !it.trashed && it.noteItId != null }
-                    .associateBy { it.noteItId!! }
-
-                // Clean reinstall starter check
-                val isFreshStarter = DriveSyncPlanner.isUntouchedFreshStarter(
-                    localFolders = localFolders.map { it.toSnapshot() },
-                    localNotebooks = localNotebooks.map { it.toSnapshot(repository.getPages(it.id).size) },
-                    remoteItems = remoteNotebookItems
-                )
-                if (isFreshStarter) {
-                    repository.removeUntouchedSeededStarter()
-                    localNotebooks = repository.getAllNotebooksIncludingDeleted()
-                }
-
-                val remoteById = remoteNotebookItems.associateBy { it.id }
-                val remoteByLocalId = remoteNotebookItems.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
-                val matchedRemoteIds = mutableSetOf<String>()
-
-                // 4. Reconcile notebooks (upload GZIP to appDataFolder / download / recover empty / delete)
-                for ((idx, nb) in localNotebooks.withIndex()) {
-                    val remote = nb.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[nb.id]
-                    if (remote != null) matchedRemoteIds.add(remote.id)
-
-                    val pages = repository.getPages(nb.id)
-                    val localDirty = nb.syncStatus == SyncStatus.DIRTY.name ||
-                        nb.syncStatus == SyncStatus.LOCAL_ONLY.name ||
-                        nb.updatedAt > nb.lastSyncedAt
-                    val remoteChanged = remote != null && remote.modifiedTimeMs > nb.lastSyncedAt + 2000L
-
-                    _uiState.value = _uiState.value.copy(
-                        progressMessage = "Syncing notebook ${idx + 1} of ${localNotebooks.size}…"
-                    )
-
-                    when {
-                        nb.isDeleted -> {
-                            if (remote != null) {
-                                apiClient.deleteFilePermanently(token, remote.id)
-                                remoteSourcePdfsByNoteId[nb.id]?.let { src ->
-                                    runCatching { apiClient.deleteFilePermanently(token, src.id) }
-                                }
-                                nb.drivePdfFileId?.let { pdfId ->
-                                    runCatching { apiClient.trashFile(token, pdfId) }
-                                }
-                                repository.deletePermanently(nb.id)
-                                syncedCount++
-                            }
-                        }
-
-                        remote != null && pages.isEmpty() -> {
-                            // Self-healing recovery: restore missing local pages from hidden cloud storage
-                            downloadNotebookFromDrive(token, remote, remoteSourcePdfsByNoteId)
-                            syncedCount++
-                        }
-
-                        remote == null -> {
-                            if (pages.isNotEmpty()) {
-                                uploadNotebookCompressedToAppData(token, nb, pages, null, remoteSourcePdfsByNoteId[nb.id]?.id)
-                                syncedCount++
-                            }
-                        }
-
-                        localDirty && remoteChanged -> {
-                            val remoteBundle = fetchNotebookBundle(token, remote.id)
-                            val localPageSnapshots = pages.map {
-                                LocalPageSnapshot(it.pageIndex, it.template, it.paperColorHex, it.contentJson)
-                            }
-                            when {
-                                remoteBundle == null -> {
-                                    uploadNotebookCompressedToAppData(token, nb, pages, remote.id, remoteSourcePdfsByNoteId[nb.id]?.id)
-                                }
-                                DriveSyncPlanner.hasIdenticalNotebookContent(nb.title, localPageSnapshots, remoteBundle) -> {
-                                    // Content is identical — skip creating a duplicate conflict copy and anchor lastSyncedAt
-                                    repository.updateNotebookSyncState(
-                                        nb.copy(
-                                            driveFileId = remote.id,
-                                            syncStatus = SyncStatus.SYNCED.name,
-                                            lastSyncedAt = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
-                                        )
-                                    )
-                                }
-                                else -> {
-                                    if (!nb.title.endsWith(" (Conflict)")) {
-                                        repository.createConflictCopySilent(nb.id, "${nb.title} (Conflict)")
-                                    }
-                                    applyDownloadedNotebookBundle(
-                                        token = token,
-                                        remote = remote,
-                                        bundle = remoteBundle,
-                                        remoteSourcePdfsByNoteId = remoteSourcePdfsByNoteId,
-                                        existingDrivePdfFileId = nb.drivePdfFileId
-                                    )
-                                }
-                            }
-                            syncedCount++
-                        }
-
-                        localDirty -> {
-                            uploadNotebookCompressedToAppData(token, nb, pages, remote.id, remoteSourcePdfsByNoteId[nb.id]?.id)
-                            syncedCount++
-                        }
-
-                        remoteChanged -> {
-                            downloadNotebookFromDrive(token, remote, remoteSourcePdfsByNoteId)
-                            syncedCount++
-                        }
-                    }
-                }
-
-                // Pull brand-new notebooks stored in appDataFolder (e.g., fresh reinstall or second device)
-                for (remoteNb in remoteNotebookItems) {
-                    if (remoteNb.id !in matchedRemoteIds) {
-                        _uiState.value = _uiState.value.copy(progressMessage = "Restoring ${remoteNb.name}…")
-                        downloadNotebookFromDrive(token, remoteNb, remoteSourcePdfsByNoteId)
-                        syncedCount++
-                    }
-                }
-
-                // 5. Sync account-level Live Synced Blocks & Pen Presets (compressed in appDataFolder)
-                syncAccountSyncedBlocks(token, appDataItems)
-                syncAccountPenPresets(token, appDataItems)
-
-                // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (skipped while actively writing unless manual)
-                if (prefs.exportPdfOnSync && legacyRootFolder != null && (allowPdfWhileEditing || !editorActive)) {
-                    _uiState.value = _uiState.value.copy(progressMessage = "Updating readable PDF backups…")
-                    syncVisiblePdfBackups(token, legacyRootFolder.id)
-                }
-
-                val now = System.currentTimeMillis()
-                val summary = if (syncedCount == 0) {
-                    "Up to date (compressed cloud sync)"
-                } else {
-                    "Synced $syncedCount item(s) (compressed cloud sync)"
-                }
-                prefsRepo.setLastSync(now, summary)
-                _uiState.value = SyncUiState(
-                    isSyncing = false,
-                    progressMessage = summary,
-                    lastSyncedCount = syncedCount
-                )
-                true
+                finishedCleanly = true
+                ok
             } catch (e: CancellationException) {
                 throw e
             } catch (e: DriveApiException) {
@@ -394,15 +288,301 @@ class DriveSyncManager(
                 }
                 val msg = "Drive sync error (${e.code}): ${e.message}"
                 prefsRepo.setLastSync(System.currentTimeMillis(), msg)
-                _uiState.value = SyncUiState(isSyncing = false, lastError = msg)
+                _uiState.value = SyncUiState(isSyncing = false, lastError = msg, needsSignIn = e.code == 401)
+                finishedCleanly = true
                 false
             } catch (e: Exception) {
                 val msg = "Sync failed: ${e.localizedMessage ?: "Check network connection"}"
                 prefsRepo.setLastSync(System.currentTimeMillis(), msg)
                 _uiState.value = SyncUiState(isSyncing = false, lastError = msg)
+                finishedCleanly = true
                 false
+            } finally {
+                if (!finishedCleanly && _uiState.value.isSyncing) {
+                    _uiState.value = _uiState.value.copy(
+                        isSyncing = false,
+                        progressMessage = "Sync cancelled"
+                    )
+                }
             }
         }
+    }
+
+    private suspend fun executeSyncPass(
+        token: String,
+        exportPdfOnSync: Boolean,
+        allowPdfWhileEditing: Boolean,
+        manual: Boolean
+    ): Boolean {
+        // 1. Scan hidden compressed appDataFolder
+        _uiState.value = _uiState.value.copy(progressMessage = "Scanning hidden cloud storage…")
+        var appDataItems = apiClient.listAppDataFiles(token)
+
+        // 2. Find visible `My Drive / NoteIt/` folder and fetch children once
+        var visibleDriveError: String? = null
+        val legacyRootFolder = try {
+            apiClient.findOrCreateRootFolder(token, "NoteIt")
+        } catch (e: DriveApiException) {
+            if (e.code == 401) throw e
+            if (exportPdfOnSync) {
+                visibleDriveError = "Drive folder access failed (${e.code}): ${e.message}"
+            }
+            null
+        } catch (e: Exception) {
+            if (exportPdfOnSync) {
+                visibleDriveError = "Drive folder access failed: ${e.localizedMessage ?: "Check connection"}"
+            }
+            null
+        }
+
+        var visibleItems: List<RemoteDriveItem>? = null
+        if (legacyRootFolder != null) {
+            prefsRepo.setDriveRootFolderId(legacyRootFolder.id)
+            visibleItems = try {
+                apiClient.listChildrenRecursive(token, legacyRootFolder.id)
+            } catch (e: DriveApiException) {
+                if (e.code == 401) throw e
+                if (exportPdfOnSync) {
+                    visibleDriveError = "Unable to scan My Drive / NoteIt (${e.code}): ${e.message}"
+                }
+                null
+            } catch (e: Exception) {
+                if (exportPdfOnSync) {
+                    visibleDriveError = "Unable to scan My Drive / NoteIt: ${e.localizedMessage ?: "Check connection"}"
+                }
+                null
+            }
+
+            if (visibleItems != null) {
+                val migrated = migrateAndCleanLegacyVisibleFiles(token, visibleItems)
+                if (migrated) {
+                    appDataItems = apiClient.listAppDataFiles(token)
+                    visibleItems = try {
+                        apiClient.listChildrenRecursive(token, legacyRootFolder.id)
+                    } catch (e: DriveApiException) {
+                        if (e.code == 401) throw e
+                        if (exportPdfOnSync) {
+                            visibleDriveError = "Unable to rescan My Drive / NoteIt (${e.code}): ${e.message}"
+                        }
+                        null
+                    } catch (e: Exception) {
+                        if (exportPdfOnSync) {
+                            visibleDriveError = "Unable to rescan My Drive / NoteIt: ${e.localizedMessage ?: "Check connection"}"
+                        }
+                        null
+                    }
+                }
+            }
+        }
+
+        // 3. Reconcile full folder tree via single tiny `folders_index.noteit.gz`
+        var syncedCount = syncFoldersIndex(token, appDataItems)
+
+        // Clean up any accidental identical unsynced `(Conflict)` copies before reading local state
+        repository.pruneIdenticalUnsyncedConflictCopies()
+
+        var localNotebooks = repository.getAllNotebooksIncludingDeleted()
+        val localFolders = repository.getAllFoldersIncludingDeleted()
+
+        // Index remote hidden appData notebooks & source PDFs (excluding system `.noteit.gz` metadata files)
+        val remoteNotebookItems = DriveSyncPlanner.filterRemoteAppDataNotebooks(appDataItems)
+        val remoteSourcePdfsByNoteId = appDataItems
+            .filter { it.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF && !it.trashed && it.noteItId != null }
+            .associateBy { it.noteItId!! }
+
+        // Clean reinstall starter check
+        val isFreshStarter = DriveSyncPlanner.isUntouchedFreshStarter(
+            localFolders = localFolders.map { it.toSnapshot() },
+            localNotebooks = localNotebooks.map { it.toSnapshot(repository.getPages(it.id).size) },
+            remoteItems = remoteNotebookItems
+        )
+        if (isFreshStarter) {
+            repository.removeUntouchedSeededStarter()
+            localNotebooks = repository.getAllNotebooksIncludingDeleted()
+        }
+
+        val remoteById = remoteNotebookItems.associateBy { it.id }
+        val remoteByLocalId = remoteNotebookItems.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
+        val matchedRemoteIds = mutableSetOf<String>()
+        val uploadedNotebookIds = mutableSetOf<String>()
+
+        // 4. Reconcile notebooks (upload GZIP to appDataFolder / download / recover empty / delete)
+        for ((idx, nb) in localNotebooks.withIndex()) {
+            val remote = nb.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[nb.id]
+            if (remote != null) matchedRemoteIds.add(remote.id)
+
+            val pages = repository.getPages(nb.id)
+            val localDirty = nb.syncStatus == SyncStatus.DIRTY.name ||
+                nb.syncStatus == SyncStatus.LOCAL_ONLY.name ||
+                nb.updatedAt > nb.lastSyncedAt
+            val remoteChanged = remote != null && remote.modifiedTimeMs > nb.lastSyncedAt + 2000L
+
+            _uiState.value = _uiState.value.copy(
+                progressMessage = "Syncing notebook ${idx + 1} of ${localNotebooks.size}…"
+            )
+
+            when {
+                nb.isDeleted -> {
+                    if (remote != null) {
+                        apiClient.deleteFilePermanently(token, remote.id)
+                        remoteSourcePdfsByNoteId[nb.id]?.let { src ->
+                            runCatching { apiClient.deleteFilePermanently(token, src.id) }
+                        }
+                        nb.drivePdfFileId?.let { pdfId ->
+                            runCatching { apiClient.trashFile(token, pdfId) }
+                        }
+                        pendingPdfNotebookIds.remove(nb.id)
+                        repository.deletePermanently(nb.id)
+                        syncedCount++
+                    }
+                }
+
+                remote != null && pages.isEmpty() -> {
+                    // Self-healing recovery: restore missing local pages from hidden cloud storage
+                    downloadNotebookFromDrive(token, remote, remoteSourcePdfsByNoteId)
+                    syncedCount++
+                }
+
+                remote == null -> {
+                    if (pages.isNotEmpty()) {
+                        uploadNotebookCompressedToAppData(token, nb, pages, null, remoteSourcePdfsByNoteId[nb.id]?.id)
+                        uploadedNotebookIds.add(nb.id)
+                        syncedCount++
+                    }
+                }
+
+                localDirty && remoteChanged -> {
+                    val remoteBundle = fetchNotebookBundle(token, remote.id)
+                    val localPageSnapshots = pages.map {
+                        LocalPageSnapshot(it.pageIndex, it.template, it.paperColorHex, it.contentJson)
+                    }
+                    when {
+                        remoteBundle == null -> {
+                            uploadNotebookCompressedToAppData(token, nb, pages, remote.id, remoteSourcePdfsByNoteId[nb.id]?.id)
+                            uploadedNotebookIds.add(nb.id)
+                        }
+                        DriveSyncPlanner.hasIdenticalNotebookContent(nb.title, localPageSnapshots, remoteBundle) -> {
+                            // Content is identical — skip creating a duplicate conflict copy and anchor lastSyncedAt
+                            repository.updateNotebookSyncState(
+                                nb.copy(
+                                    driveFileId = remote.id,
+                                    syncStatus = SyncStatus.SYNCED.name,
+                                    lastSyncedAt = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
+                                )
+                            )
+                        }
+                        else -> {
+                            if (!nb.title.endsWith(" (Conflict)")) {
+                                repository.createConflictCopySilent(nb.id, "${nb.title} (Conflict)")
+                            }
+                            applyDownloadedNotebookBundle(
+                                token = token,
+                                remote = remote,
+                                bundle = remoteBundle,
+                                remoteSourcePdfsByNoteId = remoteSourcePdfsByNoteId,
+                                existingDrivePdfFileId = nb.drivePdfFileId
+                            )
+                        }
+                    }
+                    syncedCount++
+                }
+
+                localDirty -> {
+                    uploadNotebookCompressedToAppData(token, nb, pages, remote.id, remoteSourcePdfsByNoteId[nb.id]?.id)
+                    uploadedNotebookIds.add(nb.id)
+                    syncedCount++
+                }
+
+                remoteChanged -> {
+                    downloadNotebookFromDrive(token, remote, remoteSourcePdfsByNoteId)
+                    syncedCount++
+                }
+            }
+        }
+
+        // Pull brand-new notebooks stored in appDataFolder (e.g., fresh reinstall or second device)
+        for (remoteNb in remoteNotebookItems) {
+            if (remoteNb.id !in matchedRemoteIds) {
+                _uiState.value = _uiState.value.copy(progressMessage = "Restoring ${remoteNb.name}…")
+                downloadNotebookFromDrive(token, remoteNb, remoteSourcePdfsByNoteId)
+                syncedCount++
+            }
+        }
+
+        // 5. Sync account-level Live Synced Blocks & Pen Presets (compressed in appDataFolder)
+        syncAccountSyncedBlocks(token, appDataItems)
+        syncAccountPenPresets(token, appDataItems)
+
+        // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (skipped while actively writing unless manual)
+        var pdfResult = PdfSyncResult()
+        if (exportPdfOnSync) {
+            if (!allowPdfWhileEditing && editorActive) {
+                pendingPdfNotebookIds.addAll(uploadedNotebookIds)
+            } else if (legacyRootFolder != null && visibleItems != null) {
+                _uiState.value = _uiState.value.copy(progressMessage = "Updating readable PDF backups…")
+                pdfResult = syncVisiblePdfBackups(
+                    token = token,
+                    rootFolderId = legacyRootFolder.id,
+                    visibleItems = visibleItems,
+                    uploadedNotebookIds = uploadedNotebookIds,
+                    manual = manual
+                )
+            } else if (uploadedNotebookIds.isNotEmpty()) {
+                pendingPdfNotebookIds.addAll(uploadedNotebookIds)
+            }
+        }
+
+        val now = System.currentTimeMillis()
+        val hasPdfError = visibleDriveError != null || pdfResult.failedNames.isNotEmpty()
+        val summary = if (!exportPdfOnSync) {
+            if (syncedCount == 0) {
+                "Up to date in hidden App Data (PDF backups off in Settings)"
+            } else {
+                "Synced $syncedCount item(s) to hidden App Data (PDF backups off in Settings)"
+            }
+        } else if (syncedCount == 0 && pdfResult.uploadedCount == 0) {
+            if (pdfResult.skippedLargeNames.isNotEmpty()) {
+                "Up to date (${pdfResult.skippedLargeNames.size} large PDF(s) skipped in auto sync)"
+            } else {
+                "Up to date"
+            }
+        } else {
+            val parts = mutableListOf<String>()
+            if (syncedCount > 0) parts.add("Synced $syncedCount note(s)")
+            if (pdfResult.uploadedCount > 0) parts.add("updated ${pdfResult.uploadedCount} PDF(s) in Drive")
+            parts.joinToString(", ")
+        }
+
+        if (exportPdfOnSync && hasPdfError) {
+            val errorMsg = buildString {
+                if (syncedCount > 0) {
+                    append("Notes synced to hidden App Data, but ")
+                }
+                if (visibleDriveError != null) {
+                    append(visibleDriveError)
+                }
+                if (pdfResult.failedNames.isNotEmpty()) {
+                    if (visibleDriveError != null) append(" • ")
+                    append("failed to update PDF(s): ${pdfResult.failedNames.joinToString(", ")}")
+                }
+            }
+            prefsRepo.setLastSync(now, errorMsg)
+            _uiState.value = SyncUiState(
+                isSyncing = false,
+                progressMessage = summary,
+                lastError = errorMsg,
+                lastSyncedCount = syncedCount + pdfResult.uploadedCount
+            )
+            return syncedCount > 0 || pdfResult.uploadedCount > 0
+        }
+
+        prefsRepo.setLastSync(now, summary)
+        _uiState.value = SyncUiState(
+            isSyncing = false,
+            progressMessage = summary,
+            lastSyncedCount = syncedCount + pdfResult.uploadedCount
+        )
+        return true
     }
 
     /**
@@ -410,8 +590,10 @@ class DriveSyncManager(
      * `synced_blocks.noteit.json`, and `.source.pdf` clutter out of `My Drive / NoteIt/` by importing
      * them locally and trashing the visible copies so Drive only shows clean PDFs!
      */
-    private suspend fun migrateAndCleanLegacyVisibleFiles(token: String, rootFolderId: String): Boolean {
-        val visibleItems = runCatching { apiClient.listChildrenRecursive(token, rootFolderId) }.getOrNull() ?: return false
+    private suspend fun migrateAndCleanLegacyVisibleFiles(
+        token: String,
+        visibleItems: List<RemoteDriveItem>
+    ): Boolean {
         val legacyClutter = visibleItems.filter { item ->
             !item.trashed && item.mimeType != DriveSyncPlanner.MIME_FOLDER && (
                 item.name.endsWith(DriveSyncPlanner.NOTEBOOK_SUFFIX) ||
@@ -738,8 +920,13 @@ class DriveSyncManager(
     /**
      * Keeps visible `My Drive / NoteIt/` super clean — ONLY human-readable `.pdf` exports (no JSON clutter!).
      */
-    private suspend fun syncVisiblePdfBackups(token: String, rootFolderId: String) {
-        val visibleItems = runCatching { apiClient.listChildrenRecursive(token, rootFolderId) }.getOrNull() ?: return
+    private suspend fun syncVisiblePdfBackups(
+        token: String,
+        rootFolderId: String,
+        visibleItems: List<RemoteDriveItem>,
+        uploadedNotebookIds: Set<String>,
+        manual: Boolean
+    ): PdfSyncResult {
         val folderByLocalId = visibleItems
             .filter { it.mimeType == DriveSyncPlanner.MIME_FOLDER && !it.trashed && it.noteItId != null }
             .associateBy { it.noteItId!! }
@@ -751,13 +938,26 @@ class DriveSyncManager(
         for (f in localFolders) {
             if (!folderByLocalId.containsKey(f.id)) {
                 val parentDriveId = f.parentFolderId?.let { folderByLocalId[it]?.id } ?: rootFolderId
-                runCatching {
+                try {
                     val created = apiClient.createFolder(token, f.name, parentDriveId, f.id, f.colorHex, f.iconName)
                     folderByLocalId[f.id] = created
+                } catch (e: DriveApiException) {
+                    if (e.code == 401) throw e
+                } catch (_: Exception) {
                 }
             }
         }
 
+        data class PdfTarget(
+            val notebook: NotebookEntity,
+            val pages: List<PageEntity>,
+            val existingPdf: RemoteDriveItem?,
+            val parentDriveId: String,
+            val expectedName: String
+        )
+
+        val targets = mutableListOf<PdfTarget>()
+        val skippedLargeNames = mutableListOf<String>()
         val activeNotebooks = repository.getAllNotebooksIncludingDeleted().filterNot { it.isDeleted }
         for (nb in activeNotebooks) {
             val pages = repository.getPages(nb.id)
@@ -768,47 +968,96 @@ class DriveSyncManager(
             val existingPdf = matchingPdfs.firstOrNull()
             // Auto-clean duplicate visible PDF backups left over from earlier versions
             matchingPdfs.drop(1).forEach { dup ->
-                runCatching { apiClient.trashFile(token, dup.id) }
+                try {
+                    apiClient.trashFile(token, dup.id)
+                } catch (e: DriveApiException) {
+                    if (e.code == 401) throw e
+                } catch (_: Exception) {
+                }
             }
 
             val parentDriveId = nb.folderId?.let { folderByLocalId[it]?.id } ?: rootFolderId
             if (existingPdf != null && existingPdf.parentId != null && existingPdf.parentId != parentDriveId) {
-                runCatching {
+                try {
                     apiClient.updateFileMetadata(
                         token = token,
                         fileId = existingPdf.id,
                         addParentId = parentDriveId,
                         removeParentId = existingPdf.parentId
                     )
+                } catch (e: DriveApiException) {
+                    if (e.code == 401) throw e
+                } catch (_: Exception) {
                 }
             }
 
-            // Only re-export PDF if notebook was modified after the last PDF backup
-            if (existingPdf != null && nb.updatedAt <= existingPdf.modifiedTimeMs + 2000L) continue
-            // Skip automatic background flattened-PDF export for very large imported PDFs;
-            // the original source PDF and .noteit.gz ink backup are already safely synced.
-            if (nb.pdfFileName != null && pages.size > MAX_AUTO_PDF_EXPORT_PAGES) continue
+            val expectedName = "${sanitizeFileName(nb.title)}.pdf"
+            val shouldUpload = DriveSyncPlanner.shouldUploadVisiblePdf(
+                notebookUpdatedAt = nb.updatedAt,
+                notebookLastSyncedAt = nb.lastSyncedAt,
+                expectedPdfName = expectedName,
+                existingPdf = existingPdf,
+                uploadedInThisSync = nb.id in uploadedNotebookIds,
+                pendingPdfRetry = nb.id in pendingPdfNotebookIds,
+                manual = manual
+            )
+            if (!shouldUpload) continue
 
-            val safeName = sanitizeFileName(nb.title)
-            val tmpPdf = pdfExportManager.exportToTempFile(nb, pages) ?: continue
+            // Skip automatic background flattened-PDF export for very large imported PDFs;
+            // on manual Sync Now we allow streaming export + resumable upload so the user sees changes.
+            if (!manual && nb.pdfFileName != null && pages.size > MAX_AUTO_PDF_EXPORT_PAGES) {
+                pendingPdfNotebookIds.add(nb.id)
+                skippedLargeNames.add(nb.title)
+                continue
+            }
+
+            targets.add(PdfTarget(nb, pages, existingPdf, parentDriveId, expectedName))
+        }
+
+        var uploadedCount = 0
+        val failedNames = mutableListOf<String>()
+        for ((idx, target) in targets.withIndex()) {
+            val nb = target.notebook
+            _uiState.value = _uiState.value.copy(
+                progressMessage = "Updating PDF (${idx + 1}/${targets.size}): ${nb.title}…"
+            )
+            val tmpPdf = pdfExportManager.exportToTempFile(nb, target.pages)
+            if (tmpPdf == null) {
+                pendingPdfNotebookIds.add(nb.id)
+                failedNames.add(nb.title)
+                continue
+            }
 
             try {
-                runCatching {
-                    val uploaded = apiClient.uploadFileResumable(
-                        token = token,
-                        existingFileId = existingPdf?.id,
-                        name = "$safeName.pdf",
-                        parentId = parentDriveId,
-                        mimeType = DriveSyncPlanner.MIME_PDF,
-                        file = tmpPdf,
-                        appProperties = mapOf("noteit_id" to nb.id, "noteit_kind" to DriveSyncPlanner.KIND_PDF_BACKUP)
-                    )
-                    repository.updateNotebookSyncState(nb.copy(drivePdfFileId = uploaded.id))
-                }
+                val uploaded = apiClient.uploadFileResumable(
+                    token = token,
+                    existingFileId = target.existingPdf?.id,
+                    name = target.expectedName,
+                    parentId = target.parentDriveId,
+                    mimeType = DriveSyncPlanner.MIME_PDF,
+                    file = tmpPdf,
+                    appProperties = mapOf("noteit_id" to nb.id, "noteit_kind" to DriveSyncPlanner.KIND_PDF_BACKUP)
+                )
+                repository.updateNotebookDrivePdfFileId(nb.id, uploaded.id)
+                pendingPdfNotebookIds.remove(nb.id)
+                uploadedCount++
+            } catch (e: DriveApiException) {
+                if (e.code == 401) throw e
+                pendingPdfNotebookIds.add(nb.id)
+                failedNames.add(nb.title)
+            } catch (_: Exception) {
+                pendingPdfNotebookIds.add(nb.id)
+                failedNames.add(nb.title)
             } finally {
                 tmpPdf.delete()
             }
         }
+
+        return PdfSyncResult(
+            uploadedCount = uploadedCount,
+            failedNames = failedNames,
+            skippedLargeNames = skippedLargeNames
+        )
     }
 
     private suspend fun syncAccountSyncedBlocks(token: String, appDataItems: List<RemoteDriveItem>) {

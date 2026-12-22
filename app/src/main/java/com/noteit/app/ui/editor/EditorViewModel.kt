@@ -47,6 +47,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 data class EditorUiState(
     val notebook: NotebookEntity? = null,
@@ -363,11 +364,16 @@ class EditorViewModel(
         viewModelScope.launch { prefsRepo.setPageScrollDirection(direction) }
     }
 
+    fun onEditorForegrounded() {
+        container.driveSyncManager.setEditorActive(true)
+    }
+
     fun addPage(template: PaperTemplate? = null, paperColorHex: String? = null) {
         viewModelScope.launch {
             flushSaveSuspending()
             val curIdx = _state.value.currentPageIndex
             val created = repo.addPage(notebookId, afterIndex = curIdx, template = template, paperColorHex = paperColorHex)
+            container.driveSyncManager.markEditedInEditor()
             openInsertedPage(created, PageContent())
             _state.value = _state.value.copy(
                 statusMessage = "Added page ${created.pageIndex + 1}"
@@ -380,6 +386,7 @@ class EditorViewModel(
             flushSaveSuspending()
             val copy = repo.duplicatePage(notebookId, pageId)
             if (copy != null) {
+                container.driveSyncManager.markEditedInEditor()
                 openInsertedPage(copy, PageContentSerializer.decode(copy.contentJson))
                 _state.value = _state.value.copy(
                     statusMessage = "Page duplicated"
@@ -394,6 +401,7 @@ class EditorViewModel(
             if (!ok) {
                 _state.value = _state.value.copy(statusMessage = "A notebook needs at least 1 page")
             } else {
+                container.driveSyncManager.markEditedInEditor()
                 pageContentCache.remove(pageId)
                 undoManagers.remove(pageId)
             }
@@ -403,6 +411,7 @@ class EditorViewModel(
     fun movePage(fromIndex: Int, toIndex: Int) {
         viewModelScope.launch {
             repo.reorderPage(notebookId, fromIndex, toIndex)
+            container.driveSyncManager.markEditedInEditor()
             if (_state.value.currentPageIndex == fromIndex) {
                 _state.value = _state.value.copy(currentPageIndex = toIndex)
             }
@@ -413,6 +422,7 @@ class EditorViewModel(
         val page = currentPage() ?: return
         viewModelScope.launch {
             repo.updatePageStyle(notebookId, page.id, template, paperColorHex)
+            container.driveSyncManager.markEditedInEditor()
         }
     }
 
@@ -698,6 +708,7 @@ class EditorViewModel(
             )
             val content = NotionTemplates.createTemplateContent(template)
             repo.savePageContent(notebookId, created.id, content)
+            container.driveSyncManager.markEditedInEditor()
             openInsertedPage(created, content)
             _state.value = _state.value.copy(
                 toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK),
@@ -882,6 +893,7 @@ class EditorViewModel(
 
         repo.savePageContentDetached(notebookId, sourcePage.id, sourceAfter)
         repo.savePageContentDetached(notebookId, targetPage.id, targetAfter)
+        container.driveSyncManager.markEditedInEditor()
 
         val targetUm = undoManager(targetPage.id)
         _state.value = _state.value.copy(
@@ -1047,9 +1059,12 @@ class EditorViewModel(
     fun syncNow() {
         viewModelScope.launch {
             flushSaveSuspending()
-            val ok = container.driveSyncManager.syncNow(allowPdfWhileEditing = true)
+            val ok = container.driveSyncManager.syncNow(allowPdfWhileEditing = true, manual = true)
+            val ui = container.driveSyncManager.uiState.value
             _state.value = _state.value.copy(
-                statusMessage = if (ok) "Synced with Google Drive" else container.driveSyncManager.uiState.value.lastError ?: "Connect Google Drive in Settings"
+                statusMessage = ui.lastError ?: ui.progressMessage.ifBlank {
+                    if (ok) "Synced with Google Drive" else "Sync failed"
+                }
             )
         }
     }
@@ -1074,14 +1089,19 @@ class EditorViewModel(
 
     private suspend fun flushSaveSuspending() {
         saveJob?.cancel()
-        val page = currentPage() ?: return
-        if (!dirtyPageIds.remove(page.id)) return
-        val content = pageContentCache.get(page.id) ?: return
-        val encoded = withContext(Dispatchers.Default) {
-            PageContentSerializer.encode(content)
+        val pendingIds = synchronized(dirtyPageIds) {
+            val copy = dirtyPageIds.toList()
+            dirtyPageIds.clear()
+            copy
         }
-        val stored = repo.savePageContentEncoded(notebookId, page.id, encoded, content.strokes.size)
-        lastSavedJsonByPage.put(page.id, stored)
+        for (pageId in pendingIds) {
+            val content = pageContentCache.get(pageId) ?: continue
+            val encoded = withContext(Dispatchers.Default) {
+                PageContentSerializer.encode(content)
+            }
+            val stored = repo.savePageContentEncoded(notebookId, pageId, encoded, content.strokes.size)
+            lastSavedJsonByPage.put(pageId, stored)
+        }
     }
 
     private fun flushAllDirtyPagesDetached(onLastComplete: (() -> Unit)? = null): Boolean {
@@ -1094,10 +1114,12 @@ class EditorViewModel(
             pageContentCache.get(id)?.let { id to it }
         }
         if (toSave.isEmpty()) return false
-        toSave.forEachIndexed { idx, (id, content) ->
-            val isLast = idx == toSave.lastIndex
+        val remaining = AtomicInteger(toSave.size)
+        toSave.forEach { (id, content) ->
             repo.savePageContentDetached(notebookId, id, content) {
-                if (isLast) onLastComplete?.invoke()
+                if (remaining.decrementAndGet() == 0) {
+                    onLastComplete?.invoke()
+                }
             }
         }
         return true
@@ -1107,11 +1129,11 @@ class EditorViewModel(
         saveJob?.cancel()
         val dispatched = flushAllDirtyPagesDetached {
             if (triggerSyncOnComplete) {
-                container.driveSyncManager.requestSyncOnAppBackground()
+                container.driveSyncManager.requestSyncOnAppBackground(fromSaveFlush = true)
             }
         }
         if (!dispatched && triggerSyncOnComplete) {
-            container.driveSyncManager.requestSyncOnAppBackground()
+            container.driveSyncManager.requestSyncOnAppBackground(fromSaveFlush = false)
         }
     }
 

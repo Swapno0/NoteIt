@@ -172,7 +172,7 @@ class GoogleDriveApiClient(
 
             while (queue.isNotEmpty()) {
                 val parentId = queue.removeFirst()
-                val children = queryFiles(token, "'$parentId' in parents")
+                val children = queryFiles(token, "'$parentId' in parents and trashed = false")
                 for (item in children) {
                     collected.add(item)
                     if (item.mimeType == DriveSyncPlanner.MIME_FOLDER && !item.trashed && visited.add(item.id)) {

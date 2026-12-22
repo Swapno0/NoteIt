@@ -121,8 +121,10 @@ fun EditorScreen(
 
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                viewModel.flushSaveImmediately(triggerSyncOnComplete = true)
+            when (event) {
+                Lifecycle.Event.ON_START -> viewModel.onEditorForegrounded()
+                Lifecycle.Event.ON_STOP -> viewModel.flushSaveImmediately(triggerSyncOnComplete = true)
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
