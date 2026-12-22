@@ -186,6 +186,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var eraseFinishPending = false
 
     // S Pen hover cursor state (driven by onHoverEvent / AXIS_DISTANCE, rendered in screen coords)
+    // Disabled visually because S Pen Air View already renders the system hover pointer.
+    private var showCustomHoverCursor = false
     private var isStylusHovering = false
     private var hoverScreenX = 0f
     private var hoverScreenY = 0f
@@ -1042,7 +1044,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.restore()
 
         // Lightweight S Pen hover cursor ring in screen space (follows across all pages, fades with AXIS_DISTANCE)
-        if (isStylusHovering && livePointerId == -1) {
+        if (showCustomHoverCursor && isStylusHovering && livePointerId == -1) {
             val density = resources.displayMetrics.density
             val distanceAlpha = (1f - (hoverDistance / 20f)).coerceIn(0.32f, 1f)
             val hoverRadiusPx = if (hoverIsEraser) {
@@ -1172,7 +1174,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             isStylusHovering = false
             lastDrawnHoverX = Float.NaN
             lastDrawnHoverY = Float.NaN
-            invalidate()
+            if (showCustomHoverCursor) invalidate()
         }
     }
 
@@ -1202,10 +1204,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     .takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
                 hoverIsEraser = nextIsEraser
                 isStylusHovering = true
-                if (!wasHovering) {
-                    invalidate()
-                } else if (toolChanged || movedFromLastDraw) {
-                    postInvalidateOnAnimation()
+                if (showCustomHoverCursor) {
+                    if (!wasHovering) {
+                        invalidate()
+                    } else if (toolChanged || movedFromLastDraw) {
+                        postInvalidateOnAnimation()
+                    }
                 }
                 return true
             }
