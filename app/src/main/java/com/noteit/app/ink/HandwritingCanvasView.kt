@@ -35,6 +35,7 @@ import androidx.ink.authoring.InProgressStrokesView
 import androidx.ink.strokes.Stroke
 import androidx.input.motionprediction.MotionEventPredictor
 import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.CanvasShape
 import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.EraserMode
@@ -238,6 +239,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var blockWasSelectedOnDown = false
     private var fingerControllingBlock = false
 
+    // Direct image selection, drag, and 4-corner aspect-ratio resize state
+    private var selectedImageId: String? = null
+    private var isDraggingImage = false
+    private var imageResizeCorner = -1 // -1 none, 0=TL, 1=TR, 2=BL, 3=BR
+    private var imageGestureTarget: CanvasImage? = null
+    private var imageGestureStartX = 0f
+    private var imageGestureStartY = 0f
+    private var imageGestureMoved = false
+    private var fingerControllingImage = false
+    private var stylusControllingImage = false
+
     // Region Capture (crop-to-image) state
     private var captureStart: Pair<Float, Float>? = null
     private var captureEnd: Pair<Float, Float>? = null
@@ -389,6 +401,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onTwoFingerUndo: (() -> Unit)? = null
     var onThreeFingerRedo: (() -> Unit)? = null
     var onBlockSelected: ((String?) -> Unit)? = null
+    var onImageSelected: ((String?) -> Unit)? = null
     var onRequestEditBlock: ((CanvasBlock) -> Unit)? = null
     var onToggleBlockTab: ((blockId: String, tabIndex: Int) -> Unit)? = null
     var onToggleBlockExpand: ((blockId: String) -> Unit)? = null
@@ -607,6 +620,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
             resetCaptureState()
             onCapturedRegionChanged?.invoke(null)
         }
+        if (config.toolType == ToolType.CAPTURE && selectedImageId != null) {
+            selectedImageId = null
+            onImageSelected?.invoke(null)
+        }
         invalidate()
     }
 
@@ -649,6 +666,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
+    fun setSelectedImageId(imageId: String?) {
+        if (selectedImageId == imageId) return
+        selectedImageId = imageId
+        invalidate()
+    }
+
     fun setPages(index: Int, lookup: (Int) -> PagePreviewData?, images: File?) {
         val lookupChanged = pageAt !== lookup
         pageAt = lookup
@@ -660,6 +683,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
             if (capturedRegion != null || captureStart != null) {
                 resetCaptureState()
                 onCapturedRegionChanged?.invoke(null)
+            }
+            if (selectedImageId != null) {
+                selectedImageId = null
+                onImageSelected?.invoke(null)
             }
         }
         currentPageIndex = index
@@ -1277,6 +1304,25 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
         }
 
+        // Selected Image outline & 4 corner proportional resize handles
+        selectedImageId?.let { selId ->
+            pageContent.images.firstOrNull { it.id == selId }?.let { img ->
+                val rect = RectF(img.x - 2f, img.y - 2f, img.x + img.width + 2f, img.y + img.height + 2f)
+                canvas.drawRoundRect(rect, 8f, 8f, selectionBoxPaint)
+                val handleR = 14f / viewScale.coerceIn(0.6f, 3f)
+                val corners = arrayOf(
+                    rect.left to rect.top,
+                    rect.right to rect.top,
+                    rect.left to rect.bottom,
+                    rect.right to rect.bottom
+                )
+                for ((cx, cy) in corners) {
+                    canvas.drawCircle(cx, cy, handleR, handleFillPaint)
+                    canvas.drawCircle(cx, cy, handleR, handleStrokePaint)
+                }
+            }
+        }
+
         // Fading Laser trail
         if (laserTrail.isNotEmpty()) {
             val now = SystemClock.uptimeMillis()
@@ -1453,6 +1499,26 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return LassoGeometry.hitTestBlock(pageContent.blocks, px, py) != null
     }
 
+    private fun hitTestSelectedImageCorner(img: CanvasImage, px: Float, py: Float): Int {
+        val hitR = 42f / viewScale.coerceIn(0.6f, 3f)
+        val corners = arrayOf(
+            img.x to img.y,
+            (img.x + img.width) to img.y,
+            img.x to (img.y + img.height),
+            (img.x + img.width) to (img.y + img.height)
+        )
+        for (i in corners.indices) {
+            if (hypot(px - corners[i].first, py - corners[i].second) <= hitR) return i
+        }
+        return -1
+    }
+
+    private fun isPointOnSelectedImageOrHandle(px: Float, py: Float): Boolean {
+        val sel = selectedImageId?.let { id -> pageContent.images.firstOrNull { it.id == id } } ?: return false
+        if (hitTestSelectedImageCorner(sel, px, py) >= 0) return true
+        return px in sel.x..(sel.x + sel.width) && py in sel.y..(sel.y + sel.height)
+    }
+
     private fun findStylusPointerIndex(event: MotionEvent): Int {
         for (i in 0 until event.pointerCount) {
             val tt = event.getToolType(i)
@@ -1554,20 +1620,53 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         onCaptureDragCancel?.invoke()
                     }
                 }
+                if (fingerControllingImage) {
+                    fingerControllingImage = false
+                    isDraggingImage = false
+                    imageResizeCorner = -1
+                    imageGestureTarget = null
+                    pendingEraseSnapshot = null
+                }
                 isMultiTouchGesture = false
                 livePointerId = stylusPointerId
                 val stylusToolType = event.getToolType(stylusIndex)
                 val stylusEraserActive = stylusToolType == MotionEvent.TOOL_TYPE_ERASER ||
                     (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0
-                latchedGestureTool = if (stylusEraserActive) ToolType.ERASER else toolConfig.toolType
+                val (spx, spy) = screenToPage(event.getX(stylusIndex), event.getY(stylusIndex))
+                if (!stylusEraserActive && selectedImageId != null && isPointOnSelectedImageOrHandle(spx, spy)) {
+                    stylusControllingImage = true
+                    latchedGestureTool = null
+                } else if (!stylusEraserActive && (toolConfig.toolType == ToolType.IMAGE || toolConfig.toolType == ToolType.HAND) &&
+                    LassoGeometry.hitTestImage(pageContent.images, spx, spy) != null
+                ) {
+                    stylusControllingImage = true
+                    latchedGestureTool = null
+                } else {
+                    stylusControllingImage = false
+                    if (selectedImageId != null) {
+                        selectedImageId = null
+                        onImageSelected?.invoke(null)
+                        invalidate()
+                    }
+                    latchedGestureTool = if (stylusEraserActive) ToolType.ERASER else toolConfig.toolType
+                }
             }
 
             if (stylusPointerId == livePointerId || stylusAction == MotionEvent.ACTION_DOWN) {
+                val (px, py) = screenToPage(event.getX(stylusIndex), event.getY(stylusIndex))
+                if (stylusControllingImage) {
+                    handleImageInteraction(stylusAction, px, py)
+                    if (stylusAction == MotionEvent.ACTION_UP || stylusAction == MotionEvent.ACTION_CANCEL) {
+                        stylusControllingImage = false
+                        latchedGestureTool = null
+                        livePointerId = -1
+                    }
+                    return true
+                }
                 val activeTool = latchedGestureTool ?: toolConfig.toolType
                 if (activeTool.isDrawingTool && toolConfig.motionPredictionEnabled) {
                     motionPredictor?.record(event)
                 }
-                val (px, py) = screenToPage(event.getX(stylusIndex), event.getY(stylusIndex))
                 dispatchPointerToTool(event, stylusIndex, stylusAction, px, py, activeTool)
                 if (stylusAction == MotionEvent.ACTION_UP || stylusAction == MotionEvent.ACTION_CANCEL) {
                     latchedGestureTool = null
@@ -1618,6 +1717,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             if (action == MotionEvent.ACTION_DOWN) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
                 fingerDraggingCapturedRegion = !fingerControllingBlock && isPointInCapturedRegion(px, py)
+                fingerControllingImage = !fingerControllingBlock && !fingerDraggingCapturedRegion && isPointOnSelectedImageOrHandle(px, py)
             }
             if (fingerControllingBlock) {
                 // Allow moving, resizing, and tapping Notion blocks with finger even in STYLUS_ONLY mode!
@@ -1634,7 +1734,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
                 return true
             }
-            // Finger smoothly scrolls between pages (or pans when zoomed in) & clears block selection on empty tap
+            if (fingerControllingImage) {
+                handleImageInteraction(action, px, py)
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    fingerControllingImage = false
+                }
+                return true
+            }
+            // Finger smoothly scrolls between pages (or pans when zoomed in) & selects/clears images or blocks on clean tap
             handleFingerNavigation(event, px, py)
             return true
         }
@@ -1810,9 +1917,25 @@ class HandwritingCanvasView(context: Context) : View(context) {
                                 onToggleBlockExpand?.invoke(hit.id)
                             }
                         }
-                    } else if (selectedBlockId != null) {
-                        selectedBlockId = null
-                        onBlockSelected?.invoke(null)
+                    } else {
+                        val hitImg = LassoGeometry.hitTestImage(pageContent.images, px, py)
+                        if (hitImg != null) {
+                            selectedImageId = hitImg.id
+                            onImageSelected?.invoke(hitImg.id)
+                            if (selectedBlockId != null) {
+                                selectedBlockId = null
+                                onBlockSelected?.invoke(null)
+                            }
+                        } else {
+                            if (selectedBlockId != null) {
+                                selectedBlockId = null
+                                onBlockSelected?.invoke(null)
+                            }
+                            if (selectedImageId != null) {
+                                selectedImageId = null
+                                onImageSelected?.invoke(null)
+                            }
+                        }
                     }
                     invalidate()
                 } else if (wasSwiping && hypot(vx, vy) >= viewConfig.scaledMinimumFlingVelocity) {
@@ -1936,6 +2059,106 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             onRequestEditBlock?.invoke(target)
                         }
                     }
+                }
+                invalidate()
+            }
+        }
+    }
+
+    private fun handleImageInteraction(action: Int, px: Float, py: Float) {
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                imageGestureStartX = px
+                imageGestureStartY = py
+                lastDragPageX = px
+                lastDragPageY = py
+                imageGestureMoved = false
+                isDraggingImage = false
+                imageResizeCorner = -1
+                imageGestureTarget = null
+
+                val currentSel = selectedImageId?.let { id -> pageContent.images.firstOrNull { it.id == id } }
+                if (currentSel != null) {
+                    val corner = hitTestSelectedImageCorner(currentSel, px, py)
+                    if (corner >= 0) {
+                        imageResizeCorner = corner
+                        imageGestureTarget = currentSel
+                        pendingEraseSnapshot = pageContent
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return
+                    }
+                    if (px in currentSel.x..(currentSel.x + currentSel.width) &&
+                        py in currentSel.y..(currentSel.y + currentSel.height)
+                    ) {
+                        isDraggingImage = true
+                        imageGestureTarget = currentSel
+                        pendingEraseSnapshot = pageContent
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return
+                    }
+                }
+
+                val hit = LassoGeometry.hitTestImage(pageContent.images, px, py)
+                if (hit != null) {
+                    selectedImageId = hit.id
+                    onImageSelected?.invoke(hit.id)
+                    if (selectedBlockId != null) {
+                        selectedBlockId = null
+                        onBlockSelected?.invoke(null)
+                    }
+                    imageGestureTarget = hit
+                    pendingEraseSnapshot = pageContent
+                    isDraggingImage = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                } else if (selectedImageId != null) {
+                    selectedImageId = null
+                    onImageSelected?.invoke(null)
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                val targetId = imageGestureTarget?.id ?: return
+                if (hypot(px - imageGestureStartX, py - imageGestureStartY) > 6f) {
+                    imageGestureMoved = true
+                }
+                if (!imageGestureMoved) return
+
+                val dx = px - lastDragPageX
+                val dy = py - lastDragPageY
+                lastDragPageX = px
+                lastDragPageY = py
+
+                val updatedImages = pageContent.images.map { img ->
+                    if (img.id != targetId) img
+                    else if (imageResizeCorner >= 0) {
+                        LassoGeometry.resizeImageFromCorner(img, imageResizeCorner, px, py, pageWidth, pageHeight)
+                    } else {
+                        img.copy(
+                            x = (img.x + dx).coerceIn(0f, (pageWidth - img.width).coerceAtLeast(0f)),
+                            y = (img.y + dy).coerceIn(0f, (pageHeight - img.height).coerceAtLeast(0f))
+                        )
+                    }
+                }
+                pageContent = pageContent.copy(images = updatedImages)
+                cacheDirty = true
+                invalidate()
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val prev = pendingEraseSnapshot
+                val wasMoved = imageGestureMoved
+                isDraggingImage = false
+                imageResizeCorner = -1
+                imageGestureTarget = null
+                pendingEraseSnapshot = null
+                parent?.requestDisallowInterceptTouchEvent(false)
+
+                if (action == MotionEvent.ACTION_CANCEL && prev != null) {
+                    pageContent = prev
+                    cacheDirty = true
+                } else if (action == MotionEvent.ACTION_UP && wasMoved && prev != null && prev != pageContent) {
+                    onContentMutated?.invoke(prev, pageContent)
                 }
                 invalidate()
             }
@@ -2806,6 +3029,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
         latchedGestureTool = null
         livePointerId = -1
         fingerControllingBlock = false
+        fingerControllingImage = false
+        stylusControllingImage = false
+        if (isDraggingImage || imageResizeCorner >= 0) {
+            isDraggingImage = false
+            imageResizeCorner = -1
+            imageGestureTarget = null
+            pendingEraseSnapshot?.let { orig ->
+                pageContent = orig
+                cacheDirty = true
+            }
+            pendingEraseSnapshot = null
+        }
         invalidate()
     }
 
@@ -2977,6 +3212,7 @@ fun HandwritingCanvas(
     toolConfig: CanvasToolConfig,
     selection: SelectionSet,
     selectedBlockId: String? = null,
+    selectedImageId: String? = null,
     resetZoomTrigger: Int = 0,
     currentPageIndex: Int = 0,
     onContentMutated: (previous: PageContent, updated: PageContent) -> Unit,
@@ -2986,6 +3222,7 @@ fun HandwritingCanvas(
     onTwoFingerUndo: () -> Unit,
     onThreeFingerRedo: () -> Unit,
     onBlockSelected: (String?) -> Unit = {},
+    onImageSelected: (String?) -> Unit = {},
     onRequestEditBlock: (CanvasBlock) -> Unit = {},
     onToggleBlockTab: (blockId: String, tabIndex: Int) -> Unit = { _, _ -> },
     onToggleBlockExpand: (blockId: String) -> Unit = {},
@@ -3015,6 +3252,7 @@ fun HandwritingCanvas(
             view.setContent(content, contentVersion)
             view.setSelection(selection)
             view.setSelectedBlockId(selectedBlockId)
+            view.setSelectedImageId(selectedImageId)
             view.onContentMutated = onContentMutated
             view.onSelectionChanged = onSelectionChanged
             view.onRequestTextInput = onRequestTextInput
@@ -3022,6 +3260,7 @@ fun HandwritingCanvas(
             view.onTwoFingerUndo = onTwoFingerUndo
             view.onThreeFingerRedo = onThreeFingerRedo
             view.onBlockSelected = onBlockSelected
+            view.onImageSelected = onImageSelected
             view.onRequestEditBlock = onRequestEditBlock
             view.onToggleBlockTab = onToggleBlockTab
             view.onToggleBlockExpand = onToggleBlockExpand

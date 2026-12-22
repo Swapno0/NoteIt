@@ -260,27 +260,28 @@ fun EditorScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Browser-style document tab strip & top bar (both hidden in distraction-free fullscreen mode)
-            if (!state.isFullscreen) {
-                val activeTabId = state.notebook?.id ?: tabsState.activeNotebookId.orEmpty()
-                if (tabsState.tabs.isNotEmpty()) {
-                    EditorTabBar(
-                        tabs = tabsState.tabs,
-                        activeNotebookId = activeTabId,
-                        notebooksById = notebooksById,
-                        onSelectTab = { targetId ->
+            // Browser-style document tab strip stays pinned at the top even in Fullscreen mode
+            val activeTabId = state.notebook?.id ?: tabsState.activeNotebookId.orEmpty()
+            if (tabsState.tabs.isNotEmpty()) {
+                EditorTabBar(
+                    tabs = tabsState.tabs,
+                    activeNotebookId = activeTabId,
+                    notebooksById = notebooksById,
+                    onSelectTab = { targetId ->
+                        viewModel.flushSaveImmediately()
+                        onSwitchTab(targetId)
+                    },
+                    onCloseTab = { closedId ->
+                        if (closedId == state.notebook?.id) {
                             viewModel.flushSaveImmediately()
-                            onSwitchTab(targetId)
-                        },
-                        onCloseTab = { closedId ->
-                            if (closedId == state.notebook?.id) {
-                                viewModel.flushSaveImmediately()
-                            }
-                            onCloseTab(closedId)
-                        },
-                        onOpenTabPicker = { showOpenTabPicker = true }
-                    )
-                }
+                        }
+                        onCloseTab(closedId)
+                    },
+                    onOpenTabPicker = { showOpenTabPicker = true }
+                )
+            }
+            // Top bar (hidden in distraction-free fullscreen mode)
+            if (!state.isFullscreen) {
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shadowElevation = 2.dp
@@ -413,7 +414,9 @@ fun EditorScreen(
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
-                        onPickImage = { imagePicker.launch("image/*") }
+                        onPickImage = { imagePicker.launch("image/*") },
+                        hasClipboard = state.hasClipboard,
+                        onPasteClipboard = viewModel::pasteClipboard
                     )
                 }
             }
@@ -436,7 +439,9 @@ fun EditorScreen(
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
-                        onPickImage = { imagePicker.launch("image/*") }
+                        onPickImage = { imagePicker.launch("image/*") },
+                        hasClipboard = state.hasClipboard,
+                        onPasteClipboard = viewModel::pasteClipboard
                     )
                 }
 
@@ -480,6 +485,7 @@ fun EditorScreen(
                                 toolConfig = state.toolConfig,
                                 selection = state.activeSelection,
                                 selectedBlockId = state.selectedBlockId,
+                                selectedImageId = state.selectedImageId,
                                 resetZoomTrigger = state.resetZoomTrigger,
                                 currentPageIndex = state.currentPageIndex,
                                 onFocusPage = viewModel::focusPage,
@@ -492,6 +498,7 @@ fun EditorScreen(
                                 onTwoFingerUndo = viewModel::undo,
                                 onThreeFingerRedo = viewModel::redo,
                                 onBlockSelected = viewModel::selectBlock,
+                                onImageSelected = viewModel::selectImage,
                                 onRequestEditBlock = { blk -> editingBlock = blk },
                                 onToggleBlockTab = viewModel::switchBlockTab,
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
@@ -553,6 +560,8 @@ fun EditorScreen(
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setStrokeWidth,
                                     onPickImage = { imagePicker.launch("image/*") },
+                                    hasClipboard = state.hasClipboard,
+                                    onPasteClipboard = viewModel::pasteClipboard,
                                     onDragDelta = { dx, dy ->
                                         floatingToolbarX += dx
                                         floatingToolbarY = (floatingToolbarY + dy).coerceAtLeast(0f)
@@ -771,6 +780,37 @@ fun EditorScreen(
                                             modifier = Modifier.size(32.dp)
                                         ) {
                                             Icon(Icons.Default.Close, contentDescription = "Cancel capture", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            } else if (state.selectedImageId != null && state.activeSelection.isEmpty) {
+                                // Selected Image quick action pill (Copy / Duplicate / Delete / Done)
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraLarge,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        TextButton(onClick = viewModel::copySelectedImage) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Copy")
+                                        }
+                                        TextButton(onClick = viewModel::duplicateSelectedImage) {
+                                            Text("Duplicate")
+                                        }
+                                        IconButton(onClick = viewModel::deleteSelectedImage, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Delete image", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
+                                        }
+                                        IconButton(onClick = { viewModel.selectImage(null) }, modifier = Modifier.size(32.dp)) {
+                                            Icon(Icons.Default.Close, contentDescription = "Deselect image", modifier = Modifier.size(16.dp))
                                         }
                                     }
                                 }
@@ -1039,7 +1079,9 @@ fun EditorScreen(
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
-                        onPickImage = { imagePicker.launch("image/*") }
+                        onPickImage = { imagePicker.launch("image/*") },
+                        hasClipboard = state.hasClipboard,
+                        onPasteClipboard = viewModel::pasteClipboard
                     )
                 }
             }
@@ -1404,7 +1446,7 @@ private fun SecondaryNotePickerDialog(
 }
 
 @Composable
-private fun TextBoxEditorDialog(
+internal fun TextBoxEditorDialog(
     existing: CanvasTextBox?,
     defaultColorArgb: Long,
     onDismiss: () -> Unit,

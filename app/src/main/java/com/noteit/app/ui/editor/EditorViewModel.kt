@@ -61,6 +61,7 @@ data class EditorUiState(
     val toolConfig: CanvasToolConfig = CanvasToolConfig(),
     val activeSelection: SelectionSet = SelectionSet(),
     val selectedBlockId: String? = null,
+    val selectedImageId: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
     val hasClipboard: Boolean = false,
@@ -365,6 +366,7 @@ class EditorViewModel(
             contentVersion = ++versionCounter,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
+            selectedImageId = null,
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
@@ -474,6 +476,7 @@ class EditorViewModel(
             contentVersion = ++versionCounter,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
+            selectedImageId = null,
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
@@ -491,6 +494,7 @@ class EditorViewModel(
             contentVersion = ++versionCounter,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
+            selectedImageId = null,
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
@@ -527,7 +531,10 @@ class EditorViewModel(
 
     // Notion-style structured blocks & page templates
     fun selectBlock(blockId: String?) {
-        _state.value = _state.value.copy(selectedBlockId = blockId)
+        _state.value = _state.value.copy(
+            selectedBlockId = blockId,
+            selectedImageId = if (blockId != null) null else _state.value.selectedImageId
+        )
     }
 
     fun insertBlock(type: BlockType, color: NotionColor, columnCount: Int = 2) {
@@ -953,8 +960,9 @@ class EditorViewModel(
                     )
                     val prev = _state.value.currentContent
                     _state.value = _state.value.copy(
-                        activeSelection = SelectionSet(imageIds = setOf(img.id)),
-                        toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO),
+                        selectedImageId = img.id,
+                        selectedBlockId = null,
+                        activeSelection = SelectionSet(),
                         statusMessage = "Pasted captured image"
                     )
                     onContentMutated(prev, prev.copy(images = prev.images + img))
@@ -994,8 +1002,9 @@ class EditorViewModel(
             )
             val prev = _state.value.currentContent
             _state.value = _state.value.copy(
-                activeSelection = SelectionSet(imageIds = setOf(img.id)),
-                toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO),
+                selectedImageId = img.id,
+                selectedBlockId = null,
+                activeSelection = SelectionSet(),
                 statusMessage = statusLabel
             )
             onContentMutated(prev, prev.copy(images = prev.images + img))
@@ -1146,6 +1155,57 @@ class EditorViewModel(
         onContentMutated(prev, prev.copy(textBoxes = updatedList))
     }
 
+    fun selectImage(imageId: String?) {
+        _state.value = _state.value.copy(
+            selectedImageId = imageId,
+            selectedBlockId = if (imageId != null) null else _state.value.selectedBlockId,
+            activeSelection = if (imageId != null) SelectionSet() else _state.value.activeSelection
+        )
+    }
+
+    fun copySelectedImage() {
+        val imgId = _state.value.selectedImageId ?: return
+        val img = _state.value.currentContent.images.firstOrNull { it.id == imgId } ?: return
+        container.clipboard.value = AppClipboardItem.CapturedImage(
+            fileName = img.fileName,
+            widthPt = img.width,
+            heightPt = img.height
+        )
+        _state.value = _state.value.copy(
+            hasClipboard = true,
+            statusMessage = "Image copied — paste in any notebook"
+        )
+    }
+
+    fun duplicateSelectedImage() {
+        val imgId = _state.value.selectedImageId ?: return
+        val img = _state.value.currentContent.images.firstOrNull { it.id == imgId } ?: return
+        viewModelScope.launch {
+            val clonedName = repo.cloneImageFile(img.fileName) ?: return@launch
+            val page = currentPage()
+            val maxX = ((page?.widthPt ?: 1200f) - img.width).coerceAtLeast(0f)
+            val maxY = ((page?.heightPt ?: 1600f) - img.height).coerceAtLeast(0f)
+            val copy = img.copy(
+                id = UUID.randomUUID().toString(),
+                fileName = clonedName,
+                x = (img.x + 28f).coerceIn(0f, maxX),
+                y = (img.y + 28f).coerceIn(0f, maxY)
+            )
+            val prev = _state.value.currentContent
+            _state.value = _state.value.copy(selectedImageId = copy.id)
+            onContentMutated(prev, prev.copy(images = prev.images + copy))
+        }
+    }
+
+    fun deleteSelectedImage() {
+        val imgId = _state.value.selectedImageId ?: return
+        val prev = _state.value.currentContent
+        val nextImages = prev.images.filterNot { it.id == imgId }
+        if (nextImages.size == prev.images.size) return
+        _state.value = _state.value.copy(selectedImageId = null)
+        onContentMutated(prev, prev.copy(images = nextImages))
+    }
+
     fun insertImage(uri: Uri) {
         viewModelScope.launch {
             val fileName = repo.importImageFromUri(uri)
@@ -1162,8 +1222,13 @@ class EditorViewModel(
                 width = 520f,
                 height = 380f
             )
+            _state.value = _state.value.copy(
+                selectedImageId = img.id,
+                selectedBlockId = null,
+                activeSelection = SelectionSet(),
+                statusMessage = "Image inserted — drag to move or resize"
+            )
             onContentMutated(prev, prev.copy(images = prev.images + img))
-            _state.value = _state.value.copy(statusMessage = "Image inserted")
         }
     }
 

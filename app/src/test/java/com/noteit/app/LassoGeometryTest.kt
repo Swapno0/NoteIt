@@ -1,6 +1,7 @@
 package com.noteit.app
 
 import com.noteit.app.ink.LassoGeometry
+import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.StrokePoint
@@ -122,5 +123,36 @@ class LassoGeometryTest {
         )
         assertEquals(pageW - 400f - 24f, edge.left, 0.5f)
         assertEquals(24f, edge.top, 0.5f)
+    }
+
+    @Test
+    fun hitTestAndResizeImagePreserveAspectAndClamp() {
+        val img = CanvasImage(
+            id = "img-1",
+            fileName = "test.png",
+            x = 200f,
+            y = 300f,
+            width = 400f,
+            height = 200f
+        )
+        assertEquals("img-1", LassoGeometry.hitTestImage(listOf(img), 350f, 400f)?.id)
+        assertEquals(null, LassoGeometry.hitTestImage(listOf(img), 50f, 50f))
+
+        // Resize from bottom-right corner (corner = 3) doubling width
+        val br = LassoGeometry.resizeImageFromCorner(img, corner = 3, pointerX = 1000f, pointerY = 700f, pageWidth = 1200f, pageHeight = 1600f)
+        assertEquals(200f, br.x, 0.5f)
+        assertEquals(300f, br.y, 0.5f)
+        assertEquals(800f, br.width, 1f)
+        assertEquals(400f, br.height, 1f)
+
+        // Resize from top-left corner (corner = 0) keeping bottom-right anchor (600, 500)
+        val tl = LassoGeometry.resizeImageFromCorner(img, corner = 0, pointerX = 0f, pointerY = 200f, pageWidth = 1200f, pageHeight = 1600f)
+        assertEquals(600f, tl.x + tl.width, 1f)
+        assertEquals(500f, tl.y + tl.height, 1f)
+        assertEquals(2f, tl.width / tl.height, 0.02f)
+
+        // Shrink clamps to minSide without collapsing
+        val tiny = LassoGeometry.resizeImageFromCorner(img, corner = 3, pointerX = 205f, pointerY = 305f, pageWidth = 1200f, pageHeight = 1600f)
+        assertTrue(tiny.width >= 48f && tiny.height >= 48f)
     }
 }

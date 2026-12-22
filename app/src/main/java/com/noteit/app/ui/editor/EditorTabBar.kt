@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
@@ -112,7 +111,7 @@ fun EditorTabBar(
                         } else null,
                         modifier = Modifier
                             .fillMaxHeight()
-                            .widthIn(min = 96.dp, max = 188.dp)
+                            .width(164.dp)
                             .clickable {
                                 if (!isActive) onSelectTab(tab.notebookId)
                             }
@@ -130,8 +129,9 @@ fun EditorTabBar(
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
                                 modifier = Modifier
+                                    .fillMaxWidth()
                                     .fillMaxHeight()
-                                    .padding(start = 10.dp, end = 4.dp)
+                                    .padding(start = 10.dp, end = 6.dp)
                             ) {
                                 Icon(
                                     imageVector = if (isPdf) Icons.Default.PictureAsPdf else Icons.Default.Description,
@@ -155,7 +155,7 @@ fun EditorTabBar(
                                     },
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f, fill = false)
+                                    modifier = Modifier.weight(1f)
                                 )
                                 Spacer(Modifier.width(4.dp))
                                 Box(

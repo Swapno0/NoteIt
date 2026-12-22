@@ -141,6 +141,66 @@ object LassoGeometry {
         }
     }
 
+    fun hitTestImage(images: List<CanvasImage>, x: Float, y: Float): CanvasImage? {
+        return images.lastOrNull { img ->
+            x in img.x..(img.x + img.width) && y in img.y..(img.y + img.height)
+        }
+    }
+
+    /**
+     * Resizes [image] proportionally from corner [corner] (`0=TL, 1=TR, 2=BL, 3=BR`),
+     * anchoring the opposite corner and clamping safely inside `[0..pageWidth, 0..pageHeight]`.
+     */
+    fun resizeImageFromCorner(
+        image: CanvasImage,
+        corner: Int,
+        pointerX: Float,
+        pointerY: Float,
+        pageWidth: Float,
+        pageHeight: Float,
+        minSide: Float = 48f
+    ): CanvasImage {
+        val safeW = image.width.coerceAtLeast(1f)
+        val safeH = image.height.coerceAtLeast(1f)
+        val aspect = safeW / safeH
+
+        val anchorX = if (corner == 0 || corner == 2) image.x + image.width else image.x
+        val anchorY = if (corner == 0 || corner == 1) image.y + image.height else image.y
+        val clampedPx = pointerX.coerceIn(0f, pageWidth)
+        val clampedPy = pointerY.coerceIn(0f, pageHeight)
+
+        val rawW = if (corner == 0 || corner == 2) anchorX - clampedPx else clampedPx - anchorX
+        val rawH = if (corner == 0 || corner == 1) anchorY - clampedPy else clampedPy - anchorY
+
+        val maxW = (if (corner == 0 || corner == 2) anchorX else pageWidth - anchorX).coerceAtLeast(minSide)
+        val maxH = (if (corner == 0 || corner == 1) anchorY else pageHeight - anchorY).coerceAtLeast(minSide)
+
+        // Fit proportionally using whichever axis grew more relative to original size
+        val scaleFromW = rawW / safeW
+        val scaleFromH = rawH / safeH
+        var scale = max(scaleFromW, scaleFromH)
+
+        val minScale = max(minSide / safeW, minSide / safeH)
+        val maxScale = min(maxW / safeW, maxH / safeH)
+        scale = if (maxScale >= minScale) scale.coerceIn(minScale, maxScale) else maxScale.coerceAtLeast(0.1f)
+
+        val newW = (safeW * scale).coerceAtLeast(1f)
+        val newH = (safeH * scale).coerceAtLeast(1f)
+        // Guard against drift
+        val finalW = min(newW, maxW)
+        val finalH = min(finalW / aspect, maxH).coerceAtLeast(1f)
+        val correctedW = (finalH * aspect).coerceAtMost(maxW)
+
+        val newX = if (corner == 0 || corner == 2) anchorX - correctedW else anchorX
+        val newY = if (corner == 0 || corner == 1) anchorY - finalH else anchorY
+        return image.copy(
+            x = newX.coerceIn(0f, (pageWidth - correctedW).coerceAtLeast(0f)),
+            y = newY.coerceIn(0f, (pageHeight - finalH).coerceAtLeast(0f)),
+            width = correctedW,
+            height = finalH
+        )
+    }
+
     fun hitTestTabHeaderIndex(block: CanvasBlock, x: Float, y: Float): Int? {
         if (block.blockType != BlockType.TABS || block.tabs.isEmpty()) return null
         if (y !in block.y..(block.y + 58f)) return null

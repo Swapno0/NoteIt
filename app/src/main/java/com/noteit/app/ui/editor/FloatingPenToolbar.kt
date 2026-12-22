@@ -32,6 +32,7 @@ import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DashboardCustomize
@@ -162,6 +163,8 @@ fun FloatingPenToolbar(
     onSelectColor: (Long) -> Unit,
     onSelectThickness: (Float) -> Unit,
     onPickImage: () -> Unit,
+    hasClipboard: Boolean = false,
+    onPasteClipboard: () -> Unit = {},
     onDragDelta: (dx: Float, dy: Float) -> Unit = { _, _ -> }
 ) {
     var livePresets by remember { mutableStateOf(presets) }
@@ -291,6 +294,15 @@ fun FloatingPenToolbar(
                         onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
                     )
                 }
+                if (hasClipboard) {
+                    ToolbarIconButton(
+                        icon = Icons.Default.ContentPaste,
+                        label = "Paste",
+                        selected = true,
+                        tintColor = MaterialTheme.colorScheme.primary,
+                        onClick = onPasteClipboard
+                    )
+                }
                 if (toolbarConfig.showSavedPresets) {
                     HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
                     livePresets.forEach { preset ->
@@ -350,6 +362,16 @@ fun FloatingPenToolbar(
                             Color(toolConfig.colorArgb.toInt())
                         } else null,
                         onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
+                    )
+                }
+
+                if (hasClipboard) {
+                    ToolbarIconButton(
+                        icon = Icons.Default.ContentPaste,
+                        label = "Paste",
+                        selected = true,
+                        tintColor = MaterialTheme.colorScheme.primary,
+                        onClick = onPasteClipboard
                     )
                 }
 

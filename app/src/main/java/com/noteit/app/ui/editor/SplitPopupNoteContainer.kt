@@ -1,11 +1,14 @@
 package com.noteit.app.ui.editor
 
 import android.util.LruCache
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,31 +22,34 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoFixHigh
-import androidx.compose.material.icons.filled.CleaningServices
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
-import androidx.compose.material.icons.filled.Crop
-import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.SyncAlt
 import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,11 +91,16 @@ import com.noteit.app.ink.UndoRedoManager
 import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
+import com.noteit.app.model.CanvasTextBox
+import com.noteit.app.model.InkColorPalette
+import com.noteit.app.model.NotionTemplates
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
+import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
+import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -141,6 +152,7 @@ fun SecondaryNotePane(
     val density = LocalDensity.current
     val clipboardItem by container.clipboard.collectAsState()
     val prefs by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
+    val presets by repo.observePenPresets().collectAsState(initial = emptyList())
 
     var notebook by remember(notebookId) { mutableStateOf<NotebookEntity?>(null) }
     var pages by remember(notebookId) { mutableStateOf<List<PageEntity>>(emptyList()) }
@@ -149,6 +161,11 @@ fun SecondaryNotePane(
     var contentVersion by remember(notebookId) { mutableLongStateOf(1L) }
     var syncedBlocks by remember(notebookId) { mutableStateOf(emptyMap<String, SyncedBlockPayload>()) }
     var selectedBlockId by remember(notebookId) { mutableStateOf<String?>(null) }
+    var selectedImageId by remember(notebookId) { mutableStateOf<String?>(null) }
+    var activeSelection by remember(notebookId) { mutableStateOf(SelectionSet()) }
+    var openPopoverTool by remember(notebookId) { mutableStateOf<ToolType?>(null) }
+    var showInsertBlockDialog by remember(notebookId) { mutableStateOf(false) }
+    var textEditRequest by remember(notebookId) { mutableStateOf<Triple<Float, Float, CanvasTextBox?>?>(null) }
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
     var lastLocalJson by remember(notebookId) { mutableStateOf("") }
     var hasUnsavedEdits by remember(notebookId) { mutableStateOf(false) }
@@ -157,6 +174,7 @@ fun SecondaryNotePane(
     var pendingSaveContent by remember(notebookId) { mutableStateOf<PageContent?>(null) }
     val undoManager = remember(notebookId) { UndoRedoManager(40) }
     var canUndo by remember(notebookId) { mutableStateOf(false) }
+    var canRedo by remember(notebookId) { mutableStateOf(false) }
     val secondaryContentCache = remember(notebookId) { LruCache<String, PageContent>(8) }
     val secondaryLastJson = remember(notebookId) { LruCache<String, String>(16) }
     val secondaryInFlight = remember(notebookId) { Collections.synchronizedSet(mutableSetOf<String>()) }
@@ -283,8 +301,17 @@ fun SecondaryNotePane(
             }
             val merged = SyncedBlockMerger.mergeIntoPage(base, syncedMap)
             if (merged != currentContent) {
+                val prevImageIds = currentContent.images.mapTo(HashSet()) { it.id }
+                val newlyDroppedImage = if (jsonChangedRemotely) {
+                    merged.images.firstOrNull { it.id !in prevImageIds }
+                } else null
                 currentContent = merged
                 contentVersion++
+                if (newlyDroppedImage != null) {
+                    selectedImageId = newlyDroppedImage.id
+                    selectedBlockId = null
+                    activeSelection = SelectionSet()
+                }
             }
         }
     }
@@ -345,8 +372,69 @@ fun SecondaryNotePane(
             }
         }
         selectedBlockId = null
+        selectedImageId = null
+        activeSelection = SelectionSet()
+        openPopoverTool = null
         undoManager.clear()
         canUndo = false
+        canRedo = false
+    }
+
+    val secondaryImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                val fileName = repo.importImageFromUri(uri) ?: return@launch
+                val prev = currentContent
+                val img = CanvasImage(
+                    id = UUID.randomUUID().toString(),
+                    fileName = fileName,
+                    x = 180f,
+                    y = 220f,
+                    width = 500f,
+                    height = 360f
+                )
+                val updated = prev.copy(images = prev.images + img)
+                undoManager.record(prev)
+                canUndo = undoManager.canUndo
+                canRedo = undoManager.canRedo
+                currentContent = updated
+                selectedImageId = img.id
+                selectedBlockId = null
+                activeSelection = SelectionSet()
+                contentVersion++
+                saveAndPropagate(updated)
+            }
+        }
+    }
+
+    fun applySecondaryMutation(updated: PageContent) {
+        val prev = currentContent
+        undoManager.record(prev)
+        canUndo = undoManager.canUndo
+        canRedo = undoManager.canRedo
+        currentContent = updated
+        contentVersion++
+        saveAndPropagate(updated)
+    }
+
+    fun selectSecondaryTool(t: ToolType) {
+        val cur = toolConfig
+        if (cur.toolType == t && t != ToolType.HAND && t != ToolType.LASER && t != ToolType.IMAGE && t != ToolType.BLOCK && t != ToolType.CAPTURE && t != ToolType.TEXT) {
+            openPopoverTool = if (openPopoverTool == t) null else t
+            return
+        }
+        openPopoverTool = null
+        toolConfig = when {
+            t == ToolType.HIGHLIGHTER && cur.toolType != ToolType.HIGHLIGHTER ->
+                cur.copy(toolType = t, colorArgb = 0xFFFDE047, strokeWidth = 24f, opacity = 0.42f)
+            t.isInkPen && cur.toolType == ToolType.HIGHLIGHTER ->
+                cur.copy(toolType = t, colorArgb = 0xFF1E293B, strokeWidth = 4.2f, opacity = 1f)
+            else -> cur.copy(toolType = t)
+        }
+        if (t != ToolType.BLOCK) selectedBlockId = null
+        if (t != ToolType.LASSO) activeSelection = SelectionSet()
     }
 
     var showAddPage by remember(notebookId) { mutableStateOf(false) }
@@ -469,151 +557,6 @@ fun SecondaryNotePane(
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f)
                 )
-                IconButton(onClick = onToggleMode, modifier = Modifier.size(30.dp)) {
-                    Icon(
-                        if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
-                        contentDescription = if (isSplitMode) "Float as Popup" else "Dock Split Screen",
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                if (!isSplitMode) {
-                    IconButton(onClick = onToggleMinimize, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.Minimize, contentDescription = "Minimize", modifier = Modifier.size(16.dp))
-                    }
-                }
-                IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
-                }
-            }
-
-            // Mini toolbar (includes live Synced Block tool & Mirror to Primary)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surface)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            ) {
-                val miniTools = listOf(
-                    ToolType.FOUNTAIN to Icons.Default.Create,
-                    ToolType.HIGHLIGHTER to Icons.Default.AutoFixHigh,
-                    ToolType.ERASER to Icons.Default.CleaningServices,
-                    ToolType.CAPTURE to Icons.Default.Crop,
-                    ToolType.BLOCK to Icons.Default.DashboardCustomize
-                )
-                miniTools.forEach { (t, icon) ->
-                    val selected = toolConfig.toolType == t
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .clip(MaterialTheme.shapes.small)
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable {
-                                toolConfig = when (t) {
-                                    ToolType.HIGHLIGHTER -> toolConfig.copy(toolType = t, colorArgb = 0xFFFDE047, strokeWidth = 24f, opacity = 0.42f)
-                                    ToolType.FOUNTAIN -> toolConfig.copy(toolType = t, colorArgb = 0xFF1E293B, strokeWidth = 4.2f, opacity = 1f)
-                                    else -> toolConfig.copy(toolType = t)
-                                }
-                            },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            icon,
-                            contentDescription = t.displayName,
-                            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                // Mirror selected block back to primary pane as a live synced block
-                val selBlk = selectedBlockId?.let { id -> currentContent.blocks.firstOrNull { it.id == id } }
-                if (selBlk != null) {
-                    IconButton(
-                        onClick = { onMirrorBlockToPrimary(selBlk) },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.SyncAlt,
-                            contentDescription = "Mirror block to primary pane",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                if (clipboardItem != null) {
-                    IconButton(
-                        onClick = {
-                            val page = pages.getOrNull(pageIndex) ?: return@IconButton
-                            when (val clip = clipboardItem) {
-                                is AppClipboardItem.CapturedImage -> {
-                                    scope.launch {
-                                        val clonedName = repo.cloneImageFile(clip.fileName) ?: return@launch
-                                        val bounds = LassoGeometry.fitCapturedImageBounds(
-                                            srcWidthPt = clip.widthPt,
-                                            srcHeightPt = clip.heightPt,
-                                            pageWidthPt = page.widthPt,
-                                            pageHeightPt = page.heightPt
-                                        )
-                                        val img = CanvasImage(
-                                            id = UUID.randomUUID().toString(),
-                                            fileName = clonedName,
-                                            x = bounds.left,
-                                            y = bounds.top,
-                                            width = bounds.width,
-                                            height = bounds.height
-                                        )
-                                        val prev = currentContent
-                                        val updated = prev.copy(images = prev.images + img)
-                                        undoManager.record(prev)
-                                        canUndo = undoManager.canUndo
-                                        currentContent = updated
-                                        contentVersion++
-                                        saveAndPropagate(updated)
-                                    }
-                                }
-                                is AppClipboardItem.Selection -> {
-                                    val prev = currentContent
-                                    val (updated, _) = LassoGeometry.pasteClipboard(prev, clip.content)
-                                    undoManager.record(prev)
-                                    canUndo = undoManager.canUndo
-                                    currentContent = updated
-                                    contentVersion++
-                                    saveAndPropagate(updated)
-                                }
-                                null -> Unit
-                            }
-                        },
-                        modifier = Modifier.size(28.dp)
-                    ) {
-                        Icon(
-                            Icons.Default.ContentPaste,
-                            contentDescription = "Paste copied item",
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                IconButton(
-                    enabled = canUndo,
-                    onClick = {
-                        undoManager.undo(currentContent)?.let { prev ->
-                            currentContent = prev
-                            contentVersion++
-                            canUndo = undoManager.canUndo
-                            saveAndPropagate(prev)
-                        }
-                    },
-                    modifier = Modifier.size(28.dp)
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", modifier = Modifier.size(16.dp))
-                }
-
-                Spacer(Modifier.weight(1f))
-
                 IconButton(
                     enabled = pageIndex > 0,
                     onClick = { switchPage(pageIndex - 1) },
@@ -638,7 +581,281 @@ fun SecondaryNotePane(
                 ) {
                     Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(15.dp))
                 }
+                IconButton(onClick = onToggleMode, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
+                        contentDescription = if (isSplitMode) "Float as Popup" else "Dock Split Screen",
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                if (!isSplitMode) {
+                    IconButton(onClick = onToggleMinimize, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.Minimize, contentDescription = "Minimize", modifier = Modifier.size(16.dp))
+                    }
+                }
+                IconButton(onClick = onClose, modifier = Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
+                }
             }
+
+            // Full scrollable secondary toolbar: all pens, colors, thicknesses, presets, Notion blocks, paste, undo/redo
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                val allSecondaryTools = listOf(
+                    ToolType.FOUNTAIN,
+                    ToolType.FOUNTAIN_SOFT,
+                    ToolType.BALLPOINT,
+                    ToolType.BRUSH,
+                    ToolType.PENCIL,
+                    ToolType.HIGHLIGHTER,
+                    ToolType.ERASER,
+                    ToolType.LASSO,
+                    ToolType.CAPTURE,
+                    ToolType.SHAPE,
+                    ToolType.TEXT,
+                    ToolType.BLOCK,
+                    ToolType.IMAGE,
+                    ToolType.HAND
+                )
+                allSecondaryTools.forEach { t ->
+                    val selected = toolConfig.toolType == t
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable {
+                                if (t == ToolType.IMAGE) secondaryImagePicker.launch("image/*")
+                                else selectSecondaryTool(t)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            toolIconFor(t),
+                            contentDescription = t.displayName,
+                            tint = if (t.isDrawingTool && selected) {
+                                Color(toolConfig.colorArgb.toInt())
+                            } else if (selected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                // Insert Notion Block / Template button
+                IconButton(
+                    onClick = { showInsertBlockDialog = true },
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        Icons.Default.AutoAwesome,
+                        contentDescription = "Insert Block or Template",
+                        tint = if (toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                // Paste from app-wide clipboard
+                if (clipboardItem != null) {
+                    Box(
+                        modifier = Modifier
+                            .size(30.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .background(MaterialTheme.colorScheme.primaryContainer)
+                            .clickable {
+                                val page = pages.getOrNull(pageIndex) ?: return@clickable
+                                when (val clip = clipboardItem) {
+                                    is AppClipboardItem.CapturedImage -> {
+                                        scope.launch {
+                                            val clonedName = repo.cloneImageFile(clip.fileName) ?: return@launch
+                                            val bounds = LassoGeometry.fitCapturedImageBounds(
+                                                srcWidthPt = clip.widthPt,
+                                                srcHeightPt = clip.heightPt,
+                                                pageWidthPt = page.widthPt,
+                                                pageHeightPt = page.heightPt
+                                            )
+                                            val img = CanvasImage(
+                                                id = UUID.randomUUID().toString(),
+                                                fileName = clonedName,
+                                                x = bounds.left,
+                                                y = bounds.top,
+                                                width = bounds.width,
+                                                height = bounds.height
+                                            )
+                                            selectedImageId = img.id
+                                            selectedBlockId = null
+                                            activeSelection = SelectionSet()
+                                            applySecondaryMutation(currentContent.copy(images = currentContent.images + img))
+                                        }
+                                    }
+                                    is AppClipboardItem.Selection -> {
+                                        val (updated, newSel) = LassoGeometry.pasteClipboard(currentContent, clip.content)
+                                        activeSelection = newSel
+                                        selectedImageId = null
+                                        selectedBlockId = null
+                                        toolConfig = toolConfig.copy(toolType = ToolType.LASSO)
+                                        applySecondaryMutation(updated)
+                                    }
+                                    null -> Unit
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.ContentPaste,
+                            contentDescription = "Paste copied item",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+
+                // Quick ink / highlighter color swatches
+                val swatches = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
+                    InkColorPalette.highlighterColors.take(4)
+                } else {
+                    InkColorPalette.quickColors
+                }
+                swatches.forEach { argb ->
+                    val selected = toolConfig.colorArgb == argb
+                    Box(
+                        modifier = Modifier
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(Color(argb.toInt()))
+                            .border(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.18f),
+                                shape = CircleShape
+                            )
+                            .clickable { toolConfig = toolConfig.copy(colorArgb = argb) }
+                    )
+                }
+
+                VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+
+                // Quick stroke widths
+                val widths = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
+                    listOf(18f, 28f, 42f)
+                } else {
+                    listOf(2.5f, 5f, 9.5f)
+                }
+                widths.forEachIndexed { idx, w ->
+                    val dotDp = (5 + idx * 3).dp
+                    val selected = abs(toolConfig.strokeWidth - w) < 1.2f
+                    Box(
+                        modifier = Modifier
+                            .size(24.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable { toolConfig = toolConfig.copy(strokeWidth = w) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(dotDp)
+                                .clip(CircleShape)
+                                .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                        )
+                    }
+                }
+
+                // Saved Pen Presets
+                if (presets.isNotEmpty()) {
+                    VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+                    presets.forEach { preset ->
+                        val isActive = preset.toolType == toolConfig.toolType.name &&
+                            preset.colorArgb == toolConfig.colorArgb &&
+                            abs(preset.strokeWidth - toolConfig.strokeWidth) < 0.4f
+                        PresetBadge(
+                            preset = preset,
+                            isActive = isActive,
+                            isDragging = false,
+                            modifier = Modifier.clickable {
+                                val t = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.FOUNTAIN)
+                                toolConfig = toolConfig.copy(
+                                    toolType = t,
+                                    colorArgb = preset.colorArgb,
+                                    strokeWidth = preset.strokeWidth,
+                                    opacity = preset.opacity,
+                                    pressureSensitivity = preset.pressureSensitivity,
+                                    smoothing = preset.smoothing
+                                )
+                                openPopoverTool = null
+                            }
+                        )
+                    }
+                }
+
+                VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+
+                // Mirror selected block back to primary pane as a live synced block
+                val selBlk = selectedBlockId?.let { id -> currentContent.blocks.firstOrNull { it.id == id } }
+                if (selBlk != null) {
+                    IconButton(
+                        onClick = { onMirrorBlockToPrimary(selBlk) },
+                        modifier = Modifier.size(26.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SyncAlt,
+                            contentDescription = "Mirror block to primary pane",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                IconButton(
+                    enabled = canUndo,
+                    onClick = {
+                        undoManager.undo(currentContent)?.let { prev ->
+                            currentContent = prev
+                            contentVersion++
+                            selectedImageId = null
+                            selectedBlockId = null
+                            activeSelection = SelectionSet()
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            saveAndPropagate(prev)
+                        }
+                    },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", modifier = Modifier.size(16.dp))
+                }
+                IconButton(
+                    enabled = canRedo,
+                    onClick = {
+                        undoManager.redo(currentContent)?.let { next ->
+                            currentContent = next
+                            contentVersion++
+                            selectedImageId = null
+                            selectedBlockId = null
+                            activeSelection = SelectionSet()
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            saveAndPropagate(next)
+                        }
+                    },
+                    modifier = Modifier.size(26.dp)
+                ) {
+                    Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", modifier = Modifier.size(16.dp))
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
             // Secondary live handwriting canvas
             Box(
@@ -693,24 +910,32 @@ fun SecondaryNotePane(
                     content = currentContent,
                     contentVersion = contentVersion,
                     toolConfig = effectiveToolConfig,
-                    selection = SelectionSet(),
+                    selection = activeSelection,
                     selectedBlockId = selectedBlockId,
+                    selectedImageId = selectedImageId,
                     enableFrontBuffer = false,
                     onContentMutated = { prev, updated ->
                         undoManager.record(prev)
                         canUndo = undoManager.canUndo
+                        canRedo = undoManager.canRedo
                         currentContent = updated
                         contentVersion++
                         saveAndPropagate(updated)
                     },
-                    onSelectionChanged = {},
-                    onRequestTextInput = { _, _, _ -> },
+                    onSelectionChanged = { activeSelection = it },
+                    onRequestTextInput = { px, py, existing ->
+                        textEditRequest = Triple(px, py, existing)
+                    },
                     onZoomChanged = {},
                     onTwoFingerUndo = {
                         undoManager.undo(currentContent)?.let { prev ->
                             currentContent = prev
                             contentVersion++
+                            selectedImageId = null
+                            selectedBlockId = null
+                            activeSelection = SelectionSet()
                             canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
                             saveAndPropagate(prev)
                         }
                     },
@@ -718,11 +943,28 @@ fun SecondaryNotePane(
                         undoManager.redo(currentContent)?.let { next ->
                             currentContent = next
                             contentVersion++
+                            selectedImageId = null
+                            selectedBlockId = null
+                            activeSelection = SelectionSet()
                             canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
                             saveAndPropagate(next)
                         }
                     },
-                    onBlockSelected = { selectedBlockId = it },
+                    onBlockSelected = {
+                        selectedBlockId = it
+                        if (it != null) {
+                            selectedImageId = null
+                            activeSelection = SelectionSet()
+                        }
+                    },
+                    onImageSelected = {
+                        selectedImageId = it
+                        if (it != null) {
+                            selectedBlockId = null
+                            activeSelection = SelectionSet()
+                        }
+                    },
                     onRequestEditBlock = { editingBlock = it },
                     onToggleBlockTab = { blkId, tabIdx ->
                         val prev = currentContent
@@ -769,6 +1011,160 @@ fun SecondaryNotePane(
                     onCaptureDragEnd = onCaptureDragEnd,
                     onCaptureDragCancel = onCaptureDragCancel
                 )
+
+                // Active Tool Settings Popover inside secondary pane
+                openPopoverTool?.let { popTool ->
+                    ToolSettingsPopover(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 8.dp),
+                        tool = popTool,
+                        config = toolConfig,
+                        onDismiss = { openPopoverTool = null },
+                        onSelectTool = { selectSecondaryTool(it) },
+                        onSetColor = { toolConfig = toolConfig.copy(colorArgb = it) },
+                        onSetWidth = { toolConfig = toolConfig.copy(strokeWidth = it) },
+                        onSetOpacity = { toolConfig = toolConfig.copy(opacity = it) },
+                        onSetPressure = { toolConfig = toolConfig.copy(pressureSensitivity = it) },
+                        onSetSmoothing = { toolConfig = toolConfig.copy(smoothing = it) },
+                        onSetAutoSnap = { toolConfig = toolConfig.copy(autoShapeSnapEnabled = it) },
+                        onSetEraserMode = { toolConfig = toolConfig.copy(eraserMode = it) },
+                        onSetEraserRadius = { toolConfig = toolConfig.copy(eraserRadius = it) },
+                        onSetHighlighterOnly = { toolConfig = toolConfig.copy(eraseHighlighterOnly = it) },
+                        onClearPage = {
+                            if (!currentContent.isEmpty) {
+                                applySecondaryMutation(PageContent())
+                            }
+                            openPopoverTool = null
+                        },
+                        onSetShapeType = { toolConfig = toolConfig.copy(shapeType = it) },
+                        onSetShapeFill = { toolConfig = toolConfig.copy(shapeFillEnabled = it) },
+                        onSetShapeDashed = { toolConfig = toolConfig.copy(shapeDashed = it) }
+                    )
+                }
+
+                // Selected Image action pill inside secondary pane
+                val selImg = selectedImageId?.let { id -> currentContent.images.firstOrNull { it.id == id } }
+                if (selImg != null && secondaryCapturedRegion == null && activeSelection.isEmpty) {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    container.clipboard.value = AppClipboardItem.CapturedImage(
+                                        fileName = selImg.fileName,
+                                        widthPt = selImg.width,
+                                        heightPt = selImg.height
+                                    )
+                                }
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Copy", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = {
+                                    val page = pages.getOrNull(pageIndex) ?: return@TextButton
+                                    scope.launch {
+                                        val cloned = repo.cloneImageFile(selImg.fileName) ?: return@launch
+                                        val copy = selImg.copy(
+                                            id = UUID.randomUUID().toString(),
+                                            fileName = cloned,
+                                            x = (selImg.x + 28f).coerceIn(0f, (page.widthPt - selImg.width).coerceAtLeast(0f)),
+                                            y = (selImg.y + 28f).coerceIn(0f, (page.heightPt - selImg.height).coerceAtLeast(0f))
+                                        )
+                                        selectedImageId = copy.id
+                                        applySecondaryMutation(currentContent.copy(images = currentContent.images + copy))
+                                    }
+                                }
+                            ) {
+                                Text("Dup", style = MaterialTheme.typography.labelSmall)
+                            }
+                            IconButton(
+                                onClick = {
+                                    selectedImageId = null
+                                    applySecondaryMutation(
+                                        currentContent.copy(images = currentContent.images.filterNot { it.id == selImg.id })
+                                    )
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete image", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp))
+                            }
+                            IconButton(
+                                onClick = { selectedImageId = null },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Done", modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                } else if (!activeSelection.isEmpty && secondaryCapturedRegion == null) {
+                    Surface(
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 6.dp,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                "${activeSelection.totalCount} sel",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.padding(end = 4.dp)
+                            )
+                            InkColorPalette.quickColors.take(3).forEach { c ->
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(c.toInt()))
+                                        .clickable {
+                                            applySecondaryMutation(
+                                                LassoGeometry.transformSelection(currentContent, activeSelection, recolorArgb = c)
+                                            )
+                                        }
+                                )
+                            }
+                            IconButton(
+                                onClick = {
+                                    container.clipboard.value = AppClipboardItem.Selection(
+                                        LassoGeometry.extractClipboard(currentContent, activeSelection)
+                                    )
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(15.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    val updated = LassoGeometry.deleteSelection(currentContent, activeSelection)
+                                    activeSelection = SelectionSet()
+                                    applySecondaryMutation(updated)
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
 
                 // Compact action pill when a region is captured inside the secondary pane
                 secondaryCapturedRegion?.let { cap ->
@@ -952,6 +1348,83 @@ fun SecondaryNotePane(
                 }
             }
         }
+    }
+
+    if (showInsertBlockDialog) {
+        InsertBlockAndTemplateDialog(
+            onDismiss = { showInsertBlockDialog = false },
+            onInsertBlock = { type, color, cols ->
+                val yOffset = (90f + currentContent.blocks.size * 52f).coerceAtMost(1120f)
+                val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = cols)
+                selectedBlockId = created.id
+                selectedImageId = null
+                toolConfig = toolConfig.copy(toolType = ToolType.BLOCK)
+                applySecondaryMutation(currentContent.copy(blocks = currentContent.blocks + created))
+            },
+            onApplyTemplateToCurrentPage = { tpl ->
+                val page = pages.getOrNull(pageIndex) ?: return@InsertBlockAndTemplateDialog
+                val tplContent = NotionTemplates.createTemplateContent(tpl)
+                applySecondaryMutation(currentContent.copy(blocks = tplContent.blocks))
+                scope.launch {
+                    val paperTpl = runCatching { PaperTemplate.valueOf(page.template) }.getOrDefault(PaperTemplate.BLANK)
+                    repo.updatePageStyle(notebookId, page.id, if (paperTpl == PaperTemplate.RULED) PaperTemplate.BLANK else paperTpl, tpl.paperColorHex)
+                }
+                selectedBlockId = null
+                toolConfig = toolConfig.copy(toolType = ToolType.BLOCK)
+            },
+            onNewPageFromTemplate = { tpl ->
+                scope.launch {
+                    val created = repo.addPage(notebookId, pageIndex, PaperTemplate.BLANK, tpl.paperColorHex)
+                    val content = NotionTemplates.createTemplateContent(tpl)
+                    repo.savePageContent(notebookId, created.id, content)
+                    val updatedList = snapshotFlow { pages }.first { list -> list.any { it.id == created.id } }
+                    switchPage(updatedList.indexOfFirst { it.id == created.id }, content)
+                    toolConfig = toolConfig.copy(toolType = ToolType.BLOCK)
+                }
+            }
+        )
+    }
+
+    textEditRequest?.let { (tx, ty, existing) ->
+        TextBoxEditorDialog(
+            existing = existing,
+            defaultColorArgb = toolConfig.colorArgb,
+            onDismiss = { textEditRequest = null },
+            onConfirm = { text, fontSize, colorArgb, bgArgb, bold, italic ->
+                val trimmed = text.trim()
+                val updatedList = if (existing != null) {
+                    if (trimmed.isEmpty()) currentContent.textBoxes.filterNot { it.id == existing.id }
+                    else currentContent.textBoxes.map { tb ->
+                        if (tb.id == existing.id) {
+                            tb.copy(
+                                text = trimmed,
+                                fontSizeSp = fontSize,
+                                colorArgb = colorArgb,
+                                backgroundColorArgb = bgArgb,
+                                isBold = bold,
+                                isItalic = italic
+                            )
+                        } else tb
+                    }
+                } else {
+                    if (trimmed.isEmpty()) currentContent.textBoxes
+                    else currentContent.textBoxes + CanvasTextBox(
+                        id = UUID.randomUUID().toString(),
+                        x = tx.coerceIn(20f, 920f),
+                        y = ty.coerceIn(20f, 1500f),
+                        width = 460f,
+                        text = trimmed,
+                        fontSizeSp = fontSize,
+                        colorArgb = colorArgb,
+                        backgroundColorArgb = bgArgb,
+                        isBold = bold,
+                        isItalic = italic
+                    )
+                }
+                applySecondaryMutation(currentContent.copy(textBoxes = updatedList))
+                textEditRequest = null
+            }
+        )
     }
 
     editingBlock?.let { blk ->
