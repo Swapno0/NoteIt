@@ -1,9 +1,15 @@
 package com.noteit.app
 
 import com.noteit.app.ink.LassoGeometry
+import com.noteit.app.ink.SelectionSet
+import com.noteit.app.model.BlockType
+import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
+import com.noteit.app.model.CanvasShape
+import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
+import com.noteit.app.model.ShapeType
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import org.junit.Assert.assertEquals
@@ -154,5 +160,91 @@ class LassoGeometryTest {
         // Shrink clamps to minSide without collapsing
         val tiny = LassoGeometry.resizeImageFromCorner(img, corner = 3, pointerX = 205f, pointerY = 305f, pageWidth = 1200f, pageHeight = 1600f)
         assertTrue(tiny.width >= 48f && tiny.height >= 48f)
+    }
+
+    @Test
+    fun findSelectedIdsSelectsLargeImageByCorner() {
+        val largeImg = CanvasImage(
+            id = "img-large",
+            fileName = "big.png",
+            x = 100f,
+            y = 100f,
+            width = 600f,
+            height = 400f
+        )
+        val content = PageContent(images = listOf(largeImg))
+        // Lasso only wraps the top-left corner (100, 100), not center (400, 300)
+        val cornerLasso = listOf(60f to 60f, 160f to 60f, 160f to 160f, 60f to 160f)
+        val sel = LassoGeometry.findSelectedIds(content, cornerLasso)
+        assertEquals(setOf("img-large"), sel.imageIds)
+    }
+
+    @Test
+    fun crossPageExtractDeleteAndPasteMovesAllElementTypes() {
+        val stroke = InkStroke(
+            id = "st-1",
+            toolType = ToolType.FOUNTAIN,
+            colorArgb = 0xFF000000,
+            strokeWidth = 3f,
+            points = listOf(StrokePoint(10f, 20f), StrokePoint(30f, 40f))
+        )
+        val shape = CanvasShape(
+            id = "sh-1",
+            shapeType = ShapeType.RECTANGLE,
+            startX = 10f,
+            startY = 20f,
+            endX = 80f,
+            endY = 90f,
+            strokeColorArgb = 0xFF000000,
+            strokeWidth = 2f
+        )
+        val text = CanvasTextBox(id = "tx-1", text = "Hello", x = 25f, y = 35f, width = 120f)
+        val image = CanvasImage(id = "im-1", fileName = "pic.png", x = 40f, y = 50f, width = 100f, height = 80f)
+        val block = CanvasBlock(
+            id = "bl-1",
+            blockType = BlockType.CALLOUT,
+            title = "Note",
+            body = "Body",
+            x = 55f,
+            y = 65f,
+            width = 260f,
+            height = 120f
+        )
+        val source = PageContent(
+            strokes = listOf(stroke),
+            shapes = listOf(shape),
+            textBoxes = listOf(text),
+            images = listOf(image),
+            blocks = listOf(block)
+        )
+        val sel = SelectionSet(
+            strokeIds = setOf("st-1"),
+            shapeIds = setOf("sh-1"),
+            textBoxIds = setOf("tx-1"),
+            imageIds = setOf("im-1"),
+            blockIds = setOf("bl-1")
+        )
+
+        val extracted = LassoGeometry.extractClipboard(source, sel)
+        val afterDelete = LassoGeometry.deleteSelection(source, sel)
+        assertTrue(afterDelete.isEmpty)
+
+        val (target, newSel) = LassoGeometry.pasteClipboard(PageContent(), extracted, offsetX = 100f, offsetY = 200f)
+        assertEquals(1, target.strokes.size)
+        assertEquals(1, target.shapes.size)
+        assertEquals(1, target.textBoxes.size)
+        assertEquals(1, target.images.size)
+        assertEquals(1, target.blocks.size)
+        assertEquals(5, newSel.totalCount)
+        assertEquals(110f, target.strokes.first().points.first().x, 0.01f)
+        assertEquals(220f, target.strokes.first().points.first().y, 0.01f)
+        assertEquals(110f, target.shapes.first().startX, 0.01f)
+        assertEquals(220f, target.shapes.first().startY, 0.01f)
+        assertEquals(125f, target.textBoxes.first().x, 0.01f)
+        assertEquals(235f, target.textBoxes.first().y, 0.01f)
+        assertEquals(140f, target.images.first().x, 0.01f)
+        assertEquals(250f, target.images.first().y, 0.01f)
+        assertEquals(155f, target.blocks.first().x, 0.01f)
+        assertEquals(265f, target.blocks.first().y, 0.01f)
     }
 }

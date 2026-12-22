@@ -432,6 +432,16 @@ data class EditorTabsState(
     fun pageIndexFor(notebookId: String): Int {
         return tabs.firstOrNull { it.notebookId == notebookId }?.lastPageIndex ?: 0
     }
+
+    fun reorderTab(fromIndex: Int, toIndex: Int): EditorTabsState {
+        if (fromIndex == toIndex || fromIndex !in tabs.indices || toIndex !in tabs.indices) {
+            return this
+        }
+        val reordered = tabs.toMutableList().apply {
+            add(toIndex, removeAt(fromIndex))
+        }
+        return copy(tabs = reordered)
+    }
 }
 
 sealed interface AppClipboardItem {

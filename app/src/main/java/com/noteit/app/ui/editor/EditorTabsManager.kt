@@ -75,6 +75,10 @@ class EditorTabsManager(
         return next.activeNotebookId
     }
 
+    fun reorderTab(fromIndex: Int, toIndex: Int) {
+        updateAndPersist { it.reorderTab(fromIndex, toIndex) }
+    }
+
     fun pageIndexFor(notebookId: String): Int {
         return _state.value.pageIndexFor(notebookId)
     }

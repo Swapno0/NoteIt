@@ -117,7 +117,13 @@ object LassoGeometry {
         val selectedImages = content.images.filter { img ->
             val cx = img.x + img.width * 0.5f
             val cy = img.y + img.height * 0.5f
-            isPointInPolygon(cx, cy, polygon)
+            val right = img.x + img.width
+            val bottom = img.y + img.height
+            isPointInPolygon(cx, cy, polygon) ||
+                isPointInPolygon(img.x, img.y, polygon) ||
+                isPointInPolygon(right, img.y, polygon) ||
+                isPointInPolygon(img.x, bottom, polygon) ||
+                isPointInPolygon(right, bottom, polygon)
         }.map { it.id }.toSet()
 
         val selectedBlocks = content.blocks.filter { b ->

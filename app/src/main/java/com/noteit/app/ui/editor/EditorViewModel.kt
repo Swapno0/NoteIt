@@ -1215,15 +1215,169 @@ class EditorViewModel(
             container.driveSyncManager.markEditedInEditor()
 
             val targetUm = undoManager(targetPage.id)
+            container.tabsManager.updatePageIndex(notebookId, targetIndex)
             _state.value = _state.value.copy(
                 currentPageIndex = targetIndex,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
                 activeSelection = newSel,
                 selectedBlockId = null,
+                selectedImageId = null,
                 canUndo = targetUm.canUndo,
                 canRedo = targetUm.canRedo,
                 statusMessage = "Moved ${selection.totalCount} item(s) to page ${targetIndex + 1}"
+            )
+        }
+    }
+
+    /**
+     * Moves a Notion block from [sourceIndex] onto [targetIndex] at ([targetX], [targetY]),
+     * updating undo stacks, cache, tab page index, and persisting both pages off the main thread.
+     */
+    fun moveBlockToPage(
+        sourceIndex: Int,
+        targetIndex: Int,
+        blockId: String,
+        targetX: Float,
+        targetY: Float
+    ) {
+        if (sourceIndex == targetIndex) return
+        val pages = _state.value.pages
+        val sourcePage = pages.getOrNull(sourceIndex) ?: return
+        val targetPage = pages.getOrNull(targetIndex) ?: return
+
+        viewModelScope.launch {
+            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                pageContentCache.put(sourcePage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val block = sourceBefore.blocks.firstOrNull { it.id == blockId } ?: return@launch
+            val sourceAfter = sourceBefore.copy(blocks = sourceBefore.blocks.filterNot { it.id == blockId })
+
+            val targetBefore = pageContentCache.get(targetPage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                pageContentCache.put(targetPage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val movedBlock = block.copy(x = targetX, y = targetY)
+            val targetAfter = targetBefore.copy(
+                blocks = targetBefore.blocks.filterNot { it.id == blockId } + movedBlock
+            )
+
+            undoManager(sourcePage.id).record(sourceBefore)
+            undoManager(targetPage.id).record(targetBefore)
+            pageContentCache.put(sourcePage.id, sourceAfter)
+            pageContentCache.put(targetPage.id, targetAfter)
+            dirtyPageIds.remove(sourcePage.id)
+            dirtyPageIds.remove(targetPage.id)
+
+            repo.savePageContentDetached(
+                notebookId,
+                sourcePage.id,
+                sourceAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(sourcePage.id, computeContentFingerprint(stored)) }
+            )
+            repo.savePageContentDetached(
+                notebookId,
+                targetPage.id,
+                targetAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(targetPage.id, computeContentFingerprint(stored)) }
+            )
+            container.driveSyncManager.markEditedInEditor()
+            container.tabsManager.updatePageIndex(notebookId, targetIndex)
+
+            val targetUm = undoManager(targetPage.id)
+            _state.value = _state.value.copy(
+                currentPageIndex = targetIndex,
+                currentContent = targetAfter,
+                contentVersion = ++versionCounter,
+                activeSelection = SelectionSet(),
+                selectedBlockId = movedBlock.id,
+                selectedImageId = null,
+                canUndo = targetUm.canUndo,
+                canRedo = targetUm.canRedo,
+                statusMessage = "Moved block to page ${targetIndex + 1}"
+            )
+        }
+    }
+
+    /**
+     * Moves an image from [sourceIndex] onto [targetIndex] at ([targetX], [targetY]),
+     * updating undo stacks, cache, tab page index, and persisting both pages off the main thread.
+     */
+    fun moveImageToPage(
+        sourceIndex: Int,
+        targetIndex: Int,
+        imageId: String,
+        targetX: Float,
+        targetY: Float
+    ) {
+        if (sourceIndex == targetIndex) return
+        val pages = _state.value.pages
+        val sourcePage = pages.getOrNull(sourceIndex) ?: return
+        val targetPage = pages.getOrNull(targetIndex) ?: return
+
+        viewModelScope.launch {
+            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                pageContentCache.put(sourcePage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val image = sourceBefore.images.firstOrNull { it.id == imageId } ?: return@launch
+            val sourceAfter = sourceBefore.copy(images = sourceBefore.images.filterNot { it.id == imageId })
+
+            val targetBefore = pageContentCache.get(targetPage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                pageContentCache.put(targetPage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val movedImage = image.copy(x = targetX, y = targetY)
+            val targetAfter = targetBefore.copy(
+                images = targetBefore.images.filterNot { it.id == imageId } + movedImage
+            )
+
+            undoManager(sourcePage.id).record(sourceBefore)
+            undoManager(targetPage.id).record(targetBefore)
+            pageContentCache.put(sourcePage.id, sourceAfter)
+            pageContentCache.put(targetPage.id, targetAfter)
+            dirtyPageIds.remove(sourcePage.id)
+            dirtyPageIds.remove(targetPage.id)
+
+            repo.savePageContentDetached(
+                notebookId,
+                sourcePage.id,
+                sourceAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(sourcePage.id, computeContentFingerprint(stored)) }
+            )
+            repo.savePageContentDetached(
+                notebookId,
+                targetPage.id,
+                targetAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(targetPage.id, computeContentFingerprint(stored)) }
+            )
+            container.driveSyncManager.markEditedInEditor()
+            container.tabsManager.updatePageIndex(notebookId, targetIndex)
+
+            val targetUm = undoManager(targetPage.id)
+            _state.value = _state.value.copy(
+                currentPageIndex = targetIndex,
+                currentContent = targetAfter,
+                contentVersion = ++versionCounter,
+                activeSelection = SelectionSet(),
+                selectedBlockId = null,
+                selectedImageId = movedImage.id,
+                canUndo = targetUm.canUndo,
+                canRedo = targetUm.canRedo,
+                statusMessage = "Moved image to page ${targetIndex + 1}"
             )
         }
     }

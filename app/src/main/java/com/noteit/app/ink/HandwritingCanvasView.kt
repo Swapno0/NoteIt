@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.VelocityTracker
@@ -350,9 +351,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var isResizingBlock = false
     private var blockGestureStartX = 0f
     private var blockGestureStartY = 0f
+    private var blockGestureStartScreenX = 0f
+    private var blockGestureStartScreenY = 0f
     private var blockGestureMoved = false
     private var blockGestureDownTarget: CanvasBlock? = null
     private var blockWasSelectedOnDown = false
+    private var blockLongPressPending = false
+    private var blockHandedOffToScroll = false
+    private var floatingBlock: CanvasBlock? = null
+    private var floatingBlockContent: PageContent? = null
+    private var blockStartBounds: BoundingBox? = null
+    private var blockDragDx = 0f
+    private var blockDragDy = 0f
     private var fingerControllingBlock = false
 
     // Direct image selection, drag, and 4-corner aspect-ratio resize state
@@ -363,8 +373,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var imageGestureStartX = 0f
     private var imageGestureStartY = 0f
     private var imageGestureMoved = false
+    private var floatingImage: CanvasImage? = null
+    private var floatingImageContent: PageContent? = null
+    private var imageStartBounds: BoundingBox? = null
+    private var imageDragDx = 0f
+    private var imageDragDy = 0f
     private var fingerControllingImage = false
     private var stylusControllingImage = false
+    private var edgeAutoScrollRunning = false
 
     // Region Capture (crop-to-image) state
     private var captureStart: Pair<Float, Float>? = null
@@ -492,6 +508,49 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var snappedPreviewShape: CanvasShape? = null
     private var lastSnapCheckX = 0f
     private var lastSnapCheckY = 0f
+    private val blockLongPressTimeoutMs: Long
+        get() = ViewConfiguration.getLongPressTimeout().toLong().coerceIn(320L, 420L)
+    private val blockLongPressRunnable = Runnable {
+        if (!blockLongPressPending || isResizingBlock || blockHandedOffToScroll) return@Runnable
+        val targetId = blockGestureDownTarget?.id ?: return@Runnable
+        val target = pageContent.blocks.firstOrNull { it.id == targetId } ?: return@Runnable
+        blockLongPressPending = false
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        if (selectedBlockId != target.id) {
+            selectedBlockId = target.id
+            onBlockSelected?.invoke(target.id)
+        }
+        if (selectedImageId != null) {
+            selectedImageId = null
+            onImageSelected?.invoke(null)
+        }
+        pendingEraseSnapshot = pageContent
+        floatingBlock = target
+        floatingBlockContent = PageContent(blocks = listOf(target))
+        val effH = LassoGeometry.effectiveBlockHeight(target)
+        blockStartBounds = BoundingBox(target.x, target.y, target.x + target.width, target.y + effH)
+        blockDragDx = 0f
+        blockDragDy = 0f
+        isDraggingBlock = true
+        blockGestureMoved = true
+        pageContent = pageContent.copy(blocks = pageContent.blocks.filterNot { it.id == target.id })
+        cacheDirty = true
+        invalidate()
+    }
+    private val edgeAutoScrollRunnable = object : Runnable {
+        override fun run() {
+            if (!edgeAutoScrollRunning) return
+            if (!(isDraggingSelection || isDraggingBlock || isDraggingImage)) {
+                edgeAutoScrollRunning = false
+                return
+            }
+            if (applyEdgeAutoScrollStep()) {
+                postOnAnimation(this)
+            } else {
+                edgeAutoScrollRunning = false
+            }
+        }
+    }
     private val snapRunnable = Runnable {
         val tool = latchedGestureTool ?: toolConfig.toolType
         if (toolConfig.autoShapeSnapEnabled && tool.isInkPen && activePoints.size >= 6) {
@@ -534,6 +593,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
     var onPullAddPage: ((template: PaperTemplate, paperColorHex: String) -> Unit)? = null
     var onMoveSelectionToPage: ((sourcePageIndex: Int, targetPageIndex: Int, selection: SelectionSet, dx: Float, dy: Float) -> Unit)? = null
+    var onMoveBlockToPage: ((sourcePageIndex: Int, targetPageIndex: Int, blockId: String, targetX: Float, targetY: Float) -> Unit)? = null
+    var onMoveImageToPage: ((sourcePageIndex: Int, targetPageIndex: Int, imageId: String, targetX: Float, targetY: Float) -> Unit)? = null
     var onCapturedRegionChanged: ((CapturedRegion?) -> Unit)? = null
     var onCaptureDragStart: ((region: CapturedRegion, windowX: Float, windowY: Float) -> Unit)? = null
     var onCaptureDragMove: ((windowX: Float, windowY: Float) -> Unit)? = null
@@ -1529,6 +1590,56 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.restore()
         }
 
+        // Unclipped floating Notion block drag overlay so blocks glide smoothly across pages.
+        val floatingBlkContent = floatingBlockContent
+        val floatingBlkBounds = blockStartBounds
+        if (isDraggingBlock && floatingBlkContent != null && floatingBlkBounds != null) {
+            canvas.save()
+            canvas.concat(drawMatrix)
+            canvas.translate(blockDragDx, blockDragDy)
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = canvas,
+                content = floatingBlkContent,
+                imageDir = imageDir,
+                isDarkPaper = isDarkPaper,
+                strokeToScreenMatrix = renderNodeScaleMatrix,
+                viewportBounds = null
+            )
+            val rect = RectF(
+                floatingBlkBounds.left,
+                floatingBlkBounds.top,
+                floatingBlkBounds.right,
+                floatingBlkBounds.bottom
+            )
+            canvas.drawRoundRect(rect, 12f, 12f, selectionBoxPaint)
+            canvas.restore()
+        }
+
+        // Unclipped floating image drag overlay so images glide smoothly across pages.
+        val floatingImgContent = floatingImageContent
+        val floatingImgBounds = imageStartBounds
+        if (isDraggingImage && floatingImgContent != null && floatingImgBounds != null) {
+            canvas.save()
+            canvas.concat(drawMatrix)
+            canvas.translate(imageDragDx, imageDragDy)
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = canvas,
+                content = floatingImgContent,
+                imageDir = imageDir,
+                isDarkPaper = isDarkPaper,
+                strokeToScreenMatrix = renderNodeScaleMatrix,
+                viewportBounds = null
+            )
+            val rect = RectF(
+                floatingImgBounds.left,
+                floatingImgBounds.top,
+                floatingImgBounds.right,
+                floatingImgBounds.bottom
+            )
+            canvas.drawRoundRect(rect, 8f, 8f, selectionBoxPaint)
+            canvas.restore()
+        }
+
         canvas.restore()
 
         // Lightweight S Pen hover cursor ring in screen space (follows across all pages, fades with AXIS_DISTANCE)
@@ -1753,12 +1864,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 isFingerSwipingPage = false
                 val onPage = focusAt(event.getX(stylusIndex), event.getY(stylusIndex))
                 if (!onPage && toolConfig.toolType != ToolType.HAND) return true
-                if (fingerControllingBlock) {
-                    fingerControllingBlock = false
-                    isDraggingBlock = false
-                    isResizingBlock = false
-                    blockGestureDownTarget = null
-                    pendingEraseSnapshot = null
+                if (fingerControllingBlock || fingerControllingImage) {
+                    cancelFloatingBlockAndImageDrags()
                 }
                 if (fingerDraggingCapturedRegion) {
                     fingerDraggingCapturedRegion = false
@@ -1767,13 +1874,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         parent?.requestDisallowInterceptTouchEvent(false)
                         onCaptureDragCancel?.invoke()
                     }
-                }
-                if (fingerControllingImage) {
-                    fingerControllingImage = false
-                    isDraggingImage = false
-                    imageResizeCorner = -1
-                    imageGestureTarget = null
-                    pendingEraseSnapshot = null
                 }
                 isMultiTouchGesture = false
                 livePointerId = stylusPointerId
@@ -1801,7 +1901,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
 
             if (stylusPointerId == livePointerId || stylusAction == MotionEvent.ACTION_DOWN) {
-                val (px, py) = screenToPage(event.getX(stylusIndex), event.getY(stylusIndex))
+                currentPointerScreenX = event.getX(stylusIndex)
+                currentPointerScreenY = event.getY(stylusIndex)
+                val (px, py) = screenToPage(currentPointerScreenX, currentPointerScreenY)
                 if (stylusControllingImage) {
                     handleImageInteraction(stylusAction, px, py)
                     if (stylusAction == MotionEvent.ACTION_UP || stylusAction == MotionEvent.ACTION_CANCEL) {
@@ -1861,6 +1963,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             if (!navigate && !onPage) return true
         }
         if (navigate) {
+            currentPointerScreenX = event.x
+            currentPointerScreenY = event.y
             val (px, py) = screenToPage(event.x, event.y)
             if (action == MotionEvent.ACTION_DOWN) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
@@ -1868,8 +1972,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 fingerControllingImage = !fingerControllingBlock && !fingerDraggingCapturedRegion && isPointOnSelectedImageOrHandle(px, py)
             }
             if (fingerControllingBlock) {
-                // Allow moving, resizing, and tapping Notion blocks with finger even in STYLUS_ONLY mode!
-                handleBlockTool(action, px, py)
+                // Tap interacts immediately, drag scrolls page, long-press + drag moves block (including across pages)!
+                handleBlockTool(event, action, px, py, fromFingerNavigate = true)
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     fingerControllingBlock = false
                 }
@@ -1940,7 +2044,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             ToolType.CAPTURE -> handleCaptureTool(event, pointerIndex, action, px, py)
             ToolType.SHAPE -> handleShapeTool(action, px, py)
             ToolType.TEXT -> handleTextTool(action, px, py)
-            ToolType.BLOCK -> handleBlockTool(action, px, py)
+            ToolType.BLOCK -> handleBlockTool(event, action, px, py, fromFingerNavigate = false)
             ToolType.LASER -> handleLaserTool(action, px, py)
         }
     }
@@ -2106,16 +2210,179 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun handleBlockTool(action: Int, px: Float, py: Float) {
+    private data class CrossPageDropTarget(
+        val pageIndex: Int,
+        val sheet: PagePreviewData,
+        val bounds: RectF
+    )
+
+    private fun resolveCrossPageDrop(
+        startBounds: BoundingBox,
+        dragDx: Float,
+        dragDy: Float
+    ): CrossPageDropTarget? {
+        updateMatrices()
+        val dropPt = floatArrayOf(startBounds.centerX + dragDx, startBounds.centerY + dragDy)
+        drawMatrix.mapPoints(dropPt)
+        val currentRect = RectF(0f, 0f, pageWidth, pageHeight)
+        drawMatrix.mapRect(currentRect)
+        if (currentRect.contains(dropPt[0], dropPt[1])) return null
+
+        var exactHit: CrossPageDropTarget? = null
+        var nearHit: CrossPageDropTarget? = null
+        var nearDistSq = Float.MAX_VALUE
+        val padX = if (horizontal) gap * 1.6f else gap
+        val padY = if (horizontal) gap else gap * 1.6f
+
+        visitNeighbors { idx, sheet, bounds ->
+            if (exactHit != null) return@visitNeighbors
+            if (bounds.contains(dropPt[0], dropPt[1])) {
+                exactHit = CrossPageDropTarget(idx, sheet, RectF(bounds))
+            } else if (
+                dropPt[0] in (bounds.left - padX)..(bounds.right + padX) &&
+                dropPt[1] in (bounds.top - padY)..(bounds.bottom + padY)
+            ) {
+                val dx = dropPt[0] - bounds.centerX()
+                val dy = dropPt[1] - bounds.centerY()
+                val dSq = dx * dx + dy * dy
+                if (dSq < nearDistSq) {
+                    nearDistSq = dSq
+                    nearHit = CrossPageDropTarget(idx, sheet, RectF(bounds))
+                }
+            }
+        }
+        return exactHit ?: nearHit
+    }
+
+    private fun applyEdgeAutoScrollStep(): Boolean {
+        val edgeZone = 56f * resources.displayMetrics.density
+        val scrollStep = 14f * resources.displayMetrics.density
+        val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.01f)
+        val edgeDx = when {
+            horizontal && currentPointerScreenX > width - edgeZone -> -scrollStep
+            horizontal && currentPointerScreenX < edgeZone -> scrollStep
+            else -> 0f
+        }
+        val edgeDy = when {
+            !horizontal && currentPointerScreenY > height - edgeZone -> -scrollStep
+            !horizontal && currentPointerScreenY < edgeZone -> scrollStep
+            else -> 0f
+        }
+        if (edgeDx == 0f && edgeDy == 0f) return false
+
+        val prevPanX = panX
+        val prevPanY = panY
+        moveViewport(edgeDx, edgeDy, allowEndOverscroll = false, allowFocusSwitch = false)
+        val appliedDx = panX - prevPanX
+        val appliedDy = panY - prevPanY
+        if (appliedDx == 0f && appliedDy == 0f) return false
+
+        val deltaPageX = appliedDx / totalScale
+        val deltaPageY = appliedDy / totalScale
+        when {
+            isDraggingSelection -> {
+                lassoDragDx -= deltaPageX
+                lassoDragDy -= deltaPageY
+            }
+            isDraggingBlock -> {
+                blockDragDx -= deltaPageX
+                blockDragDy -= deltaPageY
+            }
+            isDraggingImage -> {
+                imageDragDx -= deltaPageX
+                imageDragDy -= deltaPageY
+            }
+        }
+        lastDragPageX -= deltaPageX
+        lastDragPageY -= deltaPageY
+        invalidate()
+        return true
+    }
+
+    private fun startEdgeAutoScrollIfNeeded() {
+        val edgeZone = 56f * resources.displayMetrics.density
+        val nearEdge = if (horizontal) {
+            currentPointerScreenX > width - edgeZone || currentPointerScreenX < edgeZone
+        } else {
+            currentPointerScreenY > height - edgeZone || currentPointerScreenY < edgeZone
+        }
+        if (nearEdge && (isDraggingSelection || isDraggingBlock || isDraggingImage)) {
+            if (!edgeAutoScrollRunning) {
+                edgeAutoScrollRunning = true
+                postOnAnimation(edgeAutoScrollRunnable)
+            }
+        } else {
+            stopEdgeAutoScroll()
+        }
+    }
+
+    private fun stopEdgeAutoScroll() {
+        edgeAutoScrollRunning = false
+        removeCallbacks(edgeAutoScrollRunnable)
+    }
+
+    private fun cancelFloatingBlockAndImageDrags() {
+        snapHandler.removeCallbacks(blockLongPressRunnable)
+        stopEdgeAutoScroll()
+        blockLongPressPending = false
+        blockHandedOffToScroll = false
+        val restorePrev = (floatingBlock != null || floatingImage != null || isResizingBlock || imageResizeCorner >= 0)
+        fingerControllingBlock = false
+        isDraggingBlock = false
+        isResizingBlock = false
+        blockGestureDownTarget = null
+        floatingBlock = null
+        floatingBlockContent = null
+        blockStartBounds = null
+        blockDragDx = 0f
+        blockDragDy = 0f
+
+        fingerControllingImage = false
+        stylusControllingImage = false
+        isDraggingImage = false
+        imageResizeCorner = -1
+        imageGestureTarget = null
+        floatingImage = null
+        floatingImageContent = null
+        imageStartBounds = null
+        imageDragDx = 0f
+        imageDragDy = 0f
+
+        if (restorePrev) {
+            pendingEraseSnapshot?.let { orig ->
+                pageContent = orig
+                cacheDirty = true
+            }
+            pendingEraseSnapshot = null
+        }
+    }
+
+    private fun handleBlockTool(
+        event: MotionEvent,
+        action: Int,
+        px: Float,
+        py: Float,
+        fromFingerNavigate: Boolean
+    ) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
+                snapHandler.removeCallbacks(blockLongPressRunnable)
                 blockGestureStartX = px
                 blockGestureStartY = py
+                blockGestureStartScreenX = currentPointerScreenX
+                blockGestureStartScreenY = currentPointerScreenY
                 lastDragPageX = px
                 lastDragPageY = py
                 blockGestureMoved = false
+                blockLongPressPending = false
+                blockHandedOffToScroll = false
                 isDraggingBlock = false
                 isResizingBlock = false
+                floatingBlock = null
+                floatingBlockContent = null
+                blockStartBounds = null
+                blockDragDx = 0f
+                blockDragDy = 0f
                 blockGestureDownTarget = null
 
                 val currentSel = selectedBlockId?.let { id -> pageContent.blocks.firstOrNull { it.id == id } }
@@ -2135,13 +2402,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 if (hit != null) {
                     blockWasSelectedOnDown = (selectedBlockId == hit.id)
                     blockGestureDownTarget = hit
-                    pendingEraseSnapshot = pageContent
-                    isDraggingBlock = true
-                    if (selectedBlockId != hit.id) {
-                        selectedBlockId = hit.id
-                        onBlockSelected?.invoke(hit.id)
-                    }
-                    invalidate()
+                    blockLongPressPending = true
+                    snapHandler.postDelayed(blockLongPressRunnable, blockLongPressTimeoutMs)
                 } else {
                     blockWasSelectedOnDown = false
                     if (selectedBlockId != null) {
@@ -2153,48 +2415,144 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val targetId = blockGestureDownTarget?.id ?: return
-                if (hypot(px - blockGestureStartX, py - blockGestureStartY) > 10f) {
-                    blockGestureMoved = true
+                if (blockHandedOffToScroll) {
+                    handleFingerNavigation(event, px, py)
+                    return
                 }
-                if (!blockGestureMoved) return
+                if (isResizingBlock) {
+                    val targetId = blockGestureDownTarget?.id ?: return
+                    if (hypot(px - blockGestureStartX, py - blockGestureStartY) > 10f) {
+                        blockGestureMoved = true
+                    }
+                    if (!blockGestureMoved) return
 
-                val dx = px - lastDragPageX
-                val dy = py - lastDragPageY
-                lastDragPageX = px
-                lastDragPageY = py
+                    val dx = px - lastDragPageX
+                    val dy = py - lastDragPageY
+                    lastDragPageX = px
+                    lastDragPageY = py
 
-                val updatedBlocks = pageContent.blocks.map { b ->
-                    if (b.id != targetId) b
-                    else if (isResizingBlock) {
-                        b.copy(
+                    val updatedBlocks = pageContent.blocks.map { b ->
+                        if (b.id != targetId) b
+                        else b.copy(
                             width = (b.width + dx).coerceIn(180f, pageWidth - b.x - 10f),
                             height = (b.height + dy).coerceIn(68f, pageHeight - b.y - 10f)
                         )
-                    } else {
-                        b.copy(
-                            x = (b.x + dx).coerceIn(0f, (pageWidth - b.width).coerceAtLeast(0f)),
-                            y = (b.y + dy).coerceIn(0f, (pageHeight - LassoGeometry.effectiveBlockHeight(b)).coerceAtLeast(0f))
-                        )
                     }
+                    pageContent = pageContent.copy(blocks = updatedBlocks)
+                    cacheDirty = true
+                    invalidate()
+                    return
                 }
-                pageContent = pageContent.copy(blocks = updatedBlocks)
-                cacheDirty = true
-                invalidate()
+                if (blockLongPressPending) {
+                    val screenMoved = hypot(
+                        currentPointerScreenX - blockGestureStartScreenX,
+                        currentPointerScreenY - blockGestureStartScreenY
+                    )
+                    if (screenMoved > viewConfig.scaledTouchSlop) {
+                        snapHandler.removeCallbacks(blockLongPressRunnable)
+                        blockLongPressPending = false
+                        blockGestureMoved = true
+                        if (fromFingerNavigate) {
+                            blockHandedOffToScroll = true
+                            panFlingScroller.forceFinished(true)
+                            velocityTracker?.recycle()
+                            velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
+                            swipeStartX = event.x
+                            swipeStartY = event.y
+                            lastPanFocusX = event.x
+                            lastPanFocusY = event.y
+                            isFingerSwipingPage = true
+                            fingerMovedSignificantly = true
+                            endOverscrollPx = 0f
+                        }
+                    }
+                    return
+                }
+                if (isDraggingBlock) {
+                    val dx = px - lastDragPageX
+                    val dy = py - lastDragPageY
+                    lastDragPageX = px
+                    lastDragPageY = py
+                    blockDragDx += dx
+                    blockDragDy += dy
+                    startEdgeAutoScrollIfNeeded()
+                    invalidate()
+                }
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                snapHandler.removeCallbacks(blockLongPressRunnable)
+                blockLongPressPending = false
+                stopEdgeAutoScroll()
+
+                if (blockHandedOffToScroll) {
+                    blockHandedOffToScroll = false
+                    blockGestureDownTarget = null
+                    handleFingerNavigation(event, px, py)
+                    return
+                }
+
                 val target = blockGestureDownTarget
+                val floating = floatingBlock
+                val startBounds = blockStartBounds
+                val dragDx = blockDragDx
+                val dragDy = blockDragDy
                 val prev = pendingEraseSnapshot
+                val wasDragging = isDraggingBlock
+                val wasResizing = isResizingBlock
                 val wasMoved = blockGestureMoved
+
                 isDraggingBlock = false
                 isResizingBlock = false
+                floatingBlock = null
+                floatingBlockContent = null
+                blockStartBounds = null
+                blockDragDx = 0f
+                blockDragDy = 0f
                 pendingEraseSnapshot = null
                 blockGestureDownTarget = null
 
-                if (wasMoved && prev != null && prev != pageContent) {
+                if (action == MotionEvent.ACTION_CANCEL) {
+                    if (prev != null) {
+                        pageContent = prev
+                        cacheDirty = true
+                    }
+                    invalidate()
+                    return
+                }
+
+                if (wasDragging && floating != null && startBounds != null && prev != null) {
+                    val drop = resolveCrossPageDrop(startBounds, dragDx, dragDy)
+                    if (drop != null && onMoveBlockToPage != null) {
+                        val topLeftPt = floatArrayOf(startBounds.left + dragDx, startBounds.top + dragDy)
+                        drawMatrix.mapPoints(topLeftPt)
+                        val targetScale = (drop.bounds.width() / drop.sheet.widthPt).coerceAtLeast(0.01f)
+                        val targetX = ((topLeftPt[0] - drop.bounds.left) / targetScale)
+                            .coerceIn(8f, (drop.sheet.widthPt - floating.width).coerceAtLeast(8f))
+                        val targetY = ((topLeftPt[1] - drop.bounds.top) / targetScale)
+                            .coerceIn(8f, (drop.sheet.heightPt - startBounds.height).coerceAtLeast(8f))
+                        pageContent = prev.copy(blocks = prev.blocks.filterNot { it.id == floating.id })
+                        cacheDirty = true
+                        onMoveBlockToPage?.invoke(currentPageIndex, drop.pageIndex, floating.id, targetX, targetY)
+                    } else {
+                        val nx = (floating.x + dragDx).coerceIn(0f, (pageWidth - floating.width).coerceAtLeast(0f))
+                        val ny = (floating.y + dragDy).coerceIn(0f, (pageHeight - startBounds.height).coerceAtLeast(0f))
+                        val updated = prev.copy(
+                            blocks = prev.blocks.map { if (it.id == floating.id) it.copy(x = nx, y = ny) else it }
+                        )
+                        pageContent = updated
+                        cacheDirty = true
+                        if (updated != prev) {
+                            onContentMutated?.invoke(prev, updated)
+                        }
+                    }
+                } else if (wasResizing && wasMoved && prev != null && prev != pageContent) {
                     onContentMutated?.invoke(prev, pageContent)
                 } else if (!wasMoved && target != null) {
+                    if (selectedBlockId != target.id) {
+                        selectedBlockId = target.id
+                        onBlockSelected?.invoke(target.id)
+                    }
                     if (LassoGeometry.isReferenceLinkBadgeHit(target, px, py)) {
                         onReferenceLinkClicked?.invoke(target.sourceNotebookId!!, target.sourcePageIndex ?: 0)
                     } else {
@@ -2203,7 +2561,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             onToggleBlockTab?.invoke(target.id, tabIdx)
                         } else if (LassoGeometry.isToggleHeaderHit(target, px, py)) {
                             onToggleBlockExpand?.invoke(target.id)
-                        } else if (prev != null && blockWasSelectedOnDown) {
+                        } else if (blockWasSelectedOnDown) {
                             onRequestEditBlock?.invoke(target)
                         }
                     }
@@ -2224,6 +2582,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 isDraggingImage = false
                 imageResizeCorner = -1
                 imageGestureTarget = null
+                floatingImage = null
+                floatingImageContent = null
+                imageStartBounds = null
+                imageDragDx = 0f
+                imageDragDy = 0f
 
                 val currentSel = selectedImageId?.let { id -> pageContent.images.firstOrNull { it.id == id } }
                 if (currentSel != null) {
@@ -2266,7 +2629,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val targetId = imageGestureTarget?.id ?: return
+                val target = imageGestureTarget ?: return
                 if (hypot(px - imageGestureStartX, py - imageGestureStartY) > 6f) {
                     imageGestureMoved = true
                 }
@@ -2277,35 +2640,82 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastDragPageX = px
                 lastDragPageY = py
 
-                val updatedImages = pageContent.images.map { img ->
-                    if (img.id != targetId) img
-                    else if (imageResizeCorner >= 0) {
-                        LassoGeometry.resizeImageFromCorner(img, imageResizeCorner, px, py, pageWidth, pageHeight)
-                    } else {
-                        img.copy(
-                            x = (img.x + dx).coerceIn(0f, (pageWidth - img.width).coerceAtLeast(0f)),
-                            y = (img.y + dy).coerceIn(0f, (pageHeight - img.height).coerceAtLeast(0f))
-                        )
+                if (imageResizeCorner >= 0) {
+                    val updatedImages = pageContent.images.map { img ->
+                        if (img.id != target.id) img
+                        else LassoGeometry.resizeImageFromCorner(img, imageResizeCorner, px, py, pageWidth, pageHeight)
                     }
+                    pageContent = pageContent.copy(images = updatedImages)
+                    cacheDirty = true
+                    invalidate()
+                } else if (isDraggingImage) {
+                    if (floatingImage == null) {
+                        floatingImage = target
+                        floatingImageContent = PageContent(images = listOf(target))
+                        imageStartBounds = BoundingBox(target.x, target.y, target.x + target.width, target.y + target.height)
+                        imageDragDx = px - imageGestureStartX
+                        imageDragDy = py - imageGestureStartY
+                        pageContent = pageContent.copy(images = pageContent.images.filterNot { it.id == target.id })
+                        cacheDirty = true
+                    } else {
+                        imageDragDx += dx
+                        imageDragDy += dy
+                    }
+                    startEdgeAutoScrollIfNeeded()
+                    invalidate()
                 }
-                pageContent = pageContent.copy(images = updatedImages)
-                cacheDirty = true
-                invalidate()
             }
 
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                stopEdgeAutoScroll()
+                val floating = floatingImage
+                val startBounds = imageStartBounds
+                val dragDx = imageDragDx
+                val dragDy = imageDragDy
                 val prev = pendingEraseSnapshot
                 val wasMoved = imageGestureMoved
+                val wasResizing = imageResizeCorner >= 0
+
                 isDraggingImage = false
                 imageResizeCorner = -1
                 imageGestureTarget = null
+                floatingImage = null
+                floatingImageContent = null
+                imageStartBounds = null
+                imageDragDx = 0f
+                imageDragDy = 0f
                 pendingEraseSnapshot = null
                 parent?.requestDisallowInterceptTouchEvent(false)
 
                 if (action == MotionEvent.ACTION_CANCEL && prev != null) {
                     pageContent = prev
                     cacheDirty = true
-                } else if (action == MotionEvent.ACTION_UP && wasMoved && prev != null && prev != pageContent) {
+                } else if (action == MotionEvent.ACTION_UP && floating != null && startBounds != null && prev != null) {
+                    val drop = resolveCrossPageDrop(startBounds, dragDx, dragDy)
+                    if (drop != null && onMoveImageToPage != null) {
+                        val topLeftPt = floatArrayOf(startBounds.left + dragDx, startBounds.top + dragDy)
+                        drawMatrix.mapPoints(topLeftPt)
+                        val targetScale = (drop.bounds.width() / drop.sheet.widthPt).coerceAtLeast(0.01f)
+                        val targetX = ((topLeftPt[0] - drop.bounds.left) / targetScale)
+                            .coerceIn(8f, (drop.sheet.widthPt - floating.width).coerceAtLeast(8f))
+                        val targetY = ((topLeftPt[1] - drop.bounds.top) / targetScale)
+                            .coerceIn(8f, (drop.sheet.heightPt - floating.height).coerceAtLeast(8f))
+                        pageContent = prev.copy(images = prev.images.filterNot { it.id == floating.id })
+                        cacheDirty = true
+                        onMoveImageToPage?.invoke(currentPageIndex, drop.pageIndex, floating.id, targetX, targetY)
+                    } else {
+                        val nx = (floating.x + dragDx).coerceIn(0f, (pageWidth - floating.width).coerceAtLeast(0f))
+                        val ny = (floating.y + dragDy).coerceIn(0f, (pageHeight - floating.height).coerceAtLeast(0f))
+                        val updated = prev.copy(
+                            images = prev.images.map { if (it.id == floating.id) it.copy(x = nx, y = ny) else it }
+                        )
+                        pageContent = updated
+                        cacheDirty = true
+                        if (updated != prev) {
+                            onContentMutated?.invoke(prev, updated)
+                        }
+                    }
+                } else if (action == MotionEvent.ACTION_UP && wasResizing && wasMoved && prev != null && prev != pageContent) {
                     onContentMutated?.invoke(prev, pageContent)
                 }
                 invalidate()
@@ -2820,32 +3230,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         lastDragPageY = py
                         lassoDragDx += dx
                         lassoDragDy += dy
-
-                        // Auto-scroll neighboring pages into view when dragging near the viewport edge
-                        val edgeZone = 56f * resources.displayMetrics.density
-                        val scrollStep = 18f * resources.displayMetrics.density
-                        val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.01f)
-                        val edgeDx = when {
-                            horizontal && currentPointerScreenX > width - edgeZone -> -scrollStep
-                            horizontal && currentPointerScreenX < edgeZone -> scrollStep
-                            else -> 0f
-                        }
-                        val edgeDy = when {
-                            !horizontal && currentPointerScreenY > height - edgeZone -> -scrollStep
-                            !horizontal && currentPointerScreenY < edgeZone -> scrollStep
-                            else -> 0f
-                        }
-                        if (edgeDx != 0f || edgeDy != 0f) {
-                            val prevPanX = panX
-                            val prevPanY = panY
-                            moveViewport(edgeDx, edgeDy, allowEndOverscroll = false, allowFocusSwitch = false)
-                            val appliedDx = panX - prevPanX
-                            val appliedDy = panY - prevPanY
-                            lassoDragDx -= appliedDx / totalScale
-                            lassoDragDy -= appliedDy / totalScale
-                            lastDragPageX -= appliedDx / totalScale
-                            lastDragPageY -= appliedDy / totalScale
-                        }
+                        startEdgeAutoScrollIfNeeded()
                         invalidate()
                     }
                     isScalingSelection -> {
@@ -2861,6 +3246,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (isDraggingSelection || isScalingSelection) {
+                    stopEdgeAutoScroll()
                     val wasDragging = isDraggingSelection
                     val orig = pendingEraseSnapshot
                     val sel = activeSelection
@@ -2889,37 +3275,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     }
 
                     if (wasDragging && startBounds != null) {
-                        updateMatrices()
-                        val dropPt = floatArrayOf(startBounds.centerX + dragDx, startBounds.centerY + dragDy)
-                        drawMatrix.mapPoints(dropPt)
-                        var targetIdx: Int? = null
-                        var targetSheet: PagePreviewData? = null
-                        var targetBounds: RectF? = null
-                        visitNeighbors { idx, sheet, bounds ->
-                            if (targetIdx == null && bounds.contains(dropPt[0], dropPt[1])) {
-                                targetIdx = idx
-                                targetSheet = sheet
-                                targetBounds = RectF(bounds)
-                            }
-                        }
-
-                        val resolvedIdx = targetIdx
-                        val resolvedSheet = targetSheet
-                        val resolvedBounds = targetBounds
-                        if (resolvedIdx != null && resolvedSheet != null && resolvedBounds != null && onMoveSelectionToPage != null) {
+                        val drop = resolveCrossPageDrop(startBounds, dragDx, dragDy)
+                        if (drop != null && onMoveSelectionToPage != null) {
                             val topLeftPt = floatArrayOf(startBounds.left + dragDx, startBounds.top + dragDy)
                             drawMatrix.mapPoints(topLeftPt)
-                            val targetScale = (resolvedBounds.width() / resolvedSheet.widthPt).coerceAtLeast(0.01f)
-                            val targetLeft = ((topLeftPt[0] - resolvedBounds.left) / targetScale)
-                                .coerceIn(8f, (resolvedSheet.widthPt - startBounds.width).coerceAtLeast(8f))
-                            val targetTop = ((topLeftPt[1] - resolvedBounds.top) / targetScale)
-                                .coerceIn(8f, (resolvedSheet.heightPt - startBounds.height).coerceAtLeast(8f))
+                            val targetScale = (drop.bounds.width() / drop.sheet.widthPt).coerceAtLeast(0.01f)
+                            val targetLeft = ((topLeftPt[0] - drop.bounds.left) / targetScale)
+                                .coerceIn(8f, (drop.sheet.widthPt - startBounds.width).coerceAtLeast(8f))
+                            val targetTop = ((topLeftPt[1] - drop.bounds.top) / targetScale)
+                                .coerceIn(8f, (drop.sheet.heightPt - startBounds.height).coerceAtLeast(8f))
                             val moveDx = targetLeft - startBounds.left
                             val moveDy = targetTop - startBounds.top
                             pageContent = LassoGeometry.deleteSelection(orig, sel)
                             activeSelection = SelectionSet()
                             cacheDirty = true
-                            onMoveSelectionToPage?.invoke(currentPageIndex, resolvedIdx, sel, moveDx, moveDy)
+                            onMoveSelectionToPage?.invoke(currentPageIndex, drop.pageIndex, sel, moveDx, moveDy)
                         } else {
                             // Keep selection center safely inside the current page so it can never disappear off-edge
                             val clampedCenterX = (startBounds.centerX + dragDx).coerceIn(16f, (pageWidth - 16f).coerceAtLeast(16f))
@@ -3152,6 +3522,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun cancelActiveStroke() {
         snapHandler.removeCallbacks(snapRunnable)
+        stopEdgeAutoScroll()
         activeWetStrokeId?.let { wetId ->
             activeInkMeta.remove(wetId)
             runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
@@ -3179,25 +3550,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             pendingEraseSnapshot = null
         }
+        cancelFloatingBlockAndImageDrags()
         // Restore any stroke accidentally erased during a canceled gesture
         if (pendingEraseSnapshot != null || eraseFinishPending || pendingEraseSegments.isNotEmpty() || lastEraserPoint != null) {
             rollbackPendingErase()
         }
         latchedGestureTool = null
         livePointerId = -1
-        fingerControllingBlock = false
-        fingerControllingImage = false
-        stylusControllingImage = false
-        if (isDraggingImage || imageResizeCorner >= 0) {
-            isDraggingImage = false
-            imageResizeCorner = -1
-            imageGestureTarget = null
-            pendingEraseSnapshot?.let { orig ->
-                pageContent = orig
-                cacheDirty = true
-            }
-            pendingEraseSnapshot = null
-        }
         invalidate()
     }
 
@@ -3296,6 +3655,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
         StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
         clearStylusHover()
         snapHandler.removeCallbacks(snapRunnable)
+        snapHandler.removeCallbacks(blockLongPressRunnable)
+        stopEdgeAutoScroll()
+        cancelFloatingBlockAndImageDrags()
         inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
         activeInkMeta.clear()
         pendingStrokeBuffer.clearAll()
@@ -3394,6 +3756,8 @@ fun HandwritingCanvas(
     onReferenceLinkClicked: (notebookId: String, pageIndex: Int) -> Unit = { _, _ -> },
     onPullAddPage: (PaperTemplate, String) -> Unit = { _, _ -> },
     onMoveSelectionToPage: (Int, Int, SelectionSet, Float, Float) -> Unit = { _, _, _, _, _ -> },
+    onMoveBlockToPage: (Int, Int, String, Float, Float) -> Unit = { _, _, _, _, _ -> },
+    onMoveImageToPage: (Int, Int, String, Float, Float) -> Unit = { _, _, _, _, _ -> },
     clearCaptureToken: Int = 0,
     onCapturedRegionChanged: (CapturedRegion?) -> Unit = {},
     onCaptureDragStart: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
@@ -3433,6 +3797,8 @@ fun HandwritingCanvas(
             view.onReferenceLinkClicked = onReferenceLinkClicked
             view.onPullAddPage = onPullAddPage
             view.onMoveSelectionToPage = onMoveSelectionToPage
+            view.onMoveBlockToPage = onMoveBlockToPage
+            view.onMoveImageToPage = onMoveImageToPage
             view.onCapturedRegionChanged = onCapturedRegionChanged
             view.onCaptureDragStart = onCaptureDragStart
             view.onCaptureDragMove = onCaptureDragMove

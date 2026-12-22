@@ -1058,6 +1058,184 @@ fun SecondaryNotePane(
                             switchPage(updated.indexOfFirst { it.id == added.id })
                         }
                     },
+                    onMoveSelectionToPage = { sourceIdx, targetIdx, selection, dx, dy ->
+                        if (selection.isEmpty || sourceIdx == targetIdx) return@HandwritingCanvas
+                        val sourcePage = pages.getOrNull(sourceIdx) ?: return@HandwritingCanvas
+                        val targetPage = pages.getOrNull(targetIdx) ?: return@HandwritingCanvas
+                        flushPendingSaveDetached()
+                        scope.launch {
+                            val sourceBefore = secondaryContentCache.get(sourcePage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                                secondaryContentCache.put(sourcePage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
+                            if (extracted.isEmpty) return@launch
+                            val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
+
+                            val targetBefore = secondaryContentCache.get(targetPage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                                secondaryContentCache.put(targetPage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
+
+                            secondaryContentCache.put(sourcePage.id, sourceAfter)
+                            secondaryContentCache.put(targetPage.id, targetAfter)
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = sourcePage.id,
+                                content = sourceAfter,
+                                onStored = { stored -> secondaryLastJson.put(sourcePage.id, stored) }
+                            )
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = targetPage.id,
+                                content = targetAfter,
+                                onStored = { stored ->
+                                    secondaryLastJson.put(targetPage.id, stored)
+                                    if (pageIndex == targetIdx) lastLocalJson = stored
+                                }
+                            )
+                            container.driveSyncManager.markEditedInEditor()
+                            secondaryCacheVersion++
+                            pageIndex = targetIdx
+                            onCurrentPageChanged(targetIdx)
+                            undoManager.clear()
+                            undoManager.record(targetBefore)
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            currentContent = targetAfter
+                            contentVersion++
+                            activeSelection = newSel
+                            selectedBlockId = null
+                            selectedImageId = null
+                        }
+                    },
+                    onMoveBlockToPage = { sourceIdx, targetIdx, blockId, targetX, targetY ->
+                        if (sourceIdx == targetIdx) return@HandwritingCanvas
+                        val sourcePage = pages.getOrNull(sourceIdx) ?: return@HandwritingCanvas
+                        val targetPage = pages.getOrNull(targetIdx) ?: return@HandwritingCanvas
+                        flushPendingSaveDetached()
+                        scope.launch {
+                            val sourceBefore = secondaryContentCache.get(sourcePage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                                secondaryContentCache.put(sourcePage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val block = sourceBefore.blocks.firstOrNull { it.id == blockId } ?: return@launch
+                            val sourceAfter = sourceBefore.copy(blocks = sourceBefore.blocks.filterNot { it.id == blockId })
+
+                            val targetBefore = secondaryContentCache.get(targetPage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                                secondaryContentCache.put(targetPage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val movedBlock = block.copy(x = targetX, y = targetY)
+                            val targetAfter = targetBefore.copy(
+                                blocks = targetBefore.blocks.filterNot { it.id == blockId } + movedBlock
+                            )
+
+                            secondaryContentCache.put(sourcePage.id, sourceAfter)
+                            secondaryContentCache.put(targetPage.id, targetAfter)
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = sourcePage.id,
+                                content = sourceAfter,
+                                onStored = { stored -> secondaryLastJson.put(sourcePage.id, stored) }
+                            )
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = targetPage.id,
+                                content = targetAfter,
+                                onStored = { stored ->
+                                    secondaryLastJson.put(targetPage.id, stored)
+                                    if (pageIndex == targetIdx) lastLocalJson = stored
+                                }
+                            )
+                            container.driveSyncManager.markEditedInEditor()
+                            secondaryCacheVersion++
+                            pageIndex = targetIdx
+                            onCurrentPageChanged(targetIdx)
+                            undoManager.clear()
+                            undoManager.record(targetBefore)
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            currentContent = targetAfter
+                            contentVersion++
+                            activeSelection = SelectionSet()
+                            selectedBlockId = movedBlock.id
+                            selectedImageId = null
+                        }
+                    },
+                    onMoveImageToPage = { sourceIdx, targetIdx, imageId, targetX, targetY ->
+                        if (sourceIdx == targetIdx) return@HandwritingCanvas
+                        val sourcePage = pages.getOrNull(sourceIdx) ?: return@HandwritingCanvas
+                        val targetPage = pages.getOrNull(targetIdx) ?: return@HandwritingCanvas
+                        flushPendingSaveDetached()
+                        scope.launch {
+                            val sourceBefore = secondaryContentCache.get(sourcePage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                                secondaryContentCache.put(sourcePage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val image = sourceBefore.images.firstOrNull { it.id == imageId } ?: return@launch
+                            val sourceAfter = sourceBefore.copy(images = sourceBefore.images.filterNot { it.id == imageId })
+
+                            val targetBefore = secondaryContentCache.get(targetPage.id)?.let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            } ?: withContext(Dispatchers.Default) {
+                                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                                secondaryContentCache.put(targetPage.id, decoded)
+                                SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                            }
+                            val movedImage = image.copy(x = targetX, y = targetY)
+                            val targetAfter = targetBefore.copy(
+                                images = targetBefore.images.filterNot { it.id == imageId } + movedImage
+                            )
+
+                            secondaryContentCache.put(sourcePage.id, sourceAfter)
+                            secondaryContentCache.put(targetPage.id, targetAfter)
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = sourcePage.id,
+                                content = sourceAfter,
+                                onStored = { stored -> secondaryLastJson.put(sourcePage.id, stored) }
+                            )
+                            repo.savePageContentDetached(
+                                notebookId = notebookId,
+                                pageId = targetPage.id,
+                                content = targetAfter,
+                                onStored = { stored ->
+                                    secondaryLastJson.put(targetPage.id, stored)
+                                    if (pageIndex == targetIdx) lastLocalJson = stored
+                                }
+                            )
+                            container.driveSyncManager.markEditedInEditor()
+                            secondaryCacheVersion++
+                            pageIndex = targetIdx
+                            onCurrentPageChanged(targetIdx)
+                            undoManager.clear()
+                            undoManager.record(targetBefore)
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            currentContent = targetAfter
+                            contentVersion++
+                            activeSelection = SelectionSet()
+                            selectedBlockId = null
+                            selectedImageId = movedImage.id
+                        }
+                    },
                     clearCaptureToken = effectiveClearCaptureToken,
                     onCapturedRegionChanged = { secondaryCapturedRegion = it },
                     onCaptureDragStart = onCaptureDragStart,

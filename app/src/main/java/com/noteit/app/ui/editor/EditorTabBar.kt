@@ -3,6 +3,8 @@ package com.noteit.app.ui.editor
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,6 +43,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -48,11 +52,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.model.EditorTab
+import kotlinx.coroutines.delay
 
 @Composable
 fun EditorTabBar(
@@ -62,14 +73,77 @@ fun EditorTabBar(
     onSelectTab: (String) -> Unit,
     onCloseTab: (String) -> Unit,
     onOpenTabPicker: () -> Unit,
+    onReorderTab: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
-    val activeIdx = tabs.indexOfFirst { it.notebookId == activeNotebookId }
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val edgeScrollThresholdPx = with(density) { 40.dp.toPx() }
+    val edgeScrollStepPx = with(density) { 10.dp.toPx() }
+
+    var localTabs by remember { mutableStateOf(tabs) }
+    var draggingNotebookId by remember { mutableStateOf<String?>(null) }
+    var dragStartIndex by remember { mutableIntStateOf(-1) }
+    var dragCurrentIndex by remember { mutableIntStateOf(-1) }
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var pointerX by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(tabs, draggingNotebookId) {
+        if (draggingNotebookId == null) {
+            localTabs = tabs
+        }
+    }
+
+    val activeIdx = localTabs.indexOfFirst { it.notebookId == activeNotebookId }
 
     LaunchedEffect(activeNotebookId, tabs.size) {
-        if (activeIdx >= 0) {
+        if (draggingNotebookId == null && activeIdx >= 0) {
             listState.animateScrollToItem(activeIdx)
+        }
+    }
+
+    LaunchedEffect(draggingNotebookId) {
+        while (draggingNotebookId != null) {
+            val viewportEnd = listState.layoutInfo.viewportEndOffset.toFloat()
+            val scrollDelta = when {
+                pointerX < edgeScrollThresholdPx && listState.canScrollBackward -> -edgeScrollStepPx
+                pointerX > viewportEnd - edgeScrollThresholdPx && listState.canScrollForward -> edgeScrollStepPx
+                else -> 0f
+            }
+            if (scrollDelta != 0f) {
+                val consumed = listState.scrollBy(scrollDelta)
+                if (consumed != 0f) {
+                    dragOffsetX += consumed
+                    val currentId = draggingNotebookId
+                    if (currentId != null) {
+                        val visible = listState.layoutInfo.visibleItemsInfo
+                        val currentInfo = visible.firstOrNull { it.key == currentId }
+                        if (currentInfo != null) {
+                            val draggedCenter = currentInfo.offset + currentInfo.size / 2f + dragOffsetX
+                            val targetInfo = visible.firstOrNull { item ->
+                                if (item.key == currentId) return@firstOrNull false
+                                val mid = item.offset + item.size / 2f
+                                if (item.index > currentInfo.index) draggedCenter > mid
+                                else draggedCenter < mid
+                            }
+                            if (targetInfo != null) {
+                                val fromIdx = localTabs.indexOfFirst { it.notebookId == currentId }
+                                val toIdx = targetInfo.index.coerceIn(0, localTabs.lastIndex)
+                                if (fromIdx >= 0 && fromIdx != toIdx) {
+                                    val mutable = localTabs.toMutableList()
+                                    val moved = mutable.removeAt(fromIdx)
+                                    mutable.add(toIdx, moved)
+                                    localTabs = mutable
+                                    dragCurrentIndex = toIdx
+                                    dragOffsetX += (currentInfo.offset - targetInfo.offset).toFloat()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            delay(16L)
         }
     }
 
@@ -89,35 +163,111 @@ fun EditorTabBar(
                 state = listState,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxHeight(),
+                    .fillMaxHeight()
+                    .pointerInput(tabs.size) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { offset ->
+                                val item = listState.layoutInfo.visibleItemsInfo.firstOrNull { info ->
+                                    val x = offset.x.toInt()
+                                    x in info.offset..(info.offset + info.size)
+                                } ?: return@detectDragGesturesAfterLongPress
+                                val id = item.key as? String ?: return@detectDragGesturesAfterLongPress
+                                draggingNotebookId = id
+                                dragStartIndex = item.index
+                                dragCurrentIndex = item.index
+                                dragOffsetX = 0f
+                                pointerX = offset.x
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            },
+                            onDrag = { change, dragAmount ->
+                                val currentId = draggingNotebookId ?: return@detectDragGesturesAfterLongPress
+                                change.consume()
+                                dragOffsetX += dragAmount.x
+                                pointerX = change.position.x
+
+                                val visible = listState.layoutInfo.visibleItemsInfo
+                                val currentInfo = visible.firstOrNull { it.key == currentId }
+                                    ?: return@detectDragGesturesAfterLongPress
+                                val draggedCenter = currentInfo.offset + currentInfo.size / 2f + dragOffsetX
+                                val targetInfo = visible.firstOrNull { item ->
+                                    if (item.key == currentId) return@firstOrNull false
+                                    val mid = item.offset + item.size / 2f
+                                    if (item.index > currentInfo.index) draggedCenter > mid
+                                    else draggedCenter < mid
+                                }
+                                if (targetInfo != null) {
+                                    val fromIdx = localTabs.indexOfFirst { it.notebookId == currentId }
+                                    val toIdx = targetInfo.index.coerceIn(0, localTabs.lastIndex)
+                                    if (fromIdx >= 0 && fromIdx != toIdx) {
+                                        val mutable = localTabs.toMutableList()
+                                        val moved = mutable.removeAt(fromIdx)
+                                        mutable.add(toIdx, moved)
+                                        localTabs = mutable
+                                        dragCurrentIndex = toIdx
+                                        dragOffsetX += (currentInfo.offset - targetInfo.offset).toFloat()
+                                    }
+                                }
+                            },
+                            onDragEnd = {
+                                val from = dragStartIndex
+                                val to = dragCurrentIndex
+                                draggingNotebookId = null
+                                dragStartIndex = -1
+                                dragCurrentIndex = -1
+                                dragOffsetX = 0f
+                                if (from >= 0 && to >= 0 && from != to) {
+                                    onReorderTab(from, to)
+                                } else {
+                                    localTabs = tabs
+                                }
+                            },
+                            onDragCancel = {
+                                draggingNotebookId = null
+                                dragStartIndex = -1
+                                dragCurrentIndex = -1
+                                dragOffsetX = 0f
+                                localTabs = tabs
+                            }
+                        )
+                    },
                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                 contentPadding = PaddingValues(end = 4.dp)
             ) {
-                items(tabs, key = { it.notebookId }) { tab ->
+                items(localTabs, key = { it.notebookId }) { tab ->
                     val nb = notebooksById[tab.notebookId]
                     val isActive = tab.notebookId == activeNotebookId
+                    val isDragging = tab.notebookId == draggingNotebookId
                     val isPdf = nb?.pdfFileName != null
                     val title = nb?.title ?: "Note"
 
                     Surface(
                         shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
-                        color = if (isActive) {
-                            MaterialTheme.colorScheme.surface
-                        } else {
-                            Color.Transparent
+                        color = when {
+                            isDragging -> MaterialTheme.colorScheme.surface
+                            isActive -> MaterialTheme.colorScheme.surface
+                            else -> Color.Transparent
                         },
-                        border = if (isActive) {
-                            BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        } else null,
+                        border = when {
+                            isDragging -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
+                            isActive -> BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                            else -> null
+                        },
                         modifier = Modifier
+                            .zIndex(if (isDragging) 10f else 0f)
+                            .graphicsLayer {
+                                translationX = if (isDragging) dragOffsetX else 0f
+                                scaleX = if (isDragging) 1.04f else 1f
+                                scaleY = if (isDragging) 1.04f else 1f
+                                shadowElevation = if (isDragging) 12f else 0f
+                            }
                             .fillMaxHeight()
                             .width(164.dp)
-                            .clickable {
+                            .clickable(enabled = draggingNotebookId == null) {
                                 if (!isActive) onSelectTab(tab.notebookId)
                             }
                     ) {
                         Box(modifier = Modifier.fillMaxHeight()) {
-                            if (isActive) {
+                            if (isActive || isDragging) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopCenter)
@@ -136,7 +286,7 @@ fun EditorTabBar(
                                 Icon(
                                     imageVector = if (isPdf) Icons.Default.PictureAsPdf else Icons.Default.Description,
                                     contentDescription = null,
-                                    tint = if (isActive) {
+                                    tint = if (isActive || isDragging) {
                                         if (isPdf) Color(0xFFDC2626) else MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -147,8 +297,8 @@ fun EditorTabBar(
                                 Text(
                                     text = title,
                                     style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = if (isActive) FontWeight.SemiBold else FontWeight.Normal,
-                                    color = if (isActive) {
+                                    fontWeight = if (isActive || isDragging) FontWeight.SemiBold else FontWeight.Normal,
+                                    color = if (isActive || isDragging) {
                                         MaterialTheme.colorScheme.onSurface
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -163,7 +313,7 @@ fun EditorTabBar(
                                     modifier = Modifier
                                         .size(22.dp)
                                         .clip(CircleShape)
-                                        .clickable { onCloseTab(tab.notebookId) }
+                                        .clickable(enabled = draggingNotebookId == null) { onCloseTab(tab.notebookId) }
                                 ) {
                                     Icon(
                                         imageVector = Icons.Default.Close,
@@ -173,7 +323,7 @@ fun EditorTabBar(
                                     )
                                 }
                             }
-                            if (!isActive) {
+                            if (!isActive && !isDragging) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.CenterEnd)

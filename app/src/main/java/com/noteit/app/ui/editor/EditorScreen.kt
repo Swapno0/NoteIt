@@ -290,7 +290,8 @@ fun EditorScreen(
                         }
                         onCloseTab(closedId)
                     },
-                    onOpenTabPicker = { showOpenTabPicker = true }
+                    onOpenTabPicker = { showOpenTabPicker = true },
+                    onReorderTab = container.tabsManager::reorderTab
                 )
             }
             // Top bar (hidden in distraction-free fullscreen mode)
@@ -520,6 +521,8 @@ fun EditorScreen(
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onPullAddPage = { template, colorHex -> viewModel.addPage(template, colorHex) },
                                 onMoveSelectionToPage = viewModel::moveSelectionToPage,
+                                onMoveBlockToPage = viewModel::moveBlockToPage,
+                                onMoveImageToPage = viewModel::moveImageToPage,
                                 clearCaptureToken = primaryClearCaptureToken,
                                 onCapturedRegionChanged = { primaryCapturedRegion = it },
                                 onCaptureDragStart = { region, wx, wy ->

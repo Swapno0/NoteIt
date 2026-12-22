@@ -87,4 +87,28 @@ class EditorTabsStateTest {
         val decoded = PageContentSerializer.json.decodeFromString<EditorTabsState>(encoded)
         assertEquals(original, decoded)
     }
+
+    @Test
+    fun reorderTabMovesForwardBackwardAndPreservesActive() {
+        val initial = EditorTabsState()
+            .openTab("n1")
+            .openTab("n2")
+            .openTab("n3")
+            .selectTab("n2")
+
+        // Move forward: n1 (0) -> index 2
+        val movedForward = initial.reorderTab(0, 2)
+        assertEquals(listOf("n2", "n3", "n1"), movedForward.tabs.map { it.notebookId })
+        assertEquals("n2", movedForward.activeNotebookId)
+
+        // Move backward: n1 (2) -> index 0
+        val movedBackward = movedForward.reorderTab(2, 0)
+        assertEquals(listOf("n1", "n2", "n3"), movedBackward.tabs.map { it.notebookId })
+        assertEquals("n2", movedBackward.activeNotebookId)
+
+        // No-op on same index or out-of-bounds
+        assertEquals(initial, initial.reorderTab(1, 1))
+        assertEquals(initial, initial.reorderTab(-1, 1))
+        assertEquals(initial, initial.reorderTab(0, 99))
+    }
 }
