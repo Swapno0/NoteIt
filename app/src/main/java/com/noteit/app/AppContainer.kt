@@ -4,6 +4,7 @@ import android.content.Context
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.data.preferences.UserPreferencesRepository
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.data.repository.PlannerRepository
 import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.pdf.PdfImportManager
@@ -23,6 +24,7 @@ class AppContainer(context: Context) {
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
+    val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository) }
     val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pdfImportManager: PdfImportManager by lazy {
@@ -38,6 +40,7 @@ class AppContainer(context: Context) {
         DriveSyncManager(
             context = appContext,
             repository = noteRepository,
+            plannerRepository = plannerRepository,
             prefsRepo = preferencesRepository,
             authManager = driveAuthManager,
             apiClient = driveApiClient,
@@ -45,6 +48,9 @@ class AppContainer(context: Context) {
             pdfPageCache = pdfPageCache
         ).also { manager ->
             noteRepository.onLocalDataChanged = {
+                manager.requestDebouncedSync()
+            }
+            plannerRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()
             }
         }

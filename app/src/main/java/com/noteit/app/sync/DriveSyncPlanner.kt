@@ -101,25 +101,45 @@ object DriveSyncPlanner {
     const val KIND_PDF_BACKUP = "pdf_backup"
     const val KIND_PEN_PRESETS = "pen_presets"
     const val KIND_SYNCED_BLOCKS = "synced_blocks"
+    const val KIND_USER_DATABASE = "user_database"
+    const val KIND_CALENDAR_EVENTS = "calendar_events"
     const val PEN_PRESETS_FILE = "pen_presets.noteit.json"
     const val SYNCED_BLOCKS_FILE = "synced_blocks.noteit.json"
     const val NOTEBOOK_GZ_SUFFIX = ".noteit.gz"
+    const val DATABASE_GZ_PREFIX = "db_"
     const val FOLDERS_INDEX_GZ_FILE = "folders_index.noteit.gz"
     const val PEN_PRESETS_GZ_FILE = "pen_presets.noteit.gz"
     const val SYNCED_BLOCKS_GZ_FILE = "synced_blocks.noteit.gz"
+    const val CALENDAR_EVENTS_GZ_FILE = "calendar_events.noteit.gz"
 
-    private val SPECIAL_KINDS = setOf(KIND_FOLDERS_INDEX, KIND_SOURCE_PDF, KIND_PDF_BACKUP, KIND_PEN_PRESETS, KIND_SYNCED_BLOCKS)
-    private val SPECIAL_FILES = setOf(PEN_PRESETS_FILE, SYNCED_BLOCKS_FILE, FOLDERS_INDEX_GZ_FILE, PEN_PRESETS_GZ_FILE, SYNCED_BLOCKS_GZ_FILE)
+    private val SPECIAL_KINDS = setOf(
+        KIND_FOLDERS_INDEX,
+        KIND_SOURCE_PDF,
+        KIND_PDF_BACKUP,
+        KIND_PEN_PRESETS,
+        KIND_SYNCED_BLOCKS,
+        KIND_USER_DATABASE,
+        KIND_CALENDAR_EVENTS
+    )
+    private val SPECIAL_FILES = setOf(
+        PEN_PRESETS_FILE,
+        SYNCED_BLOCKS_FILE,
+        FOLDERS_INDEX_GZ_FILE,
+        PEN_PRESETS_GZ_FILE,
+        SYNCED_BLOCKS_GZ_FILE,
+        CALENDAR_EVENTS_GZ_FILE
+    )
 
     /**
      * Filters hidden Drive `appDataFolder` items down to actual notebook payloads only,
-     * excluding system index/metadata `.noteit.gz` files and `.source.pdf` backups.
+     * excluding system index/metadata `.noteit.gz` files, databases, calendar events, and `.source.pdf` backups.
      */
     fun filterRemoteAppDataNotebooks(appDataItems: List<RemoteDriveItem>): List<RemoteDriveItem> {
         return appDataItems.filter { item ->
             !item.trashed &&
                 item.itemKind !in SPECIAL_KINDS &&
                 item.name !in SPECIAL_FILES &&
+                !item.name.startsWith(DATABASE_GZ_PREFIX) &&
                 (item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_GZ_SUFFIX))
         }
     }
@@ -187,6 +207,7 @@ object DriveSyncPlanner {
             !item.trashed &&
                 item.itemKind !in SPECIAL_KINDS &&
                 item.name !in SPECIAL_FILES &&
+                !item.name.startsWith(DATABASE_GZ_PREFIX) &&
                 (item.mimeType == MIME_FOLDER || item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_SUFFIX))
         }
         return hasRemoteLibrary
@@ -225,6 +246,7 @@ object DriveSyncPlanner {
             item.mimeType != MIME_FOLDER &&
                 item.itemKind !in SPECIAL_KINDS &&
                 item.name !in SPECIAL_FILES &&
+                !item.name.startsWith(DATABASE_GZ_PREFIX) &&
                 (item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_SUFFIX))
         }
 

@@ -7,8 +7,10 @@ import androidx.lifecycle.viewModelScope
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.local.UserDatabaseEntity
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.model.CoverStyle
+import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
@@ -48,6 +50,7 @@ data class LibraryUiState(
     val folders: List<FolderEntity> = emptyList(),
     val childFolders: List<FolderEntity> = emptyList(),
     val breadcrumbs: List<FolderEntity> = emptyList(),
+    val databases: List<UserDatabaseEntity> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
@@ -83,13 +86,16 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    private val plannerRepo = container.plannerRepository
+
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(_filter, _selectedFolderId, _searchQuery, _sortOption, _isGridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
         },
         repo.observeFolders(),
-        repo.observeNotebooks(),
-        repo.observeTrash(),
+        repo.observeLibraryNotebooks(),
+        repo.observeLibraryTrash(),
+        plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
         syncManager.uiState
     ) { arr ->
@@ -100,8 +106,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val allNotebooks = arr[2] as List<NotebookEntity>
         @Suppress("UNCHECKED_CAST")
         val trash = arr[3] as List<NotebookEntity>
-        val prefs = arr[4] as UserPreferences
-        val syncState = arr[5] as SyncUiState
+        @Suppress("UNCHECKED_CAST")
+        val databases = arr[4] as List<UserDatabaseEntity>
+        val prefs = arr[5] as UserPreferences
+        val syncState = arr[6] as SyncUiState
 
         val folderMap = allFolders.associateBy { it.id }
         val breadcrumbs = buildBreadcrumbs(params.folderId, folderMap)
@@ -147,6 +155,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             folders = allFolders,
             childFolders = childFolders,
             breadcrumbs = breadcrumbs,
+            databases = databases,
             notebooks = sorted,
             allNotebooks = allNotebooks,
             trashCount = trash.size,
@@ -222,6 +231,38 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             if (_selectedFolderId.value == folderId) _selectedFolderId.value = null
             repo.deleteFolder(folderId)
             _statusMessage.value = "Folder removed (notes moved to root)"
+        }
+    }
+
+    fun createDatabase(
+        name: String,
+        icon: String,
+        colorHex: String,
+        template: DatabaseStarterTemplate,
+        onCreated: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val db = plannerRepo.createDatabase(name, icon, colorHex, template)
+            onCreated(db.id)
+        }
+    }
+
+    fun updateDatabaseAppearance(id: String, name: String, icon: String, colorHex: String) {
+        viewModelScope.launch {
+            plannerRepo.updateDatabaseAppearance(id, name, icon, colorHex)
+        }
+    }
+
+    fun toggleDatabaseShowInCalendar(id: String, currentShow: Boolean) {
+        viewModelScope.launch {
+            plannerRepo.setDatabaseShowInCalendar(id, !currentShow)
+        }
+    }
+
+    fun deleteDatabase(id: String) {
+        viewModelScope.launch {
+            plannerRepo.deleteDatabase(id)
+            _statusMessage.value = "Database deleted"
         }
     }
 

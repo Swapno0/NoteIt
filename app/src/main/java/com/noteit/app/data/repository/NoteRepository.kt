@@ -60,7 +60,9 @@ class NoteRepository(
 
     fun observeFolders(): Flow<List<FolderEntity>> = folderDao.observeAllActive()
     fun observeNotebooks(): Flow<List<NotebookEntity>> = notebookDao.observeAllActive()
+    fun observeLibraryNotebooks(): Flow<List<NotebookEntity>> = notebookDao.observeLibraryActive()
     fun observeTrash(): Flow<List<NotebookEntity>> = notebookDao.observeTrash()
+    fun observeLibraryTrash(): Flow<List<NotebookEntity>> = notebookDao.observeLibraryTrash()
     fun observeNotebook(id: String): Flow<NotebookEntity?> = notebookDao.observeById(id)
     fun observePages(notebookId: String): Flow<List<PageEntity>> = pageDao.observePages(notebookId)
     fun observePenPresets(): Flow<List<PenPresetEntity>> = penPresetDao.observeAll()
@@ -127,7 +129,8 @@ class NoteRepository(
         widthPt: Float = PageSizes.A4_WIDTH,
         heightPt: Float = PageSizes.A4_HEIGHT,
         initialPageCount: Int = 1,
-        notionStarter: NotionPageTemplate? = null
+        notionStarter: NotionPageTemplate? = null,
+        isDatabaseNotebook: Boolean = false
     ): NotebookEntity {
         val now = System.currentTimeMillis()
         val notebookId = UUID.randomUUID().toString()
@@ -137,12 +140,13 @@ class NoteRepository(
         val notebook = NotebookEntity(
             id = notebookId,
             title = title.trim().ifEmpty { "Untitled Note" },
-            folderId = folderId,
+            folderId = if (isDatabaseNotebook) null else folderId,
             coverColorHex = coverColorHex,
             coverStyle = coverStyle.name,
             defaultTemplate = effectiveTemplate.name,
             defaultPaperColorHex = effectivePaperHex,
             pageCount = count,
+            isDatabaseNotebook = isDatabaseNotebook,
             syncStatus = SyncStatus.DIRTY.name,
             createdAt = now,
             updatedAt = now,
@@ -329,7 +333,7 @@ class NoteRepository(
     }
 
     suspend fun emptyTrash() {
-        val trashed = notebookDao.getAllIncludingDeleted().filter { it.isDeleted }
+        val trashed = notebookDao.getAllIncludingDeleted().filter { it.isDeleted && !it.isDatabaseNotebook }
         trashed.forEach { deletePermanently(it.id) }
     }
 

@@ -44,11 +44,20 @@ interface NotebookDao {
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0 ORDER BY updatedAt DESC")
     fun observeAllActive(): Flow<List<NotebookEntity>>
 
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 0 AND isDatabaseNotebook = 0 ORDER BY updatedAt DESC")
+    fun observeLibraryActive(): Flow<List<NotebookEntity>>
+
     @Query("SELECT * FROM notebooks WHERE isDeleted = 1 ORDER BY updatedAt DESC")
     fun observeTrash(): Flow<List<NotebookEntity>>
 
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 AND isDatabaseNotebook = 0 ORDER BY updatedAt DESC")
+    fun observeLibraryTrash(): Flow<List<NotebookEntity>>
+
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0")
     suspend fun getAllActive(): List<NotebookEntity>
+
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 0 AND isDatabaseNotebook = 0")
+    suspend fun getLibraryActive(): List<NotebookEntity>
 
     @Query("SELECT * FROM notebooks")
     suspend fun getAllIncludingDeleted(): List<NotebookEntity>
@@ -224,4 +233,111 @@ interface SyncedBlockDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(items: List<SyncedBlockEntity>)
+}
+
+@Dao
+interface UserDatabaseDao {
+    @Query("SELECT * FROM user_databases WHERE isDeleted = 0 ORDER BY createdAt ASC")
+    fun observeAllActive(): Flow<List<UserDatabaseEntity>>
+
+    @Query("SELECT * FROM user_databases WHERE id = :id AND isDeleted = 0 LIMIT 1")
+    fun observeById(id: String): Flow<UserDatabaseEntity?>
+
+    @Query("SELECT * FROM user_databases WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): UserDatabaseEntity?
+
+    @Query("SELECT * FROM user_databases")
+    suspend fun getAllIncludingDeleted(): List<UserDatabaseEntity>
+
+    @Query("SELECT * FROM user_databases WHERE isDeleted = 0")
+    suspend fun getAllActive(): List<UserDatabaseEntity>
+
+    @Upsert
+    suspend fun upsert(database: UserDatabaseEntity)
+
+    @Query(
+        "UPDATE user_databases SET driveFileId = :driveFileId, syncStatus = :syncStatus, " +
+            "lastSyncedAt = :lastSyncedAt WHERE id = :id"
+    )
+    suspend fun updateSyncMetadata(id: String, driveFileId: String?, syncStatus: String, lastSyncedAt: Long)
+
+    @Query("UPDATE user_databases SET syncStatus = :syncStatus, updatedAt = :now WHERE id = :id")
+    suspend fun markDirty(id: String, syncStatus: String, now: Long)
+
+    @Query("UPDATE user_databases SET isDeleted = 1, syncStatus = :syncStatus, updatedAt = :now WHERE id = :id")
+    suspend fun markDeleted(id: String, syncStatus: String, now: Long)
+
+    @Query("DELETE FROM user_databases WHERE id = :id")
+    suspend fun hardDelete(id: String)
+}
+
+@Dao
+interface DatabaseRowDao {
+    @Query("SELECT * FROM database_rows WHERE databaseId = :databaseId AND isDeleted = 0 ORDER BY sortOrder ASC, createdAt ASC")
+    fun observeActiveByDatabase(databaseId: String): Flow<List<DatabaseRowEntity>>
+
+    @Query("SELECT * FROM database_rows WHERE databaseId = :databaseId AND isDeleted = 0 ORDER BY sortOrder ASC, createdAt ASC")
+    suspend fun getActiveByDatabase(databaseId: String): List<DatabaseRowEntity>
+
+    @Query("SELECT * FROM database_rows WHERE databaseId = :databaseId")
+    suspend fun getAllByDatabaseIncludingDeleted(databaseId: String): List<DatabaseRowEntity>
+
+    @Query("SELECT * FROM database_rows WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): DatabaseRowEntity?
+
+    @Query(
+        "SELECT r.* FROM database_rows r " +
+            "INNER JOIN user_databases d ON d.id = r.databaseId " +
+            "WHERE r.isDeleted = 0 AND d.isDeleted = 0 AND d.showInCalendar = 1 " +
+            "AND r.primaryDateEpochDay IS NOT NULL " +
+            "AND r.primaryDateEpochDay <= :endEpochDay " +
+            "AND COALESCE(r.primaryEndDateEpochDay, r.primaryDateEpochDay) >= :startEpochDay"
+    )
+    fun observeDatedRowsInWindow(startEpochDay: Long, endEpochDay: Long): Flow<List<DatabaseRowEntity>>
+
+    @Query("SELECT MAX(sortOrder) FROM database_rows WHERE databaseId = :databaseId")
+    suspend fun maxSortOrder(databaseId: String): Int?
+
+    @Upsert
+    suspend fun upsert(row: DatabaseRowEntity)
+
+    @Upsert
+    suspend fun upsertAll(rows: List<DatabaseRowEntity>)
+
+    @Query("UPDATE database_rows SET isDeleted = 1, updatedAt = :now WHERE id = :id")
+    suspend fun markDeleted(id: String, now: Long)
+
+    @Query("DELETE FROM database_rows WHERE id = :id")
+    suspend fun hardDelete(id: String)
+}
+
+@Dao
+interface CalendarEventDao {
+    @Query(
+        "SELECT * FROM calendar_events WHERE isDeleted = 0 AND recurrenceRule = 'NONE' " +
+            "AND startDateEpochDay <= :endEpochDay AND endDateEpochDay >= :startEpochDay " +
+            "ORDER BY startDateEpochDay ASC, COALESCE(startTimeMinutes, -1) ASC"
+    )
+    fun observeInWindow(startEpochDay: Long, endEpochDay: Long): Flow<List<CalendarEventEntity>>
+
+    @Query("SELECT * FROM calendar_events WHERE isDeleted = 0 AND recurrenceRule != 'NONE'")
+    fun observeRecurringActive(): Flow<List<CalendarEventEntity>>
+
+    @Query("SELECT * FROM calendar_events")
+    suspend fun getAllIncludingDeleted(): List<CalendarEventEntity>
+
+    @Query("SELECT * FROM calendar_events WHERE id = :id LIMIT 1")
+    suspend fun getById(id: String): CalendarEventEntity?
+
+    @Upsert
+    suspend fun upsert(event: CalendarEventEntity)
+
+    @Upsert
+    suspend fun upsertAll(events: List<CalendarEventEntity>)
+
+    @Query("UPDATE calendar_events SET isDeleted = 1, updatedAt = :now WHERE id = :id")
+    suspend fun markDeleted(id: String, now: Long)
+
+    @Query("DELETE FROM calendar_events WHERE id = :id")
+    suspend fun hardDelete(id: String)
 }

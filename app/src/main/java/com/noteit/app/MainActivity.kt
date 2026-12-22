@@ -15,6 +15,10 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.ui.calendar.CalendarScreen
+import com.noteit.app.ui.calendar.CalendarViewModel
+import com.noteit.app.ui.databases.DatabaseScreen
+import com.noteit.app.ui.databases.DatabaseViewModel
 import com.noteit.app.ui.editor.EditorScreen
 import com.noteit.app.ui.editor.EditorViewModel
 import com.noteit.app.ui.library.LibraryScreen
@@ -54,7 +58,41 @@ class MainActivity : ComponentActivity() {
                                 container.tabsManager.openTab(id)
                                 navController.navigate("editor/$id")
                             },
-                            onOpenSettings = { navController.navigate("settings") }
+                            onOpenSettings = { navController.navigate("settings") },
+                            databaseContent = { dbId, isWide, onOpenDrawer ->
+                                val dbVm: DatabaseViewModel = viewModel(
+                                    key = "db-$dbId",
+                                    factory = simpleFactory { DatabaseViewModel(container, dbId) }
+                                )
+                                DatabaseScreen(
+                                    viewModel = dbVm,
+                                    isWideScreen = isWide,
+                                    onOpenDrawer = onOpenDrawer,
+                                    onOpenNotebook = { nbId ->
+                                        container.tabsManager.openTab(nbId)
+                                        navController.navigate("editor/$nbId")
+                                    }
+                                )
+                            },
+                            calendarContent = { isWide, onOpenDrawer, onOpenDatabase ->
+                                val calVm: CalendarViewModel = viewModel(
+                                    key = "calendar-main",
+                                    factory = simpleFactory { CalendarViewModel(container) }
+                                )
+                                CalendarScreen(
+                                    viewModel = calVm,
+                                    isWideScreen = isWide,
+                                    onOpenDrawer = onOpenDrawer,
+                                    onOpenNotebook = { nbId, pageIdx ->
+                                        container.tabsManager.openTab(nbId)
+                                        if (pageIdx != null) {
+                                            container.tabsManager.updatePageIndex(nbId, pageIdx)
+                                        }
+                                        navController.navigate("editor/$nbId")
+                                    },
+                                    onOpenDatabase = onOpenDatabase
+                                )
+                            }
                         )
                     }
 

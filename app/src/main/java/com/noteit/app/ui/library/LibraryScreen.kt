@@ -43,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
@@ -121,6 +122,8 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.local.UserDatabaseEntity
+import com.noteit.app.ui.databases.CreateDatabaseDialog
 import com.noteit.app.model.CoverColorPalette
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.NotionPageTemplate
@@ -135,6 +138,12 @@ import com.noteit.app.ui.theme.WarningAmber
 import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.launch
 
+sealed interface WorkspaceDestination {
+    data object Notes : WorkspaceDestination
+    data object Calendar : WorkspaceDestination
+    data class Database(val databaseId: String) : WorkspaceDestination
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(
@@ -142,7 +151,9 @@ fun LibraryScreen(
     openTabCount: Int = 0,
     onResumeTabs: () -> Unit = {},
     onOpenNotebook: (String) -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    databaseContent: @Composable (databaseId: String, isWideScreen: Boolean, onOpenDrawer: () -> Unit) -> Unit = { _, _, _ -> },
+    calendarContent: @Composable (isWideScreen: Boolean, onOpenDrawer: () -> Unit, onOpenDatabase: (String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
     val state by viewModel.uiState.collectAsState()
     val statusMessage by viewModel.statusMessage.collectAsState()
@@ -152,6 +163,10 @@ fun LibraryScreen(
     val scope = rememberCoroutineScope()
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val snackbarHostState = remember { SnackbarHostState() }
+
+    var activeDestination by remember { mutableStateOf<WorkspaceDestination>(WorkspaceDestination.Notes) }
+    var showNewDatabaseDialog by remember { mutableStateOf(false) }
+    var editDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
 
     var showNewNotebookDialog by remember { mutableStateOf(false) }
     var showNewFolderDialog by remember { mutableStateOf(false) }
@@ -205,11 +220,33 @@ fun LibraryScreen(
         val sidebarContent: @Composable () -> Unit = {
             LibrarySidebar(
                 state = state,
+                activeDestination = activeDestination,
                 onSelectFilter = {
+                    activeDestination = WorkspaceDestination.Notes
                     viewModel.selectFilter(it)
                     if (!isWideScreen) scope.launch { drawerState.close() }
                 },
+                onSelectCalendar = {
+                    activeDestination = WorkspaceDestination.Calendar
+                    if (!isWideScreen) scope.launch { drawerState.close() }
+                },
+                onSelectDatabase = { dbId ->
+                    activeDestination = WorkspaceDestination.Database(dbId)
+                    if (!isWideScreen) scope.launch { drawerState.close() }
+                },
+                onNewDatabase = {
+                    showNewDatabaseDialog = true
+                },
+                onEditDatabase = { editDatabaseTarget = it },
+                onToggleDatabaseCalendar = { viewModel.toggleDatabaseShowInCalendar(it.id, it.showInCalendar) },
+                onDeleteDatabase = { target ->
+                    if ((activeDestination as? WorkspaceDestination.Database)?.databaseId == target.id) {
+                        activeDestination = WorkspaceDestination.Notes
+                    }
+                    viewModel.deleteDatabase(target.id)
+                },
                 onSelectFolder = {
+                    activeDestination = WorkspaceDestination.Notes
                     viewModel.selectFolder(it)
                     if (!isWideScreen) scope.launch { drawerState.close() }
                 },
@@ -616,6 +653,17 @@ fun LibraryScreen(
             }
         }
 
+        val openDrawerAction: () -> Unit = { scope.launch { drawerState.open() } }
+        val activeBody: @Composable () -> Unit = {
+            when (val dest = activeDestination) {
+                WorkspaceDestination.Notes -> mainContent()
+                WorkspaceDestination.Calendar -> calendarContent(isWideScreen, openDrawerAction) { dbId ->
+                    activeDestination = WorkspaceDestination.Database(dbId)
+                }
+                is WorkspaceDestination.Database -> databaseContent(dest.databaseId, isWideScreen, openDrawerAction)
+            }
+        }
+
         if (isWideScreen) {
             Row(modifier = Modifier.fillMaxSize()) {
                 Surface(
@@ -636,7 +684,7 @@ fun LibraryScreen(
                     }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
-                    mainContent()
+                    activeBody()
                 }
             }
         } else {
@@ -648,9 +696,37 @@ fun LibraryScreen(
                     }
                 }
             ) {
-                mainContent()
+                activeBody()
             }
         }
+    }
+
+    if (showNewDatabaseDialog) {
+        CreateDatabaseDialog(
+            onDismiss = { showNewDatabaseDialog = false },
+            onConfirm = { name, icon, colorHex, template ->
+                showNewDatabaseDialog = false
+                viewModel.createDatabase(name, icon, colorHex, template) { dbId ->
+                    activeDestination = WorkspaceDestination.Database(dbId)
+                    if (drawerState.isOpen) scope.launch { drawerState.close() }
+                }
+            }
+        )
+    }
+
+    editDatabaseTarget?.let { target ->
+        CreateDatabaseDialog(
+            dialogTitle = "Edit Database",
+            initialName = target.name,
+            initialIcon = target.icon,
+            initialColor = target.colorHex,
+            showTemplates = false,
+            onDismiss = { editDatabaseTarget = null },
+            onConfirm = { name, icon, colorHex, _ ->
+                viewModel.updateDatabaseAppearance(target.id, name, icon, colorHex)
+                editDatabaseTarget = null
+            }
+        )
     }
 
     if (showNewNotebookDialog) {
@@ -725,7 +801,14 @@ fun LibraryScreen(
 @Composable
 private fun LibrarySidebar(
     state: LibraryUiState,
+    activeDestination: WorkspaceDestination,
     onSelectFilter: (LibraryFilter) -> Unit,
+    onSelectCalendar: () -> Unit,
+    onSelectDatabase: (String) -> Unit,
+    onNewDatabase: () -> Unit,
+    onEditDatabase: (UserDatabaseEntity) -> Unit,
+    onToggleDatabaseCalendar: (UserDatabaseEntity) -> Unit,
+    onDeleteDatabase: (UserDatabaseEntity) -> Unit,
     onSelectFolder: (String?) -> Unit,
     onOpenNotebook: (String) -> Unit,
     onNewFolder: () -> Unit,
@@ -783,45 +866,136 @@ private fun LibrarySidebar(
 
         Spacer(Modifier.height(16.dp))
 
+        val isNotes = activeDestination is WorkspaceDestination.Notes
         SidebarFilterItem(
             label = "All Notes",
             icon = Icons.Default.Description,
             count = state.allCount,
-            selected = state.filter == LibraryFilter.ALL && state.selectedFolderId == null,
+            selected = isNotes && state.filter == LibraryFilter.ALL && state.selectedFolderId == null,
             onClick = { onSelectFilter(LibraryFilter.ALL) }
         )
         SidebarFilterItem(
             label = "Favorites",
             icon = Icons.Default.Star,
             count = state.favCount,
-            selected = state.filter == LibraryFilter.FAVORITES,
+            selected = isNotes && state.filter == LibraryFilter.FAVORITES,
             onClick = { onSelectFilter(LibraryFilter.FAVORITES) }
         )
         SidebarFilterItem(
             label = "Recent",
             icon = Icons.Default.Schedule,
             count = null,
-            selected = state.filter == LibraryFilter.RECENT,
+            selected = isNotes && state.filter == LibraryFilter.RECENT,
             onClick = { onSelectFilter(LibraryFilter.RECENT) }
         )
         SidebarFilterItem(
             label = "PDFs",
             icon = Icons.Default.PictureAsPdf,
             count = state.pdfCount,
-            selected = state.filter == LibraryFilter.PDFS,
+            selected = isNotes && state.filter == LibraryFilter.PDFS,
             onClick = { onSelectFilter(LibraryFilter.PDFS) }
         )
         SidebarFilterItem(
             label = "Trash",
             icon = Icons.Default.Delete,
             count = state.trashCount.takeIf { it > 0 },
-            selected = state.filter == LibraryFilter.TRASH,
+            selected = isNotes && state.filter == LibraryFilter.TRASH,
             onClick = { onSelectFilter(LibraryFilter.TRASH) }
         )
+        Spacer(Modifier.height(6.dp))
+        SidebarFilterItem(
+            label = "Calendar",
+            icon = Icons.Default.CalendarMonth,
+            count = remember { java.time.LocalDate.now().dayOfMonth },
+            selected = activeDestination is WorkspaceDestination.Calendar,
+            onClick = onSelectCalendar
+        )
 
-        Spacer(Modifier.height(16.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         Spacer(Modifier.height(12.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(Modifier.height(8.dp))
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                "DATABASES",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontWeight = FontWeight.SemiBold
+            )
+            IconButton(onClick = onNewDatabase, modifier = Modifier.size(28.dp)) {
+                Icon(Icons.Default.Add, contentDescription = "Add database", modifier = Modifier.size(18.dp))
+            }
+        }
+        if (state.databases.isEmpty()) {
+            Text(
+                "Tap + to add a database",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                state.databases.forEach { db ->
+                    val selected = (activeDestination as? WorkspaceDestination.Database)?.databaseId == db.id
+                    var menuOpen by remember { mutableStateOf(false) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable { onSelectDatabase(db.id) }
+                            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
+                    ) {
+                        Text(db.icon, fontSize = 15.sp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            db.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Box {
+                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
+                                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(15.dp))
+                            }
+                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                                DropdownMenuItem(
+                                    text = { Text("Rename / Style") },
+                                    onClick = { menuOpen = false; onEditDatabase(db) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(if (db.showInCalendar) "Hide from Calendar" else "Show on Calendar") },
+                                    onClick = { menuOpen = false; onToggleDatabaseCalendar(db) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("Delete") },
+                                    onClick = { menuOpen = false; onDeleteDatabase(db) }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(Modifier.height(8.dp))
 
         Row(
             modifier = Modifier
@@ -842,9 +1016,7 @@ private fun LibrarySidebar(
         }
 
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState()),
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             if (state.folders.isEmpty()) {
@@ -876,6 +1048,7 @@ private fun LibrarySidebar(
                     )
                 }
             }
+        }
         }
 
         Spacer(Modifier.height(10.dp))

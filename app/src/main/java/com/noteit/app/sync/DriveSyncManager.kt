@@ -15,8 +15,10 @@ import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.local.SyncedBlockEntity
 import com.noteit.app.data.preferences.UserPreferencesRepository
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.data.repository.PlannerRepository
 import com.noteit.app.model.AccountPresetsPayload
 import com.noteit.app.model.AccountSyncedBlocksPayload
+import com.noteit.app.model.CalendarEventsPayload
 import com.noteit.app.model.FolderSyncRecord
 import com.noteit.app.model.FoldersIndexPayload
 import com.noteit.app.model.NotebookExportBundle
@@ -24,9 +26,12 @@ import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.PenPresetBundle
+import com.noteit.app.model.PlannerEngine
+import com.noteit.app.model.PlannerSerializer
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.SyncedBlockRecord
+import com.noteit.app.model.UserDatabaseExportBundle
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.pdf.PdfPageCache
 import kotlinx.coroutines.CancellationException
@@ -79,6 +84,7 @@ data class SyncUiState(
 class DriveSyncManager(
     private val context: Context,
     private val repository: NoteRepository,
+    private val plannerRepository: PlannerRepository,
     private val prefsRepo: UserPreferencesRepository,
     private val authManager: GoogleDriveAuthManager,
     private val apiClient: GoogleDriveApiClient,
@@ -509,9 +515,11 @@ class DriveSyncManager(
             }
         }
 
-        // 5. Sync account-level Live Synced Blocks & Pen Presets (compressed in appDataFolder)
+        // 5. Sync account-level Live Synced Blocks, Pen Presets, Custom Databases & Calendar Events (compressed in appDataFolder)
         syncAccountSyncedBlocks(token, appDataItems)
         syncAccountPenPresets(token, appDataItems)
+        runCatching { syncUserDatabases(token, appDataItems) }
+        runCatching { syncCalendarEvents(token, appDataItems) }
 
         // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (skipped while actively writing unless manual)
         var pdfResult = PdfSyncResult()
@@ -749,7 +757,8 @@ class DriveSyncManager(
             createdAt = notebook.createdAt,
             updatedAt = notebook.updatedAt,
             pages = pageBundles,
-            embeddedImagesBase64 = embeddedImages
+            embeddedImagesBase64 = embeddedImages,
+            isDatabaseNotebook = notebook.isDatabaseNotebook
         )
 
         val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
@@ -890,6 +899,7 @@ class DriveSyncManager(
             pageCount = bundle.pages.size.coerceAtLeast(1),
             isFavorite = bundle.isFavorite,
             isDeleted = false,
+            isDatabaseNotebook = bundle.isDatabaseNotebook,
             driveFileId = remote.id,
             drivePdfFileId = existingDrivePdfFileId,
             driveSourcePdfFileId = sourcePdfRemoteId,
@@ -958,7 +968,7 @@ class DriveSyncManager(
 
         val targets = mutableListOf<PdfTarget>()
         val skippedLargeNames = mutableListOf<String>()
-        val activeNotebooks = repository.getAllNotebooksIncludingDeleted().filterNot { it.isDeleted }
+        val activeNotebooks = repository.getAllNotebooksIncludingDeleted().filter { !it.isDeleted && !it.isDatabaseNotebook }
         for (nb in activeNotebooks) {
             val pages = repository.getPages(nb.id)
             if (pages.isEmpty()) continue
@@ -1151,6 +1161,136 @@ class DriveSyncManager(
             if (uploaded) {
                 prefsRepo.setPenPresetsUpdatedAt(uploadTs)
             }
+        }
+    }
+
+    private suspend fun syncUserDatabases(token: String, appDataItems: List<RemoteDriveItem>) {
+        val localDatabases = plannerRepository.getAllDatabasesIncludingDeleted()
+        val remoteDatabases = appDataItems.filter { item ->
+            !item.trashed && (
+                item.itemKind == DriveSyncPlanner.KIND_USER_DATABASE ||
+                    item.name.startsWith(DriveSyncPlanner.DATABASE_GZ_PREFIX)
+                )
+        }
+        val remoteById = remoteDatabases.associateBy { it.id }
+        val remoteByLocalId = remoteDatabases.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
+        val matchedRemoteIds = mutableSetOf<String>()
+
+        for (db in localDatabases) {
+            val remote = db.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[db.id]
+            if (remote != null) matchedRemoteIds.add(remote.id)
+
+            val localDirty = db.syncStatus == SyncStatus.DIRTY.name ||
+                db.syncStatus == SyncStatus.LOCAL_ONLY.name ||
+                db.updatedAt > db.lastSyncedAt
+            val remoteChanged = remote != null && remote.modifiedTimeMs > db.lastSyncedAt + 2000L
+
+            if (!localDirty && !remoteChanged && remote != null) continue
+
+            val localBundle = plannerRepository.exportDatabaseBundle(db.id) ?: continue
+            val finalBundle = if (remote != null && remoteChanged) {
+                val remoteBundle = runCatching {
+                    val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remote.id)).toString(Charsets.UTF_8)
+                    PlannerSerializer.json.decodeFromString<UserDatabaseExportBundle>(raw)
+                }.getOrNull()
+                if (remoteBundle != null) {
+                    val merged = PlannerEngine.mergeDatabaseBundles(localBundle, remoteBundle)
+                    UserDatabaseExportBundle(
+                        id = merged.id,
+                        name = merged.name,
+                        icon = merged.icon,
+                        colorHex = merged.colorHex,
+                        schema = merged.schema,
+                        views = merged.views,
+                        showInCalendar = merged.showInCalendar,
+                        isDeleted = merged.isDeleted,
+                        createdAt = merged.createdAt,
+                        updatedAt = merged.updatedAt,
+                        rows = merged.rows
+                    )
+                } else localBundle
+            } else localBundle
+
+            val now = System.currentTimeMillis()
+            val shouldUpload = localDirty || remote == null
+            var remoteId = remote?.id
+            var syncedTs = maxOf(now, remote?.modifiedTimeMs ?: 0L)
+            if (shouldUpload) {
+                val compressed = GzipCodec.compress(
+                    PlannerSerializer.json.encodeToString(finalBundle).toByteArray(Charsets.UTF_8)
+                )
+                val uploaded = apiClient.uploadAppDataFile(
+                    token = token,
+                    existingFileId = remote?.id,
+                    name = "${DriveSyncPlanner.DATABASE_GZ_PREFIX}${db.id}${DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX}",
+                    mimeType = MIME_GZIP,
+                    bytes = compressed,
+                    appProperties = mapOf(
+                        "noteit_id" to db.id,
+                        "noteit_kind" to DriveSyncPlanner.KIND_USER_DATABASE
+                    )
+                )
+                remoteId = uploaded.id
+                syncedTs = maxOf(now, uploaded.modifiedTimeMs)
+            }
+
+            plannerRepository.applyMergedDatabase(
+                merged = PlannerEngine.mergeDatabaseBundles(null, finalBundle),
+                driveFileId = remoteId,
+                syncedAt = syncedTs
+            )
+        }
+
+        // Pull brand-new databases from Drive
+        for (remote in remoteDatabases) {
+            if (remote.id in matchedRemoteIds) continue
+            runCatching {
+                val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remote.id)).toString(Charsets.UTF_8)
+                val bundle = PlannerSerializer.json.decodeFromString<UserDatabaseExportBundle>(raw)
+                val merged = PlannerEngine.mergeDatabaseBundles(null, bundle)
+                val syncedTs = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
+                plannerRepository.applyMergedDatabase(merged, remote.id, syncedTs)
+            }
+        }
+    }
+
+    private suspend fun syncCalendarEvents(token: String, appDataItems: List<RemoteDriveItem>) {
+        val localRecords = plannerRepository.getAllCalendarEventsIncludingDeleted().map {
+            with(plannerRepository) { it.toSyncRecord() }
+        }
+        val remoteMeta = appDataItems.firstOrNull {
+            !it.trashed && (
+                it.itemKind == DriveSyncPlanner.KIND_CALENDAR_EVENTS ||
+                    it.name == DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE
+                )
+        }
+        val remoteRecords = if (remoteMeta != null) {
+            runCatching {
+                val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
+                PlannerSerializer.json.decodeFromString<CalendarEventsPayload>(raw).events
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val merged = PlannerEngine.mergeCalendarEvents(localRecords, remoteRecords)
+        if (merged.isEmpty()) return
+
+        plannerRepository.upsertSyncedCalendarEvents(merged)
+        val payload = CalendarEventsPayload(updatedAt = System.currentTimeMillis(), events = merged)
+        val compressed = GzipCodec.compress(
+            PlannerSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+        )
+        runCatching {
+            apiClient.uploadAppDataFile(
+                token = token,
+                existingFileId = remoteMeta?.id,
+                name = DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE,
+                mimeType = MIME_GZIP,
+                bytes = compressed,
+                appProperties = mapOf(
+                    "noteit_id" to "account-calendar-events",
+                    "noteit_kind" to DriveSyncPlanner.KIND_CALENDAR_EVENTS
+                )
+            )
         }
     }
 

@@ -1,0 +1,568 @@
+package com.noteit.app.data.repository
+
+import androidx.room.withTransaction
+import com.noteit.app.data.local.CalendarEventEntity
+import com.noteit.app.data.local.DatabaseRowEntity
+import com.noteit.app.data.local.NoteItDatabase
+import com.noteit.app.data.local.UserDatabaseEntity
+import com.noteit.app.model.CalendarEventSyncRecord
+import com.noteit.app.model.CellValue
+import com.noteit.app.model.CoverStyle
+import com.noteit.app.model.DatabaseFactory
+import com.noteit.app.model.DatabaseProperty
+import com.noteit.app.model.DatabaseRowSyncRecord
+import com.noteit.app.model.DatabaseSchema
+import com.noteit.app.model.DatabaseStarterTemplate
+import com.noteit.app.model.MergedDatabaseResult
+import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.PlannerSerializer
+import com.noteit.app.model.PropertyType
+import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.SavedDatabaseView
+import com.noteit.app.model.SyncStatus
+import com.noteit.app.model.UserDatabaseExportBundle
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
+import java.util.UUID
+
+data class CalendarWindowBundle(
+    val datedRows: List<DatabaseRowEntity>,
+    val events: List<CalendarEventEntity>,
+    val recurringEvents: List<CalendarEventEntity>
+)
+
+class PlannerRepository(
+    private val db: NoteItDatabase,
+    private val noteRepository: NoteRepository
+) {
+    private val databaseDao = db.userDatabaseDao()
+    private val rowDao = db.databaseRowDao()
+    private val eventDao = db.calendarEventDao()
+
+    var onLocalDataChanged: (() -> Unit)? = null
+
+    private fun notifyChanged() {
+        onLocalDataChanged?.invoke()
+    }
+
+    // region Observe
+    fun observeDatabases(): Flow<List<UserDatabaseEntity>> = databaseDao.observeAllActive()
+    fun observeDatabase(id: String): Flow<UserDatabaseEntity?> = databaseDao.observeById(id)
+    fun observeRows(databaseId: String): Flow<List<DatabaseRowEntity>> = rowDao.observeActiveByDatabase(databaseId)
+
+    fun observeCalendarEntriesInWindow(startEpochDay: Long, endEpochDay: Long): Flow<CalendarWindowBundle> {
+        return combine(
+            rowDao.observeDatedRowsInWindow(startEpochDay, endEpochDay),
+            eventDao.observeInWindow(startEpochDay, endEpochDay),
+            eventDao.observeRecurringActive()
+        ) { rows, events, recurring ->
+            CalendarWindowBundle(
+                datedRows = rows,
+                events = events,
+                recurringEvents = recurring
+            )
+        }
+    }
+    // endregion
+
+    // region Databases CRUD
+    suspend fun getAllDatabasesIncludingDeleted(): List<UserDatabaseEntity> = databaseDao.getAllIncludingDeleted()
+    suspend fun getAllActiveDatabases(): List<UserDatabaseEntity> = databaseDao.getAllActive()
+    suspend fun getDatabaseById(id: String): UserDatabaseEntity? = databaseDao.getById(id)
+    suspend fun getAllRowsIncludingDeleted(databaseId: String): List<DatabaseRowEntity> =
+        rowDao.getAllByDatabaseIncludingDeleted(databaseId)
+
+    suspend fun createDatabase(
+        name: String,
+        icon: String = "📋",
+        colorHex: String = "#4F46E5",
+        template: DatabaseStarterTemplate = DatabaseStarterTemplate.BLANK
+    ): UserDatabaseEntity {
+        val now = System.currentTimeMillis()
+        val bp = DatabaseFactory.createFromTemplate(
+            name = name,
+            icon = icon,
+            colorHex = colorHex,
+            template = template
+        )
+        val entity = UserDatabaseEntity(
+            id = bp.id,
+            name = bp.name,
+            icon = bp.icon,
+            colorHex = bp.colorHex,
+            schemaJson = PlannerSerializer.encodeSchema(bp.schema),
+            viewsJson = PlannerSerializer.encodeViews(bp.views),
+            showInCalendar = true,
+            isDeleted = false,
+            syncStatus = SyncStatus.DIRTY.name,
+            createdAt = now,
+            updatedAt = now,
+            lastSyncedAt = 0L
+        )
+        databaseDao.upsert(entity)
+        notifyChanged()
+        return entity
+    }
+
+    suspend fun updateDatabaseAppearance(
+        id: String,
+        name: String,
+        icon: String,
+        colorHex: String
+    ) {
+        val existing = databaseDao.getById(id) ?: return
+        databaseDao.upsert(
+            existing.copy(
+                name = name.trim().ifEmpty { existing.name },
+                icon = icon.ifBlank { existing.icon },
+                colorHex = colorHex.ifBlank { existing.colorHex },
+                syncStatus = SyncStatus.DIRTY.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+    }
+
+    suspend fun setDatabaseShowInCalendar(id: String, show: Boolean) {
+        val existing = databaseDao.getById(id) ?: return
+        if (existing.showInCalendar == show) return
+        databaseDao.upsert(
+            existing.copy(
+                showInCalendar = show,
+                syncStatus = SyncStatus.DIRTY.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+    }
+
+    suspend fun updateSchema(databaseId: String, schema: DatabaseSchema) {
+        val existing = databaseDao.getById(databaseId) ?: return
+        val now = System.currentTimeMillis()
+        val orderedProps = schema.properties.mapIndexed { idx, p -> p.copy(sortOrder = idx) }
+        val updatedSchema = DatabaseSchema(orderedProps)
+        val oldViews = PlannerSerializer.decodeViews(existing.viewsJson)
+        val validPropIds = orderedProps.mapTo(HashSet()) { it.id }
+        val cleanedViews = oldViews.map { view ->
+            val cleanedVisible = view.visiblePropertyIds.filter { it in validPropIds }
+                .ifEmpty { orderedProps.map { it.id } }
+            view.copy(
+                visiblePropertyIds = cleanedVisible,
+                filters = view.filters.filter { it.propertyId in validPropIds },
+                sorts = view.sorts.filter { it.propertyId in validPropIds },
+                groupByPropertyId = view.groupByPropertyId?.takeIf { it in validPropIds },
+                subGroupByPropertyId = view.subGroupByPropertyId?.takeIf { it in validPropIds },
+                calendarDatePropertyId = view.calendarDatePropertyId?.takeIf { it in validPropIds }
+            )
+        }
+
+        // Re-index primary date fields across active rows when the first DATE property may have changed
+        val primaryDatePropId = orderedProps.firstOrNull { it.type == PropertyType.DATE }?.id
+        val activeRows = rowDao.getActiveByDatabase(databaseId)
+        val updatedRows = activeRows.map { row ->
+            val props = PlannerSerializer.decodeProps(row.propsJson)
+            val dateCell = primaryDatePropId?.let { props[it] }
+            row.copy(
+                primaryDateEpochDay = dateCell?.dateEpochDay,
+                primaryEndDateEpochDay = dateCell?.endDateEpochDay,
+                primaryStartTimeMinutes = dateCell?.startTimeMinutes,
+                primaryEndTimeMinutes = dateCell?.endTimeMinutes
+            )
+        }
+
+        db.withTransaction {
+            databaseDao.upsert(
+                existing.copy(
+                    schemaJson = PlannerSerializer.encodeSchema(updatedSchema),
+                    viewsJson = PlannerSerializer.encodeViews(cleanedViews),
+                    syncStatus = SyncStatus.DIRTY.name,
+                    updatedAt = now
+                )
+            )
+            if (updatedRows.isNotEmpty()) {
+                rowDao.upsertAll(updatedRows)
+            }
+        }
+        notifyChanged()
+    }
+
+    suspend fun updateViews(databaseId: String, views: List<SavedDatabaseView>) {
+        val existing = databaseDao.getById(databaseId) ?: return
+        databaseDao.upsert(
+            existing.copy(
+                viewsJson = PlannerSerializer.encodeViews(views),
+                syncStatus = SyncStatus.DIRTY.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+    }
+
+    suspend fun deleteDatabase(databaseId: String) {
+        val existing = databaseDao.getById(databaseId) ?: return
+        val schema = PlannerSerializer.decodeSchema(existing.schemaJson)
+        val notebookPropIds = schema.properties.filter { it.type == PropertyType.NOTEBOOK }.map { it.id }
+        val activeRows = rowDao.getActiveByDatabase(databaseId)
+        val linkedNotebookIds = mutableSetOf<String>()
+        if (notebookPropIds.isNotEmpty()) {
+            activeRows.forEach { row ->
+                val props = PlannerSerializer.decodeProps(row.propsJson)
+                notebookPropIds.forEach { propId ->
+                    props[propId]?.notebookId?.takeIf { it.isNotBlank() }?.let { linkedNotebookIds.add(it) }
+                }
+            }
+        }
+        val now = System.currentTimeMillis()
+        databaseDao.markDeleted(databaseId, SyncStatus.DIRTY.name, now)
+        linkedNotebookIds.forEach { nbId ->
+            noteRepository.moveToTrash(nbId)
+        }
+        notifyChanged()
+    }
+    // endregion
+
+    // region Rows CRUD
+    suspend fun createRow(
+        databaseId: String,
+        title: String,
+        initialProps: Map<String, CellValue> = emptyMap()
+    ): DatabaseRowEntity? {
+        val dbEntity = databaseDao.getById(databaseId) ?: return null
+        val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+        val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
+        val primaryDateCell = primaryDatePropId?.let { initialProps[it] }
+        val now = System.currentTimeMillis()
+        val nextSort = (rowDao.maxSortOrder(databaseId) ?: -1) + 1
+        val row = DatabaseRowEntity(
+            id = UUID.randomUUID().toString(),
+            databaseId = databaseId,
+            title = title.trim().ifEmpty { "Untitled" },
+            propsJson = PlannerSerializer.encodeProps(initialProps),
+            primaryDateEpochDay = primaryDateCell?.dateEpochDay,
+            primaryEndDateEpochDay = primaryDateCell?.endDateEpochDay,
+            primaryStartTimeMinutes = primaryDateCell?.startTimeMinutes,
+            primaryEndTimeMinutes = primaryDateCell?.endTimeMinutes,
+            sortOrder = nextSort,
+            isDeleted = false,
+            createdAt = now,
+            updatedAt = now
+        )
+        db.withTransaction {
+            rowDao.upsert(row)
+            databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
+        }
+        notifyChanged()
+        return row
+    }
+
+    suspend fun updateRow(
+        databaseId: String,
+        rowId: String,
+        title: String,
+        props: Map<String, CellValue>
+    ) {
+        val existing = rowDao.getById(rowId) ?: return
+        val dbEntity = databaseDao.getById(databaseId) ?: return
+        val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+        val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
+        val primaryDateCell = primaryDatePropId?.let { props[it] }
+        val now = System.currentTimeMillis()
+        val updated = existing.copy(
+            title = title.trim().ifEmpty { "Untitled" },
+            propsJson = PlannerSerializer.encodeProps(props),
+            primaryDateEpochDay = primaryDateCell?.dateEpochDay,
+            primaryEndDateEpochDay = primaryDateCell?.endDateEpochDay,
+            primaryStartTimeMinutes = primaryDateCell?.startTimeMinutes,
+            primaryEndTimeMinutes = primaryDateCell?.endTimeMinutes,
+            updatedAt = now
+        )
+        db.withTransaction {
+            rowDao.upsert(updated)
+            databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
+        }
+        notifyChanged()
+    }
+
+    suspend fun updateRowCell(
+        databaseId: String,
+        rowId: String,
+        property: DatabaseProperty,
+        value: CellValue?
+    ) {
+        val existing = rowDao.getById(rowId) ?: return
+        val currentProps = PlannerSerializer.decodeProps(existing.propsJson).toMutableMap()
+        if (value == null) {
+            currentProps.remove(property.id)
+        } else {
+            currentProps[property.id] = value
+        }
+        updateRow(databaseId, rowId, existing.title, currentProps)
+    }
+
+    suspend fun deleteRow(databaseId: String, rowId: String) {
+        val existing = rowDao.getById(rowId) ?: return
+        val dbEntity = databaseDao.getById(databaseId)
+        val linkedNotebookIds = mutableSetOf<String>()
+        if (dbEntity != null) {
+            val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+            val props = PlannerSerializer.decodeProps(existing.propsJson)
+            schema.properties.filter { it.type == PropertyType.NOTEBOOK }.forEach { prop ->
+                props[prop.id]?.notebookId?.takeIf { it.isNotBlank() }?.let { linkedNotebookIds.add(it) }
+            }
+        }
+        val now = System.currentTimeMillis()
+        db.withTransaction {
+            rowDao.markDeleted(rowId, now)
+            databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
+        }
+        linkedNotebookIds.forEach { nbId ->
+            noteRepository.moveToTrash(nbId)
+        }
+        notifyChanged()
+    }
+
+    /**
+     * Returns the existing valid notebook attached to a Notebook cell, or creates a new hidden
+     * database-owned notebook (`isDatabaseNotebook = true`) so it never appears in Library "All Notes".
+     */
+    suspend fun createOrGetNotebookForCell(
+        databaseId: String,
+        rowId: String,
+        propertyId: String,
+        defaultTitle: String? = null,
+        coverColorHex: String? = null
+    ): String? {
+        val row = rowDao.getById(rowId) ?: return null
+        val dbEntity = databaseDao.getById(databaseId) ?: return null
+        val props = PlannerSerializer.decodeProps(row.propsJson).toMutableMap()
+        val existingNbId = props[propertyId]?.notebookId
+        if (!existingNbId.isNullOrBlank()) {
+            val existingNb = noteRepository.getNotebookById(existingNbId)
+            if (existingNb != null && !existingNb.isDeleted) {
+                return existingNb.id
+            }
+        }
+
+        val nbTitle = (defaultTitle ?: row.title).trim().ifEmpty { "Untitled Note" }
+        val nb = noteRepository.createNotebook(
+            title = nbTitle,
+            folderId = null,
+            coverColorHex = coverColorHex ?: dbEntity.colorHex,
+            coverStyle = CoverStyle.MINIMAL,
+            template = PaperTemplate.RULED,
+            paperColorHex = "#FFFFFF",
+            isDatabaseNotebook = true
+        )
+        props[propertyId] = CellValue(notebookId = nb.id)
+        updateRow(databaseId, rowId, row.title, props)
+        return nb.id
+    }
+
+    suspend fun unlinkNotebookFromCell(databaseId: String, rowId: String, propertyId: String) {
+        val row = rowDao.getById(rowId) ?: return
+        val props = PlannerSerializer.decodeProps(row.propsJson).toMutableMap()
+        val nbId = props[propertyId]?.notebookId
+        props.remove(propertyId)
+        updateRow(databaseId, rowId, row.title, props)
+        if (!nbId.isNullOrBlank()) {
+            noteRepository.moveToTrash(nbId)
+        }
+    }
+    // endregion
+
+    // region Calendar Events CRUD
+    suspend fun getAllCalendarEventsIncludingDeleted(): List<CalendarEventEntity> =
+        eventDao.getAllIncludingDeleted()
+
+    suspend fun getCalendarEventById(id: String): CalendarEventEntity? = eventDao.getById(id)
+
+    suspend fun createCalendarEvent(
+        title: String,
+        description: String = "",
+        location: String = "",
+        colorHex: String = "#4F46E5",
+        startDateEpochDay: Long,
+        endDateEpochDay: Long = startDateEpochDay,
+        startTimeMinutes: Int? = null,
+        endTimeMinutes: Int? = null,
+        isAllDay: Boolean = true,
+        recurrenceRule: RecurrenceRule = RecurrenceRule.NONE,
+        linkedNotebookId: String? = null,
+        linkedPageIndex: Int? = null
+    ): CalendarEventEntity {
+        val now = System.currentTimeMillis()
+        val safeEnd = maxOf(startDateEpochDay, endDateEpochDay)
+        val event = CalendarEventEntity(
+            id = UUID.randomUUID().toString(),
+            title = title.trim().ifEmpty { "Untitled Event" },
+            description = description.trim(),
+            location = location.trim(),
+            colorHex = colorHex.ifBlank { "#4F46E5" },
+            startDateEpochDay = startDateEpochDay,
+            endDateEpochDay = safeEnd,
+            startTimeMinutes = if (isAllDay) null else startTimeMinutes,
+            endTimeMinutes = if (isAllDay) null else endTimeMinutes,
+            isAllDay = isAllDay,
+            recurrenceRule = recurrenceRule.name,
+            linkedNotebookId = linkedNotebookId,
+            linkedPageIndex = linkedPageIndex,
+            isDeleted = false,
+            createdAt = now,
+            updatedAt = now
+        )
+        eventDao.upsert(event)
+        notifyChanged()
+        return event
+    }
+
+    suspend fun updateCalendarEvent(event: CalendarEventEntity) {
+        val safeEnd = maxOf(event.startDateEpochDay, event.endDateEpochDay)
+        eventDao.upsert(
+            event.copy(
+                title = event.title.trim().ifEmpty { "Untitled Event" },
+                endDateEpochDay = safeEnd,
+                startTimeMinutes = if (event.isAllDay) null else event.startTimeMinutes,
+                endTimeMinutes = if (event.isAllDay) null else event.endTimeMinutes,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+    }
+
+    suspend fun deleteCalendarEvent(id: String) {
+        eventDao.markDeleted(id, System.currentTimeMillis())
+        notifyChanged()
+    }
+    // endregion
+
+    // region Sync helpers
+    suspend fun exportDatabaseBundle(databaseId: String): UserDatabaseExportBundle? {
+        val dbEntity = databaseDao.getById(databaseId) ?: return null
+        val rows = rowDao.getAllByDatabaseIncludingDeleted(databaseId).map { it.toSyncRecord() }
+        return UserDatabaseExportBundle(
+            id = dbEntity.id,
+            name = dbEntity.name,
+            icon = dbEntity.icon,
+            colorHex = dbEntity.colorHex,
+            schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson),
+            views = PlannerSerializer.decodeViews(dbEntity.viewsJson),
+            showInCalendar = dbEntity.showInCalendar,
+            isDeleted = dbEntity.isDeleted,
+            createdAt = dbEntity.createdAt,
+            updatedAt = dbEntity.updatedAt,
+            rows = rows
+        )
+    }
+
+    suspend fun applyMergedDatabase(
+        merged: MergedDatabaseResult,
+        driveFileId: String?,
+        syncedAt: Long
+    ) {
+        db.withTransaction {
+            databaseDao.upsert(
+                UserDatabaseEntity(
+                    id = merged.id,
+                    name = merged.name,
+                    icon = merged.icon,
+                    colorHex = merged.colorHex,
+                    schemaJson = PlannerSerializer.encodeSchema(merged.schema),
+                    viewsJson = PlannerSerializer.encodeViews(merged.views),
+                    showInCalendar = merged.showInCalendar,
+                    isDeleted = merged.isDeleted,
+                    driveFileId = driveFileId,
+                    syncStatus = SyncStatus.SYNCED.name,
+                    createdAt = merged.createdAt,
+                    updatedAt = merged.updatedAt,
+                    lastSyncedAt = syncedAt
+                )
+            )
+            if (merged.rows.isNotEmpty()) {
+                rowDao.upsertAll(merged.rows.map { it.toEntity() })
+            }
+        }
+    }
+
+    suspend fun updateDatabaseSyncMetadata(
+        id: String,
+        driveFileId: String?,
+        syncStatus: SyncStatus,
+        lastSyncedAt: Long
+    ) {
+        databaseDao.updateSyncMetadata(id, driveFileId, syncStatus.name, lastSyncedAt)
+    }
+
+    suspend fun upsertSyncedCalendarEvents(records: List<CalendarEventSyncRecord>) {
+        if (records.isEmpty()) return
+        eventDao.upsertAll(records.map { it.toEntity() })
+    }
+
+    fun DatabaseRowEntity.toSyncRecord() = DatabaseRowSyncRecord(
+        id = id,
+        databaseId = databaseId,
+        title = title,
+        propsJson = propsJson,
+        primaryDateEpochDay = primaryDateEpochDay,
+        primaryEndDateEpochDay = primaryEndDateEpochDay,
+        primaryStartTimeMinutes = primaryStartTimeMinutes,
+        primaryEndTimeMinutes = primaryEndTimeMinutes,
+        sortOrder = sortOrder,
+        isDeleted = isDeleted,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+
+    fun DatabaseRowSyncRecord.toEntity() = DatabaseRowEntity(
+        id = id,
+        databaseId = databaseId,
+        title = title,
+        propsJson = propsJson,
+        primaryDateEpochDay = primaryDateEpochDay,
+        primaryEndDateEpochDay = primaryEndDateEpochDay,
+        primaryStartTimeMinutes = primaryStartTimeMinutes,
+        primaryEndTimeMinutes = primaryEndTimeMinutes,
+        sortOrder = sortOrder,
+        isDeleted = isDeleted,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+
+    fun CalendarEventEntity.toSyncRecord() = CalendarEventSyncRecord(
+        id = id,
+        title = title,
+        description = description,
+        location = location,
+        colorHex = colorHex,
+        startDateEpochDay = startDateEpochDay,
+        endDateEpochDay = endDateEpochDay,
+        startTimeMinutes = startTimeMinutes,
+        endTimeMinutes = endTimeMinutes,
+        isAllDay = isAllDay,
+        recurrenceRule = recurrenceRule,
+        linkedNotebookId = linkedNotebookId,
+        linkedPageIndex = linkedPageIndex,
+        isDeleted = isDeleted,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+
+    fun CalendarEventSyncRecord.toEntity() = CalendarEventEntity(
+        id = id,
+        title = title,
+        description = description,
+        location = location,
+        colorHex = colorHex,
+        startDateEpochDay = startDateEpochDay,
+        endDateEpochDay = endDateEpochDay,
+        startTimeMinutes = startTimeMinutes,
+        endTimeMinutes = endTimeMinutes,
+        isAllDay = isAllDay,
+        recurrenceRule = recurrenceRule,
+        linkedNotebookId = linkedNotebookId,
+        linkedPageIndex = linkedPageIndex,
+        isDeleted = isDeleted,
+        createdAt = createdAt,
+        updatedAt = updatedAt
+    )
+    // endregion
+}

@@ -27,7 +27,7 @@ data class FolderEntity(
 
 @Entity(
     tableName = "notebooks",
-    indices = [Index("folderId"), Index("isDeleted"), Index("isFavorite")]
+    indices = [Index("folderId"), Index("isDeleted"), Index("isFavorite"), Index("isDatabaseNotebook")]
 )
 data class NotebookEntity(
     @PrimaryKey val id: String,
@@ -41,6 +41,7 @@ data class NotebookEntity(
     val pageCount: Int = 1,
     val isFavorite: Boolean = false,
     val isDeleted: Boolean = false,
+    val isDatabaseNotebook: Boolean = false,
     val driveFileId: String? = null,
     val drivePdfFileId: String? = null,
     val driveSourcePdfFileId: String? = null,
@@ -96,4 +97,81 @@ data class SyncedBlockEntity(
     @PrimaryKey val syncGroupId: String,
     val payloadJson: String,
     val updatedAt: Long
+)
+
+@Entity(
+    tableName = "user_databases",
+    indices = [Index("isDeleted")]
+)
+data class UserDatabaseEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val icon: String = "📋",
+    val colorHex: String = "#4F46E5",
+    val schemaJson: String,
+    val viewsJson: String,
+    val showInCalendar: Boolean = true,
+    val isDeleted: Boolean = false,
+    val driveFileId: String? = null,
+    val syncStatus: String = SyncStatus.LOCAL_ONLY.name,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val lastSyncedAt: Long = 0L
+)
+
+@Entity(
+    tableName = "database_rows",
+    foreignKeys = [
+        ForeignKey(
+            entity = UserDatabaseEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["databaseId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [
+        Index("databaseId"),
+        Index(value = ["databaseId", "isDeleted", "sortOrder"]),
+        Index(value = ["primaryDateEpochDay", "isDeleted"])
+    ]
+)
+data class DatabaseRowEntity(
+    @PrimaryKey val id: String,
+    val databaseId: String,
+    val title: String,
+    val propsJson: String = "{}",
+    val primaryDateEpochDay: Long? = null,
+    val primaryEndDateEpochDay: Long? = null,
+    val primaryStartTimeMinutes: Int? = null,
+    val primaryEndTimeMinutes: Int? = null,
+    val sortOrder: Int = 0,
+    val isDeleted: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(
+    tableName = "calendar_events",
+    indices = [
+        Index("isDeleted"),
+        Index(value = ["startDateEpochDay", "endDateEpochDay", "isDeleted"])
+    ]
+)
+data class CalendarEventEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val description: String = "",
+    val location: String = "",
+    val colorHex: String = "#4F46E5",
+    val startDateEpochDay: Long,
+    val endDateEpochDay: Long,
+    val startTimeMinutes: Int? = null,
+    val endTimeMinutes: Int? = null,
+    val isAllDay: Boolean = true,
+    val recurrenceRule: String = com.noteit.app.model.RecurrenceRule.NONE.name,
+    val linkedNotebookId: String? = null,
+    val linkedPageIndex: Int? = null,
+    val isDeleted: Boolean = false,
+    val createdAt: Long = System.currentTimeMillis(),
+    val updatedAt: Long = System.currentTimeMillis()
 )

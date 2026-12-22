@@ -500,7 +500,8 @@ data class NotebookExportBundle(
     val createdAt: Long,
     val updatedAt: Long,
     val pages: List<PageExportBundle>,
-    val embeddedImagesBase64: Map<String, String> = emptyMap()
+    val embeddedImagesBase64: Map<String, String> = emptyMap(),
+    val isDatabaseNotebook: Boolean = false
 )
 
 object PaperColorPalette {

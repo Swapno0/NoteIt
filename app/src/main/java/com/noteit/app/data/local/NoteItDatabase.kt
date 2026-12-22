@@ -28,9 +28,12 @@ import kotlin.math.sin
         NotebookEntity::class,
         PageEntity::class,
         PenPresetEntity::class,
-        SyncedBlockEntity::class
+        SyncedBlockEntity::class,
+        UserDatabaseEntity::class,
+        DatabaseRowEntity::class,
+        CalendarEventEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class NoteItDatabase : RoomDatabase() {
@@ -39,6 +42,9 @@ abstract class NoteItDatabase : RoomDatabase() {
     abstract fun pageDao(): PageDao
     abstract fun penPresetDao(): PenPresetDao
     abstract fun syncedBlockDao(): SyncedBlockDao
+    abstract fun userDatabaseDao(): UserDatabaseDao
+    abstract fun databaseRowDao(): DatabaseRowDao
+    abstract fun calendarEventDao(): CalendarEventDao
 
     companion object {
         @Volatile
@@ -62,13 +68,80 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE notebooks ADD COLUMN isDatabaseNotebook INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_notebooks_isDatabaseNotebook ON notebooks (isDatabaseNotebook)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS user_databases (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "name TEXT NOT NULL, " +
+                        "icon TEXT NOT NULL, " +
+                        "colorHex TEXT NOT NULL, " +
+                        "schemaJson TEXT NOT NULL, " +
+                        "viewsJson TEXT NOT NULL, " +
+                        "showInCalendar INTEGER NOT NULL, " +
+                        "isDeleted INTEGER NOT NULL, " +
+                        "driveFileId TEXT, " +
+                        "syncStatus TEXT NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "lastSyncedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_user_databases_isDeleted ON user_databases (isDeleted)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS database_rows (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "databaseId TEXT NOT NULL, " +
+                        "title TEXT NOT NULL, " +
+                        "propsJson TEXT NOT NULL, " +
+                        "primaryDateEpochDay INTEGER, " +
+                        "primaryEndDateEpochDay INTEGER, " +
+                        "primaryStartTimeMinutes INTEGER, " +
+                        "primaryEndTimeMinutes INTEGER, " +
+                        "sortOrder INTEGER NOT NULL, " +
+                        "isDeleted INTEGER NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL, " +
+                        "FOREIGN KEY(databaseId) REFERENCES user_databases(id) ON UPDATE NO ACTION ON DELETE CASCADE)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_database_rows_databaseId ON database_rows (databaseId)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_database_rows_databaseId_isDeleted_sortOrder ON database_rows (databaseId, isDeleted, sortOrder)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_database_rows_primaryDateEpochDay_isDeleted ON database_rows (primaryDateEpochDay, isDeleted)")
+
+                db.execSQL(
+                    "CREATE TABLE IF NOT EXISTS calendar_events (" +
+                        "id TEXT NOT NULL PRIMARY KEY, " +
+                        "title TEXT NOT NULL, " +
+                        "description TEXT NOT NULL, " +
+                        "location TEXT NOT NULL, " +
+                        "colorHex TEXT NOT NULL, " +
+                        "startDateEpochDay INTEGER NOT NULL, " +
+                        "endDateEpochDay INTEGER NOT NULL, " +
+                        "startTimeMinutes INTEGER, " +
+                        "endTimeMinutes INTEGER, " +
+                        "isAllDay INTEGER NOT NULL, " +
+                        "recurrenceRule TEXT NOT NULL, " +
+                        "linkedNotebookId TEXT, " +
+                        "linkedPageIndex INTEGER, " +
+                        "isDeleted INTEGER NOT NULL, " +
+                        "createdAt INTEGER NOT NULL, " +
+                        "updatedAt INTEGER NOT NULL)"
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_calendar_events_isDeleted ON calendar_events (isDeleted)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_calendar_events_startDateEpochDay_endDateEpochDay_isDeleted ON calendar_events (startDateEpochDay, endDateEpochDay, isDeleted)")
+            }
+        }
+
         fun getInstance(context: Context): NoteItDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NoteItDatabase::class.java,
                     "noteit.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
                     .build()
                     .also { INSTANCE = it }
             }

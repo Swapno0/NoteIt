@@ -75,7 +75,11 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
+import com.noteit.app.ui.calendar.CalendarEventEditorDialog
+import java.time.LocalDate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -169,8 +173,10 @@ fun EditorScreen(
     var showSecondaryPicker by remember { mutableStateOf(false) }
     var showOpenTabPicker by remember { mutableStateOf(false) }
     var showInsertBlockDialog by remember { mutableStateOf(false) }
+    var showAddToCalendarDialog by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
     var textEditRequest by remember { mutableStateOf<TextEditRequest?>(null) }
+    val uiScope = rememberCoroutineScope()
 
     // Floating toolbar drag offset
     var floatingToolbarX by remember { mutableFloatStateOf(24f) }
@@ -1124,9 +1130,43 @@ fun EditorScreen(
                 showMoreSheet = false
                 showCustomizeToolbar = true
             },
+            onAddToCalendar = {
+                showMoreSheet = false
+                showAddToCalendarDialog = true
+            },
             onClearPage = {
                 viewModel.clearCurrentPage()
                 showMoreSheet = false
+            }
+        )
+    }
+
+    if (showAddToCalendarDialog) {
+        CalendarEventEditorDialog(
+            initial = null,
+            defaultEpochDay = LocalDate.now().toEpochDay(),
+            onDismiss = { showAddToCalendarDialog = false },
+            onSave = { title, desc, loc, color, startDay, endDay, startMin, endMin, isAllDay, recurrence ->
+                val nbId = state.notebook?.id
+                val pageIdx = state.currentPageIndex
+                showAddToCalendarDialog = false
+                uiScope.launch {
+                    container.plannerRepository.createCalendarEvent(
+                        title = title.ifBlank { state.notebook?.title ?: "Study Session" },
+                        description = desc,
+                        location = loc,
+                        colorHex = color,
+                        startDateEpochDay = startDay,
+                        endDateEpochDay = endDay,
+                        startTimeMinutes = startMin,
+                        endTimeMinutes = endMin,
+                        isAllDay = isAllDay,
+                        recurrenceRule = recurrence,
+                        linkedNotebookId = nbId,
+                        linkedPageIndex = pageIdx
+                    )
+                    snackbarHostState.showSnackbar("Added to Calendar")
+                }
             }
         )
     }
@@ -1317,6 +1357,7 @@ private fun PageOptionsDialog(
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
     onCustomizeToolbar: () -> Unit,
+    onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
 ) {
     var selectedTemplate by remember { mutableStateOf(currentTemplate) }
@@ -1360,6 +1401,13 @@ private fun PageOptionsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Customize Toolbar…")
+                }
+
+                OutlinedButton(
+                    onClick = onAddToCalendar,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Add to Calendar…")
                 }
 
                 if (!isPdfPage) {
