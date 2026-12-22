@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
@@ -238,6 +239,15 @@ fun EditorScreen(
                         IconButton(enabled = state.canRedo, onClick = { viewModel.redo() }) {
                             Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
                         }
+                        if (state.hasClipboard) {
+                            IconButton(onClick = viewModel::pasteClipboard) {
+                                Icon(
+                                    Icons.Default.ContentPaste,
+                                    contentDescription = "Paste copied selection onto this page",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         IconButton(onClick = { showInsertBlockDialog = true }) {
                             Icon(
                                 Icons.Default.AutoAwesome,
@@ -354,7 +364,8 @@ fun EditorScreen(
                                 onToggleBlockTab = viewModel::switchBlockTab,
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
                                 onReferenceLinkClicked = viewModel::jumpToReference,
-                                onPullAddPage = { template, colorHex -> viewModel.addPage(template, colorHex) }
+                                onPullAddPage = { template, colorHex -> viewModel.addPage(template, colorHex) },
+                                onMoveSelectionToPage = viewModel::moveSelectionToPage
                             )
 
                             // Exit Fullscreen floating pill

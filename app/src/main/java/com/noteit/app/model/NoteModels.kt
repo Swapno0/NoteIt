@@ -321,8 +321,9 @@ object PageContentSerializer {
     fun encode(content: PageContent): String = json.encodeToString(content)
 
     fun decode(raw: String): PageContent {
-        if (raw.isBlank()) return PageContent()
-        return runCatching { json.decodeFromString<PageContent>(raw) }.getOrDefault(PageContent())
+        val resolved = PageContentStorage.readRawJson(raw)
+        if (resolved.isBlank()) return PageContent()
+        return runCatching { json.decodeFromString<PageContent>(resolved) }.getOrDefault(PageContent())
     }
 }
 

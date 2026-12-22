@@ -276,6 +276,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var activeLassoPath = mutableListOf<Pair<Float, Float>>()
     private var isDraggingSelection = false
     private var isScalingSelection = false
+    private var lassoBaseContent: PageContent? = null
+    private var lassoSelectedContent: PageContent? = null
+    private var lassoStartBounds: BoundingBox? = null
+    private var lassoDragDx = 0f
+    private var lassoDragDy = 0f
+    private var lassoDragScale = 1f
+    private var currentPointerScreenX = 0f
+    private var currentPointerScreenY = 0f
     private var lastDragPageX = 0f
     private var lastDragPageY = 0f
     private var scaleStartDist = 1f
@@ -332,6 +340,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onReferenceLinkClicked: ((notebookId: String, pageIndex: Int) -> Unit)? = null
     var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
     var onPullAddPage: ((template: PaperTemplate, paperColorHex: String) -> Unit)? = null
+    var onMoveSelectionToPage: ((sourcePageIndex: Int, targetPageIndex: Int, selection: SelectionSet, dx: Float, dy: Float) -> Unit)? = null
 
     private val pullAddBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -614,26 +623,33 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return false
     }
 
-    private fun moveViewport(dx: Float, dy: Float, allowEndOverscroll: Boolean = false) {
+    private fun moveViewport(
+        dx: Float,
+        dy: Float,
+        allowEndOverscroll: Boolean = false,
+        allowFocusSwitch: Boolean = true
+    ) {
         if (dx != 0f || dy != 0f) {
             flushWetStrokesBeforeTransform()
         }
         if (horizontal || viewScale > 1f) panX += dx
         if (!horizontal || viewScale > 1f) panY += dy
         // Rebase after crossing a seam, retaining all fractional movement and fling velocity.
-        val center = (if (horizontal) width else height) / 2f
-        while (true) {
-            val bounds = currentBounds()
-            val start = if (horizontal) bounds.left else bounds.top
-            val end = if (horizontal) bounds.right else bounds.bottom
-            val step = when {
-                start > center + gap / 2 -> -1
-                end < center - gap / 2 -> 1
-                else -> break
+        if (allowFocusSwitch) {
+            val center = (if (horizontal) width else height) / 2f
+            while (true) {
+                val bounds = currentBounds()
+                val start = if (horizontal) bounds.left else bounds.top
+                val end = if (horizontal) bounds.right else bounds.bottom
+                val step = when {
+                    start > center + gap / 2 -> -1
+                    end < center - gap / 2 -> 1
+                    else -> break
+                }
+                val index = currentPageIndex + step
+                val sheet = pageAt(index) ?: break
+                focusSheet(index, sheet, neighborBounds(bounds, sheet, step))
             }
-            val index = currentPageIndex + step
-            val sheet = pageAt(index) ?: break
-            focusSheet(index, sheet, neighborBounds(bounds, sheet, step))
         }
         val bounds = currentBounds()
         val marginX = min(24f, (width - bounds.width()) / 2f).coerceAtLeast(0f)
@@ -969,8 +985,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.drawPath(path, lassoStrokePaint)
         }
 
-        // Selection bounding box & scale handle
-        if (!activeSelection.isEmpty) {
+        // Selection bounding box & scale handle (hidden here while GPU-dragging/scaling so it floats unclipped on top)
+        if (!activeSelection.isEmpty && !isDraggingSelection && !isScalingSelection) {
             LassoGeometry.computeSelectionBounds(pageContent, activeSelection)?.let { box ->
                 val rect = RectF(box.left, box.top, box.right, box.bottom)
                 canvas.drawRoundRect(rect, 8f, 8f, selectionBoxPaint)
@@ -1021,6 +1037,35 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         canvas.restore()
+
+        // Unclipped floating GPU-transformed lasso overlay so dragged handwriting never disappears
+        // at page edges and glides smoothly over neighboring pages.
+        val floatingSel = lassoSelectedContent
+        val floatingBounds = lassoStartBounds
+        if ((isDraggingSelection || isScalingSelection) && floatingSel != null && floatingBounds != null) {
+            canvas.save()
+            canvas.concat(drawMatrix)
+            if (isDraggingSelection) {
+                canvas.translate(lassoDragDx, lassoDragDy)
+            } else {
+                canvas.scale(lassoDragScale, lassoDragScale, scalePivotX, scalePivotY)
+            }
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = canvas,
+                content = floatingSel,
+                imageDir = imageDir,
+                isDarkPaper = isDarkPaper,
+                strokeToScreenMatrix = renderNodeScaleMatrix,
+                viewportBounds = null
+            )
+            val rect = RectF(floatingBounds.left, floatingBounds.top, floatingBounds.right, floatingBounds.bottom)
+            canvas.drawRoundRect(rect, 8f, 8f, selectionBoxPaint)
+            val handleR = 14f / viewScale.coerceIn(0.6f, 3f)
+            canvas.drawCircle(floatingBounds.right, floatingBounds.bottom, handleR, handleFillPaint)
+            canvas.drawCircle(floatingBounds.right, floatingBounds.bottom, handleR, handleStrokePaint)
+            canvas.restore()
+        }
+
         canvas.restore()
 
         if (overscroll > 4f) {
@@ -1295,6 +1340,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
         py: Float,
         effectiveTool: ToolType
     ) {
+        currentPointerScreenX = event.getX(pointerIndex)
+        currentPointerScreenY = event.getY(pointerIndex)
         when (effectiveTool) {
             ToolType.HAND, ToolType.IMAGE -> handleFingerNavigation(event, px, py)
             ToolType.FOUNTAIN, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL, ToolType.HIGHLIGHTER ->
@@ -2004,17 +2051,37 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     val handleDist = hypot(px - bounds.right, py - bounds.bottom)
                     if (handleDist < 36f) {
                         isScalingSelection = true
+                        isDraggingSelection = false
                         scalePivotX = bounds.centerX
                         scalePivotY = bounds.centerY
                         scaleStartDist = max(20f, hypot(px - scalePivotX, py - scalePivotY))
                         pendingEraseSnapshot = pageContent
+                        lassoStartBounds = bounds
+                        lassoSelectedContent = LassoGeometry.extractClipboard(pageContent, activeSelection)
+                        lassoBaseContent = LassoGeometry.deleteSelection(pageContent, activeSelection)
+                        lassoDragDx = 0f
+                        lassoDragDy = 0f
+                        lassoDragScale = 1f
+                        pageContent = lassoBaseContent!!
+                        cacheDirty = true
+                        invalidate()
                         return
                     }
                     if (bounds.contains(px, py, padding = 16f)) {
                         isDraggingSelection = true
+                        isScalingSelection = false
                         lastDragPageX = px
                         lastDragPageY = py
                         pendingEraseSnapshot = pageContent
+                        lassoStartBounds = bounds
+                        lassoSelectedContent = LassoGeometry.extractClipboard(pageContent, activeSelection)
+                        lassoBaseContent = LassoGeometry.deleteSelection(pageContent, activeSelection)
+                        lassoDragDx = 0f
+                        lassoDragDy = 0f
+                        lassoDragScale = 1f
+                        pageContent = lassoBaseContent!!
+                        cacheDirty = true
+                        invalidate()
                         return
                     }
                 }
@@ -2035,22 +2102,39 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         val dy = py - lastDragPageY
                         lastDragPageX = px
                         lastDragPageY = py
-                        pageContent = LassoGeometry.transformSelection(pageContent, activeSelection, dx = dx, dy = dy)
-                        cacheDirty = true
+                        lassoDragDx += dx
+                        lassoDragDy += dy
+
+                        // Auto-scroll neighboring pages into view when dragging near the viewport edge
+                        val edgeZone = 56f * resources.displayMetrics.density
+                        val scrollStep = 18f * resources.displayMetrics.density
+                        val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.01f)
+                        val edgeDx = when {
+                            horizontal && currentPointerScreenX > width - edgeZone -> -scrollStep
+                            horizontal && currentPointerScreenX < edgeZone -> scrollStep
+                            else -> 0f
+                        }
+                        val edgeDy = when {
+                            !horizontal && currentPointerScreenY > height - edgeZone -> -scrollStep
+                            !horizontal && currentPointerScreenY < edgeZone -> scrollStep
+                            else -> 0f
+                        }
+                        if (edgeDx != 0f || edgeDy != 0f) {
+                            val prevPanX = panX
+                            val prevPanY = panY
+                            moveViewport(edgeDx, edgeDy, allowEndOverscroll = false, allowFocusSwitch = false)
+                            val appliedDx = panX - prevPanX
+                            val appliedDy = panY - prevPanY
+                            lassoDragDx -= appliedDx / totalScale
+                            lassoDragDy -= appliedDy / totalScale
+                            lastDragPageX -= appliedDx / totalScale
+                            lastDragPageY -= appliedDy / totalScale
+                        }
                         invalidate()
                     }
                     isScalingSelection -> {
                         val currDist = max(20f, hypot(px - scalePivotX, py - scalePivotY))
-                        val factor = (currDist / scaleStartDist).coerceIn(0.8f, 1.25f)
-                        scaleStartDist = currDist
-                        pageContent = LassoGeometry.transformSelection(
-                            pageContent,
-                            activeSelection,
-                            scale = factor,
-                            pivotX = scalePivotX,
-                            pivotY = scalePivotY
-                        )
-                        cacheDirty = true
+                        lassoDragScale = (currDist / scaleStartDist).coerceIn(0.2f, 5f)
                         invalidate()
                     }
                     else -> {
@@ -2061,12 +2145,91 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (isDraggingSelection || isScalingSelection) {
-                    val prev = pendingEraseSnapshot
+                    val wasDragging = isDraggingSelection
+                    val orig = pendingEraseSnapshot
+                    val sel = activeSelection
+                    val startBounds = lassoStartBounds
+                    val dragDx = lassoDragDx
+                    val dragDy = lassoDragDy
+                    val dragScale = lassoDragScale
+
                     pendingEraseSnapshot = null
                     isDraggingSelection = false
                     isScalingSelection = false
-                    if (prev != null && prev != pageContent) {
-                        onContentMutated?.invoke(prev, pageContent)
+                    lassoBaseContent = null
+                    lassoSelectedContent = null
+                    lassoStartBounds = null
+                    lassoDragDx = 0f
+                    lassoDragDy = 0f
+                    lassoDragScale = 1f
+
+                    if (action == MotionEvent.ACTION_CANCEL || orig == null) {
+                        if (orig != null) {
+                            pageContent = orig
+                            cacheDirty = true
+                        }
+                        invalidate()
+                        return
+                    }
+
+                    if (wasDragging && startBounds != null) {
+                        updateMatrices()
+                        val dropPt = floatArrayOf(startBounds.centerX + dragDx, startBounds.centerY + dragDy)
+                        drawMatrix.mapPoints(dropPt)
+                        var targetIdx: Int? = null
+                        var targetSheet: PagePreviewData? = null
+                        var targetBounds: RectF? = null
+                        visitNeighbors { idx, sheet, bounds ->
+                            if (targetIdx == null && bounds.contains(dropPt[0], dropPt[1])) {
+                                targetIdx = idx
+                                targetSheet = sheet
+                                targetBounds = RectF(bounds)
+                            }
+                        }
+
+                        val resolvedIdx = targetIdx
+                        val resolvedSheet = targetSheet
+                        val resolvedBounds = targetBounds
+                        if (resolvedIdx != null && resolvedSheet != null && resolvedBounds != null && onMoveSelectionToPage != null) {
+                            val topLeftPt = floatArrayOf(startBounds.left + dragDx, startBounds.top + dragDy)
+                            drawMatrix.mapPoints(topLeftPt)
+                            val targetScale = (resolvedBounds.width() / resolvedSheet.widthPt).coerceAtLeast(0.01f)
+                            val targetLeft = ((topLeftPt[0] - resolvedBounds.left) / targetScale)
+                                .coerceIn(8f, (resolvedSheet.widthPt - startBounds.width).coerceAtLeast(8f))
+                            val targetTop = ((topLeftPt[1] - resolvedBounds.top) / targetScale)
+                                .coerceIn(8f, (resolvedSheet.heightPt - startBounds.height).coerceAtLeast(8f))
+                            val moveDx = targetLeft - startBounds.left
+                            val moveDy = targetTop - startBounds.top
+                            pageContent = LassoGeometry.deleteSelection(orig, sel)
+                            activeSelection = SelectionSet()
+                            cacheDirty = true
+                            onMoveSelectionToPage?.invoke(currentPageIndex, resolvedIdx, sel, moveDx, moveDy)
+                        } else {
+                            // Keep selection center safely inside the current page so it can never disappear off-edge
+                            val clampedCenterX = (startBounds.centerX + dragDx).coerceIn(16f, (pageWidth - 16f).coerceAtLeast(16f))
+                            val clampedCenterY = (startBounds.centerY + dragDy).coerceIn(16f, (pageHeight - 16f).coerceAtLeast(16f))
+                            val clampedDx = clampedCenterX - startBounds.centerX
+                            val clampedDy = clampedCenterY - startBounds.centerY
+                            val updated = LassoGeometry.transformSelection(orig, sel, dx = clampedDx, dy = clampedDy)
+                            pageContent = updated
+                            cacheDirty = true
+                            if (clampedDx != 0f || clampedDy != 0f) {
+                                onContentMutated?.invoke(orig, updated)
+                            }
+                        }
+                    } else if (!wasDragging) {
+                        val updated = LassoGeometry.transformSelection(
+                            orig,
+                            sel,
+                            scale = dragScale,
+                            pivotX = scalePivotX,
+                            pivotY = scalePivotY
+                        )
+                        pageContent = updated
+                        cacheDirty = true
+                        if (abs(dragScale - 1f) > 0.005f) {
+                            onContentMutated?.invoke(orig, updated)
+                        }
                     }
                     invalidate()
                 } else if (activeLassoPath.size >= 3) {
@@ -2161,6 +2324,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
         activeShapeStart = null
         activeShapeEnd = null
         activeLassoPath.clear()
+        if (isDraggingSelection || isScalingSelection) {
+            isDraggingSelection = false
+            isScalingSelection = false
+            lassoBaseContent = null
+            lassoSelectedContent = null
+            lassoStartBounds = null
+            lassoDragDx = 0f
+            lassoDragDy = 0f
+            lassoDragScale = 1f
+            pendingEraseSnapshot?.let { orig ->
+                pageContent = orig
+                cacheDirty = true
+            }
+            pendingEraseSnapshot = null
+        }
         // Restore any stroke accidentally erased during a canceled gesture
         if (pendingEraseSnapshot != null || eraseFinishPending || pendingEraseSegments.isNotEmpty() || lastEraserPoint != null) {
             rollbackPendingErase()
@@ -2323,6 +2501,7 @@ fun HandwritingCanvas(
     onToggleBlockExpand: (blockId: String) -> Unit = {},
     onReferenceLinkClicked: (notebookId: String, pageIndex: Int) -> Unit = { _, _ -> },
     onPullAddPage: (PaperTemplate, String) -> Unit = { _, _ -> },
+    onMoveSelectionToPage: (Int, Int, SelectionSet, Float, Float) -> Unit = { _, _, _, _, _ -> },
 ) {
     AndroidView(
         modifier = modifier,
@@ -2351,6 +2530,7 @@ fun HandwritingCanvas(
             view.onToggleBlockExpand = onToggleBlockExpand
             view.onReferenceLinkClicked = onReferenceLinkClicked
             view.onPullAddPage = onPullAddPage
+            view.onMoveSelectionToPage = onMoveSelectionToPage
             if (view.tag != resetZoomTrigger) {
                 view.tag = resetZoomTrigger
                 view.resetZoom()

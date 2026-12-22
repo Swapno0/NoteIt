@@ -9,10 +9,12 @@ import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
+import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.BlockType
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
@@ -126,6 +128,8 @@ class EditorViewModel(
         }
 
         viewModelScope.launch {
+            // Recover any page whose inline JSON grew past SQLite's ~2 MB CursorWindow limit
+            repo.externalizeOversizedPageRows()
             combine(repo.observePages(notebookId), repo.observeSyncedBlocks()) { pages, syncedMap ->
                 pages to syncedMap
             }.collect { (pages, syncedMap) ->
@@ -144,13 +148,17 @@ class EditorViewModel(
                 val page = pages.getOrNull(safeIdx)
                 val isNewPage = page?.id != cur.pages.getOrNull(cur.currentPageIndex)?.id
 
-                val decodedFromDb = page?.let { PageContentSerializer.decode(it.contentJson) } ?: PageContent()
+                val needsDecode = page != null &&
+                    (isNewPage || (saveJob?.isActive != true && page.contentJson != lastSavedJsonByPage[page.id]))
                 val baseContent = if (page == null) {
                     PageContent()
-                } else if (isNewPage || (saveJob?.isActive != true && page.contentJson != lastSavedJsonByPage[page.id])) {
-                    // Live update from Room (e.g. another pane edited this same notebook!)
+                } else if (needsDecode) {
+                    // Decode large JSON off the Main Thread so opening a rich notebook never freezes or ANRs
+                    val decoded = withContext(Dispatchers.Default) {
+                        PageContentSerializer.decode(page.contentJson)
+                    }
                     lastSavedJsonByPage[page.id] = page.contentJson
-                    decodedFromDb
+                    decoded
                 } else {
                     cur.currentContent
                 }
@@ -159,6 +167,16 @@ class EditorViewModel(
                 val contentChanged = isNewPage || mergedContent != cur.currentContent
                 if (page != null && contentChanged) {
                     pageContentCache[page.id] = mergedContent
+                    // Pre-warm native Jetpack Ink stroke meshes off the Main Thread before the first onDraw()
+                    val isDark = _state.value.notebook?.pdfFileName == null &&
+                        PaperColorPalette.isDarkPaper(page.paperColorHex)
+                    if (mergedContent.strokes.isNotEmpty()) {
+                        withContext(Dispatchers.Default) {
+                            mergedContent.strokes.forEach { stroke ->
+                                InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                            }
+                        }
+                    }
                 }
 
                 val nextVersion = if (contentChanged) ++versionCounter else cur.contentVersion
@@ -171,6 +189,16 @@ class EditorViewModel(
                     canUndo = page?.let { undoManager(it.id).canUndo } ?: false,
                     canRedo = page?.let { undoManager(it.id).canRedo } ?: false
                 )
+
+                // Pre-decode immediate neighbor pages off-thread so scrolling never decodes in onDraw()
+                listOfNotNull(pages.getOrNull(safeIdx - 1), pages.getOrNull(safeIdx + 1)).forEach { neighbor ->
+                    if (!pageContentCache.containsKey(neighbor.id)) {
+                        launch(Dispatchers.Default) {
+                            val decoded = PageContentSerializer.decode(neighbor.contentJson)
+                            pageContentCache.putIfAbsent(neighbor.id, decoded)
+                        }
+                    }
+                }
             }
         }
     }
@@ -182,7 +210,7 @@ class EditorViewModel(
     private fun currentPage(): PageEntity? = _state.value.pages.getOrNull(_state.value.currentPageIndex)
 
     fun pageContent(page: PageEntity): PageContent {
-        val raw = pageContentCache[page.id] ?: PageContentSerializer.decode(page.contentJson)
+        val raw = pageContentCache.getOrPut(page.id) { PageContentSerializer.decode(page.contentJson) }
         return SyncedBlockMerger.mergeIntoPage(raw, latestSyncedBlocks)
     }
 
@@ -711,6 +739,53 @@ class EditorViewModel(
         onContentMutated(prev, updated)
     }
 
+    /**
+     * Moves the lassoed items from [sourceIndex] directly onto [targetIndex] at page offset ([dx], [dy]),
+     * updating undo stacks and persisting both pages off the main thread.
+     */
+    fun moveSelectionToPage(
+        sourceIndex: Int,
+        targetIndex: Int,
+        selection: SelectionSet,
+        dx: Float,
+        dy: Float
+    ) {
+        if (selection.isEmpty || sourceIndex == targetIndex) return
+        val pages = _state.value.pages
+        val sourcePage = pages.getOrNull(sourceIndex) ?: return
+        val targetPage = pages.getOrNull(targetIndex) ?: return
+
+        val sourceBefore = pageContent(sourcePage)
+        val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
+        if (extracted.isEmpty) return
+
+        val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
+        val targetBefore = pageContent(targetPage)
+        val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
+
+        undoManager(sourcePage.id).record(sourceBefore)
+        undoManager(targetPage.id).record(targetBefore)
+        pageContentCache[sourcePage.id] = sourceAfter
+        pageContentCache[targetPage.id] = targetAfter
+        dirtyPageIds.remove(sourcePage.id)
+        dirtyPageIds.remove(targetPage.id)
+
+        repo.savePageContentDetached(notebookId, sourcePage.id, sourceAfter)
+        repo.savePageContentDetached(notebookId, targetPage.id, targetAfter)
+
+        val targetUm = undoManager(targetPage.id)
+        _state.value = _state.value.copy(
+            currentPageIndex = targetIndex,
+            currentContent = targetAfter,
+            contentVersion = ++versionCounter,
+            activeSelection = newSel,
+            selectedBlockId = null,
+            canUndo = targetUm.canUndo,
+            canRedo = targetUm.canRedo,
+            statusMessage = "Moved ${selection.totalCount} item(s) to page ${targetIndex + 1}"
+        )
+    }
+
     fun deleteSelection() {
         val sel = _state.value.activeSelection
         if (sel.isEmpty) return
@@ -881,8 +956,8 @@ class EditorViewModel(
             val encoded = withContext(Dispatchers.Default) {
                 PageContentSerializer.encode(content)
             }
-            lastSavedJsonByPage[pageId] = encoded
-            repo.savePageContentEncoded(notebookId, pageId, encoded)
+            val stored = repo.savePageContentEncoded(notebookId, pageId, encoded)
+            lastSavedJsonByPage[pageId] = stored
             dirtyPageIds.remove(pageId)
         }
     }
@@ -895,8 +970,8 @@ class EditorViewModel(
         val encoded = withContext(Dispatchers.Default) {
             PageContentSerializer.encode(content)
         }
-        lastSavedJsonByPage[page.id] = encoded
-        repo.savePageContentEncoded(notebookId, page.id, encoded)
+        val stored = repo.savePageContentEncoded(notebookId, page.id, encoded)
+        lastSavedJsonByPage[page.id] = stored
     }
 
     fun flushSaveImmediately(triggerSyncOnComplete: Boolean = false) {

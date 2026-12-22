@@ -206,25 +206,50 @@ object InkStrokeBridge {
     }
 
     /**
+     * Filters corrupted/non-finite points and evenly caps gigantic point counts so native
+     * Jetpack Ink tessellation never freezes or OOMs.
+     */
+    fun sanitizePointsForNative(points: List<StrokePoint>): List<StrokePoint> {
+        val filtered = points.filter {
+            it.x.isFinite() && it.y.isFinite() &&
+                abs(it.x) <= 100_000f && abs(it.y) <= 100_000f
+        }
+        if (filtered.size <= 3000) return filtered
+        val targetCount = 2500
+        val out = ArrayList<StrokePoint>(targetCount)
+        val lastIdx = filtered.lastIndex
+        for (i in 0 until targetCount - 1) {
+            val idx = ((i.toLong() * lastIdx) / (targetCount - 1)).toInt()
+            out.add(filtered[idx])
+        }
+        out.add(filtered.last())
+        return out
+    }
+
+    /**
      * Converts legacy [StrokePoint] lists into a valid Jetpack Ink [MutableStrokeInputBatch],
-     * enforcing monotonic elapsed timestamps, duplicate rejection, and normalized sensor ranges.
+     * enforcing monotonic clamped elapsed timestamps, duplicate rejection, and normalized sensor ranges.
      */
     fun buildInputBatchFromPoints(points: List<StrokePoint>): StrokeInputBatch? {
-        if (points.isEmpty()) return null
+        val safePoints = sanitizePointsForNative(points)
+        if (safePoints.isEmpty()) return null
         val batch = MutableStrokeInputBatch()
-        val startTs = points.first().timestampMs
+        var prevRawTs = safePoints.first().timestampMs
+        var elapsed = 0L
         var prevElapsed = -1L
         var prevX = Float.NaN
         var prevY = Float.NaN
 
-        val hasTilt = points.any { it.tilt != 0f }
-        val hasOrientation = points.any { it.orientation != 0f }
+        val hasTilt = safePoints.any { it.tilt != 0f }
+        val hasOrientation = safePoints.any { it.orientation != 0f }
 
-        for (i in points.indices) {
-            val p = points[i]
-            if (!p.x.isFinite() || !p.y.isFinite()) continue
-            val rawElapsed = (p.timestampMs - startTs).coerceAtLeast(0L)
-            val elapsed = if (prevElapsed >= 0L) maxOf(rawElapsed, prevElapsed) else rawElapsed
+        for (i in safePoints.indices) {
+            val p = safePoints[i]
+            if (i > 0) {
+                val stepMs = (p.timestampMs - prevRawTs).coerceIn(0L, 40L)
+                elapsed += stepMs
+                prevRawTs = p.timestampMs
+            }
 
             // Jetpack Ink rejects identical consecutive (x, y, elapsedTimeMillis) inputs.
             if (prevElapsed >= 0L && elapsed == prevElapsed &&

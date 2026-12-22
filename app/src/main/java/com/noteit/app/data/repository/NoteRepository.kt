@@ -14,6 +14,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.NotionTemplates
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
@@ -25,6 +26,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import java.io.File
@@ -40,6 +43,7 @@ class NoteRepository(
     private val penPresetDao = db.penPresetDao()
     private val syncedBlockDao = db.syncedBlockDao()
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val externalizeMutex = Mutex()
 
     var onLocalDataChanged: (() -> Unit)? = null
 
@@ -191,9 +195,11 @@ class NoteRepository(
         notebookDao.upsert(copy)
         pageDao.upsertAll(
             srcPages.map { p ->
+                val newPageId = UUID.randomUUID().toString()
                 p.copy(
-                    id = UUID.randomUUID().toString(),
+                    id = newPageId,
                     notebookId = newId,
+                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
                     updatedAt = now
                 )
             }
@@ -235,9 +241,11 @@ class NoteRepository(
         notebookDao.upsert(copy)
         pageDao.upsertAll(
             srcPages.map { p ->
+                val newPageId = UUID.randomUUID().toString()
                 p.copy(
-                    id = UUID.randomUUID().toString(),
+                    id = newPageId,
                     notebookId = newId,
+                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
                     updatedAt = now
                 )
             }
@@ -310,6 +318,9 @@ class NoteRepository(
         val nb = notebookDao.getById(id)
         nb?.pdfFileName?.let { File(pdfDir, it).delete() }
         nb?.thumbnailPath?.let { File(it).delete() }
+        runCatching {
+            pageDao.getPages(id).forEach { p -> PageContentStorage.deleteExternalFile(p.contentJson) }
+        }
         pageDao.deleteByNotebookId(id)
         notebookDao.hardDelete(id)
     }
@@ -323,14 +334,67 @@ class NoteRepository(
         notebookDao.touchLastOpened(notebookId, System.currentTimeMillis())
     }
 
-    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent) = withContext(Dispatchers.IO) {
+    /**
+     * Automatically recovers any page row whose inline `contentJson` grew past SQLite's
+     * ~2 MB `CursorWindow` limit (which crashes every `SELECT * FROM pages` on open).
+     * Reads oversized rows in safe 400k-char `SUBSTR` chunks and spills them to GZIP files on disk.
+     */
+    suspend fun externalizeOversizedPageRows(): Int = withContext(Dispatchers.IO) {
+        externalizeMutex.withLock {
+            var migrated = 0
+            runCatching {
+                val sqlDb = db.openHelper.writableDatabase
+                val targets = mutableListOf<Pair<String, Int>>()
+                sqlDb.query(
+                    "SELECT id, LENGTH(contentJson) FROM pages WHERE LENGTH(contentJson) >= ?",
+                    arrayOf(PageContentStorage.EXTERNALIZE_THRESHOLD_CHARS)
+                ).use { cursor ->
+                    while (cursor.moveToNext()) {
+                        targets.add(cursor.getString(0) to cursor.getInt(1))
+                    }
+                }
+                val chunkSize = 400_000
+                for ((pageId, totalLen) in targets) {
+                    val sb = StringBuilder(totalLen)
+                    var offset = 1 // SQLite SUBSTR is 1-based
+                    while (offset <= totalLen) {
+                        sqlDb.query(
+                            "SELECT SUBSTR(contentJson, ?, ?) FROM pages WHERE id = ?",
+                            arrayOf(offset, chunkSize, pageId)
+                        ).use { c ->
+                            if (c.moveToFirst() && !c.isNull(0)) {
+                                sb.append(c.getString(0))
+                            }
+                        }
+                        offset += chunkSize
+                    }
+                    val fullJson = sb.toString()
+                    if (fullJson.isNotEmpty() && !PageContentStorage.isExternalRef(fullJson)) {
+                        val ref = PageContentStorage.writeIfLarge(pageId, fullJson)
+                        if (PageContentStorage.isExternalRef(ref)) {
+                            sqlDb.execSQL(
+                                "UPDATE pages SET contentJson = ? WHERE id = ?",
+                                arrayOf(ref, pageId)
+                            )
+                            migrated++
+                        }
+                    }
+                }
+            }
+            migrated
+        }
+    }
+
+    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String = withContext(Dispatchers.IO) {
         savePageContentEncoded(notebookId, pageId, PageContentSerializer.encode(content))
     }
 
-    suspend fun savePageContentEncoded(notebookId: String, pageId: String, encodedJson: String) = withContext(Dispatchers.IO) {
+    suspend fun savePageContentEncoded(notebookId: String, pageId: String, encodedJson: String): String = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
-        pageDao.updateContent(pageId, encodedJson, now)
+        val stored = PageContentStorage.writeIfLarge(pageId, encodedJson, now)
+        pageDao.updateContent(pageId, stored, now)
         notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        stored
     }
 
     /**
@@ -394,8 +458,10 @@ class NoteRepository(
         if (idx < 0) return null
         val src = existing[idx]
         val now = System.currentTimeMillis()
+        val newPageId = UUID.randomUUID().toString()
         val copy = src.copy(
-            id = UUID.randomUUID().toString(),
+            id = newPageId,
+            contentJson = PageContentStorage.cloneExternalIfNeeded(src.contentJson, newPageId),
             updatedAt = now
         )
         existing.add(idx + 1, copy)
@@ -408,8 +474,9 @@ class NoteRepository(
     suspend fun deletePage(notebookId: String, pageId: String): Boolean {
         val existing = pageDao.getPages(notebookId).toMutableList()
         if (existing.size <= 1) return false
-        val removed = existing.removeAll { it.id == pageId }
-        if (!removed) return false
+        val target = existing.firstOrNull { it.id == pageId } ?: return false
+        existing.remove(target)
+        PageContentStorage.deleteExternalFile(target.contentJson)
         val now = System.currentTimeMillis()
         pageDao.deleteById(pageId)
         val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i) }

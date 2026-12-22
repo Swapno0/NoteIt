@@ -21,6 +21,7 @@ import com.noteit.app.model.FolderSyncRecord
 import com.noteit.app.model.FoldersIndexPayload
 import com.noteit.app.model.NotebookExportBundle
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.PenPresetBundle
 import com.noteit.app.model.SyncStatus
@@ -687,7 +688,7 @@ class DriveSyncManager(
                 template = p.template,
                 paperColorHex = p.paperColorHex,
                 pdfPageIndex = p.pdfPageIndex,
-                contentJson = PageContentSerializer.encode(p.content),
+                contentJson = PageContentStorage.writeIfLarge(p.id, PageContentSerializer.encode(p.content), now),
                 updatedAt = p.updatedAt
             )
         }
