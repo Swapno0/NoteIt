@@ -108,6 +108,22 @@ class NoteRepository(
         notifyChanged()
     }
 
+    suspend fun moveFolderToFolder(folderId: String, targetParentId: String?): Boolean {
+        val allFolders = folderDao.getAllActive()
+        val folder = allFolders.firstOrNull { it.id == folderId } ?: return false
+        if (!canMoveFolder(folderId, targetParentId, allFolders)) return false
+        if (folder.parentFolderId == targetParentId) return true
+        folderDao.update(
+            folder.copy(
+                parentFolderId = targetParentId,
+                syncStatus = SyncStatus.DIRTY.name,
+                updatedAt = System.currentTimeMillis()
+            )
+        )
+        notifyChanged()
+        return true
+    }
+
     suspend fun deleteFolder(id: String) {
         val now = System.currentTimeMillis()
         // Move child notebooks to root safely before soft-deleting folder
@@ -926,4 +942,43 @@ class NoteRepository(
         notebookDao.updateDrivePdfFileId(id, drivePdfFileId)
     }
     suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
+
+    companion object {
+        fun canMoveFolder(
+            folderId: String,
+            targetParentId: String?,
+            allFolders: List<FolderEntity>
+        ): Boolean {
+            if (targetParentId == null) return true
+            if (targetParentId == folderId) return false
+            val byId = allFolders.associateBy { it.id }
+            var curr: String? = targetParentId
+            val visited = HashSet<String>()
+            while (curr != null && visited.add(curr)) {
+                if (curr == folderId) return false
+                curr = byId[curr]?.parentFolderId
+            }
+            return true
+        }
+
+        fun invalidMoveTargetFolderIds(
+            selectedFolderIds: Set<String>,
+            allFolders: List<FolderEntity>
+        ): Set<String> {
+            if (selectedFolderIds.isEmpty()) return emptySet()
+            val childrenByParent = allFolders.groupBy { it.parentFolderId }
+            val result = HashSet<String>()
+            val queue = ArrayDeque<String>()
+            selectedFolderIds.forEach {
+                if (result.add(it)) queue.add(it)
+            }
+            while (queue.isNotEmpty()) {
+                val curr = queue.removeFirst()
+                childrenByParent[curr].orEmpty().forEach { child ->
+                    if (result.add(child.id)) queue.add(child.id)
+                }
+            }
+            return result
+        }
+    }
 }

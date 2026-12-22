@@ -471,8 +471,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var lastPanFocusY = 0f
     private var lastStylusSeenTimeMs = 0L
     private var endOverscrollPx = 0f
+    private var pullAddArmedHapticFired = false
     private var lastAutoAddPageMs = 0L
-    private val pullAddThresholdPx get() = 110f * resources.displayMetrics.density
+    private val pullAddThresholdPx get() = 260f * resources.displayMetrics.density
+    private val pullAddShowPillThresholdPx get() = 18f * resources.displayMetrics.density
 
     // Active stroke / gesture state
     private val activePoints = mutableListOf<StrokePoint>()
@@ -621,12 +623,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val pullAddBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
+    private val pullAddProgressPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
     private val pullAddTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 13.5f * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
         typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
     }
     private val pullAddPillRect = RectF()
+    private val pullAddProgressRect = RectF()
+    private val pullAddClipPath = Path()
 
     private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(42, 15, 23, 42)
@@ -1022,12 +1029,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val deltaTowardEnd = if (!horizontal) -dy else -dx
             val atEndEdge = if (!horizontal) panY <= minPanY + 1f else panX <= minPanX + 1f
             if (deltaTowardEnd > 0f && atEndEdge) {
-                endOverscrollPx = (endOverscrollPx + deltaTowardEnd).coerceAtMost(pullAddThresholdPx * 1.6f)
+                endOverscrollPx = (endOverscrollPx + deltaTowardEnd).coerceAtMost(pullAddThresholdPx * 1.35f)
+                if (endOverscrollPx >= pullAddThresholdPx && !pullAddArmedHapticFired) {
+                    pullAddArmedHapticFired = true
+                    performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                }
             } else if (deltaTowardEnd < 0f && endOverscrollPx > 0f) {
                 endOverscrollPx = (endOverscrollPx + deltaTowardEnd).coerceAtLeast(0f)
+                if (endOverscrollPx < pullAddThresholdPx * 0.9f) {
+                    pullAddArmedHapticFired = false
+                }
             }
         } else if (!isLastPage) {
             endOverscrollPx = 0f
+            pullAddArmedHapticFired = false
         }
         invalidate()
     }
@@ -1332,7 +1347,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val isLastPage = pageAt(currentPageIndex + 1) == null
         val overscroll = if (isLastPage) endOverscrollPx else 0f
         val rubber = if (overscroll > 4f) {
-            (overscroll * 0.35f).coerceAtMost(pullAddThresholdPx * 0.55f)
+            (overscroll * 0.28f).coerceAtMost(96f * resources.displayMetrics.density)
         } else 0f
         val rubberX = if (horizontal) -rubber else 0f
         val rubberY = if (!horizontal) -rubber else 0f
@@ -1672,17 +1687,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
             lastDrawnHoverY = hoverScreenY
         }
 
-        if (overscroll > 4f) {
+        if (overscroll >= pullAddShowPillThresholdPx) {
             val armed = overscroll >= pullAddThresholdPx
             val label = if (armed) {
                 "+ Release to add ${paperTemplate.displayName} page"
+            } else if (horizontal) {
+                "Keep pulling left to add page…"
             } else {
-                "+ Pull up to add ${paperTemplate.displayName} page"
+                "Keep pulling up to add page…"
             }
             val progress = (overscroll / pullAddThresholdPx).coerceIn(0f, 1f)
             val padH = 18f * resources.displayMetrics.density
             val pillW = pullAddTextPaint.measureText(label) + padH * 2f
             val pillH = 38f * resources.displayMetrics.density
+            val radius = pillH * 0.5f
             val pillCenterX = if (horizontal) {
                 (width - rubber * 0.6f).coerceIn(pillW * 0.5f + 16f, width - pillW * 0.5f - 16f)
             } else {
@@ -1701,12 +1719,27 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 pillCenterY + pillH * 0.5f
             )
             pullAddBgPaint.color = if (armed) {
-                Color.argb((215 + progress * 40).toInt().coerceAtMost(255), 37, 99, 235)
+                Color.argb(245, 37, 99, 235)
             } else {
-                Color.argb((140 + progress * 75).toInt().coerceAtMost(220), 15, 23, 42)
+                Color.argb(190, 15, 23, 42)
+            }
+            canvas.drawRoundRect(pullAddPillRect, radius, radius, pullAddBgPaint)
+            if (!armed && progress > 0.02f) {
+                pullAddClipPath.rewind()
+                pullAddClipPath.addRoundRect(pullAddPillRect, radius, radius, Path.Direction.CW)
+                pullAddProgressRect.set(
+                    pullAddPillRect.left,
+                    pullAddPillRect.top,
+                    pullAddPillRect.left + pillW * progress,
+                    pullAddPillRect.bottom
+                )
+                pullAddProgressPaint.color = Color.argb(215, 37, 99, 235)
+                canvas.save()
+                canvas.clipPath(pullAddClipPath)
+                canvas.drawRect(pullAddProgressRect, pullAddProgressPaint)
+                canvas.restore()
             }
             pullAddTextPaint.color = Color.WHITE
-            canvas.drawRoundRect(pullAddPillRect, pillH * 0.5f, pillH * 0.5f, pullAddBgPaint)
             val fm = pullAddTextPaint.fontMetrics
             val baselineY = pillCenterY - (fm.ascent + fm.descent) * 0.5f
             canvas.drawText(label, pillCenterX, baselineY, pullAddTextPaint)
@@ -2115,6 +2148,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 fingerMovedSignificantly = false
                 isFingerSwipingPage = true
                 endOverscrollPx = 0f
+                pullAddArmedHapticFired = false
             }
             MotionEvent.ACTION_MOVE -> {
                 if (!isFingerSwipingPage) return
@@ -2145,6 +2179,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
                 val pulledPastEnd = endOverscrollPx >= pullAddThresholdPx && pageAt(currentPageIndex + 1) == null
                 endOverscrollPx = 0f
+                pullAddArmedHapticFired = false
                 if (pulledPastEnd) {
                     val now = SystemClock.uptimeMillis()
                     if (now - lastAutoAddPageMs > 600L) {
@@ -2205,6 +2240,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 velocityTracker = null
                 isFingerSwipingPage = false
                 endOverscrollPx = 0f
+                pullAddArmedHapticFired = false
                 invalidate()
             }
         }

@@ -549,7 +549,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
 
     fun openOrCreateDailyNote(date: LocalDate, onOpenNotebook: (String) -> Unit) {
         viewModelScope.launch {
-            val targetTitle = "Daily Note — ${PlannerEngine.formatEpochDay(date.toEpochDay())}"
+            val targetTitle = "${com.noteit.app.data.local.DAILY_NOTE_TITLE_PREFIX}${PlannerEngine.formatEpochDay(date.toEpochDay())}"
             val existing = noteRepo.getAllNotebooksIncludingDeleted()
                 .firstOrNull { !it.isDeleted && !it.isDatabaseNotebook && it.title == targetTitle }
             if (existing != null) {

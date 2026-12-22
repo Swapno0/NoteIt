@@ -8,6 +8,7 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
+import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.DatabaseStarterTemplate
@@ -132,7 +133,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                 } else if (params.query.isNotBlank()) {
                     allNotebooks
                 } else {
-                    allNotebooks.filter { it.folderId == null && !it.isDatabaseNotebook }
+                    allNotebooks.filter { it.folderId == null && !it.isHiddenFromHome() }
                 }
             }
         }
@@ -162,7 +163,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             notebooks = sorted,
             allNotebooks = allNotebooks,
             trashCount = trash.size,
-            homeCount = allNotebooks.count { it.folderId == null && !it.isDatabaseNotebook },
+            homeCount = allNotebooks.count { it.folderId == null && !it.isHiddenFromHome() },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },
             pdfCount = allNotebooks.count { it.pdfFileName != null },
@@ -227,6 +228,106 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun renameFolder(folderId: String, newName: String) {
         viewModelScope.launch {
             repo.renameFolder(folderId, newName)
+        }
+    }
+
+    fun moveFolder(folderId: String, targetParentId: String?) {
+        viewModelScope.launch {
+            val moved = repo.moveFolderToFolder(folderId, targetParentId)
+            _statusMessage.value = if (moved) "Folder moved" else "Cannot move folder there"
+        }
+    }
+
+    fun moveSelectedItems(
+        notebookIds: Set<String>,
+        folderIds: Set<String>,
+        targetFolderId: String?
+    ) {
+        if (notebookIds.isEmpty() && folderIds.isEmpty()) return
+        viewModelScope.launch {
+            val nbById = uiState.value.allNotebooks.associateBy { it.id }
+            var movedCount = 0
+            var skippedDbCount = 0
+            for (id in notebookIds) {
+                val nb = nbById[id]
+                if (nb?.isDatabaseNotebook == true) {
+                    skippedDbCount++
+                    continue
+                }
+                repo.moveNotebookToFolder(id, targetFolderId)
+                movedCount++
+            }
+            for (id in folderIds) {
+                if (repo.moveFolderToFolder(id, targetFolderId)) {
+                    movedCount++
+                }
+            }
+            _statusMessage.value = when {
+                movedCount > 0 && skippedDbCount > 0 ->
+                    "Moved $movedCount item(s) ($skippedDbCount database note(s) kept in database)"
+                movedCount > 0 ->
+                    "Moved $movedCount item(s)"
+                skippedDbCount > 0 ->
+                    "Database notes cannot be moved into folders"
+                else ->
+                    "No items moved"
+            }
+        }
+    }
+
+    fun trashSelectedItems(notebookIds: Set<String>, folderIds: Set<String>) {
+        if (notebookIds.isEmpty() && folderIds.isEmpty()) return
+        viewModelScope.launch {
+            // Trash selected notebooks FIRST so selected notes inside a selected folder stay in Trash
+            // instead of being rescued to Home when the folder is removed.
+            notebookIds.forEach { repo.moveToTrash(it) }
+            folderIds.forEach { folderId ->
+                if (_selectedFolderId.value == folderId) _selectedFolderId.value = null
+                repo.deleteFolder(folderId)
+            }
+            val parts = mutableListOf<String>()
+            if (notebookIds.isNotEmpty()) parts.add("${notebookIds.size} note(s) moved to Trash")
+            if (folderIds.isNotEmpty()) parts.add("${folderIds.size} folder(s) removed")
+            _statusMessage.value = parts.joinToString(", ")
+        }
+    }
+
+    fun setFavoriteForNotebooks(notebookIds: Set<String>, favorite: Boolean) {
+        if (notebookIds.isEmpty()) return
+        viewModelScope.launch {
+            notebookIds.forEach { repo.setFavorite(it, favorite) }
+            _statusMessage.value = if (favorite) {
+                "Added ${notebookIds.size} note(s) to Favorites"
+            } else {
+                "Removed ${notebookIds.size} note(s) from Favorites"
+            }
+        }
+    }
+
+    fun duplicateNotebooks(notebookIds: Set<String>) {
+        if (notebookIds.isEmpty()) return
+        viewModelScope.launch {
+            var count = 0
+            notebookIds.forEach { id ->
+                if (repo.duplicateNotebook(id) != null) count++
+            }
+            if (count > 0) _statusMessage.value = "Duplicated $count note(s)"
+        }
+    }
+
+    fun restoreSelectedFromTrash(notebookIds: Set<String>) {
+        if (notebookIds.isEmpty()) return
+        viewModelScope.launch {
+            notebookIds.forEach { repo.restoreFromTrash(it) }
+            _statusMessage.value = "Restored ${notebookIds.size} note(s)"
+        }
+    }
+
+    fun deleteSelectedPermanently(notebookIds: Set<String>) {
+        if (notebookIds.isEmpty()) return
+        viewModelScope.launch {
+            notebookIds.forEach { repo.deletePermanently(it) }
+            _statusMessage.value = "Deleted ${notebookIds.size} note(s) permanently"
         }
     }
 

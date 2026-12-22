@@ -53,6 +53,15 @@ data class NotebookEntity(
     val lastSyncedAt: Long = 0L
 )
 
+const val DAILY_NOTE_TITLE_PREFIX = "Daily Note — "
+
+fun NotebookEntity.isCalendarDailyNote(): Boolean =
+    title.startsWith(DAILY_NOTE_TITLE_PREFIX)
+
+/** Notebooks hidden from the Home root view (still visible in All Notes, Search, Favorites, etc.). */
+fun NotebookEntity.isHiddenFromHome(): Boolean =
+    isDatabaseNotebook || (isCalendarDailyNote() && folderId == null)
+
 @Entity(
     tableName = "pages",
     foreignKeys = [
