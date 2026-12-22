@@ -594,6 +594,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setToolConfig(config: CanvasToolConfig) {
+        if (config == toolConfig) return
         val clearSel = config.toolType != ToolType.LASSO && toolConfig.toolType == ToolType.LASSO
         val clearCap = config.toolType != ToolType.CAPTURE && toolConfig.toolType == ToolType.CAPTURE
         if (toolConfig.pageScrollDirection != config.pageScrollDirection) resetZoom()
@@ -637,6 +638,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setSelection(selection: SelectionSet) {
+        if (selection == activeSelection) return
         activeSelection = selection
         invalidate()
     }
@@ -2916,16 +2918,25 @@ class HandwritingCanvasView(context: Context) : View(context) {
 }
 
 /**
- * Hosts the dry vector [HandwritingCanvasView] beneath a transparent front-buffered Jetpack Ink
+ * Hosts the dry vector [HandwritingCanvasView] beneath an optional transparent front-buffered Jetpack Ink
  * [InProgressStrokesView] overlay so wet S Pen ink draws with minimal latency and zero Compose
- * recomposition during active writing.
+ * recomposition during active writing. When [enableFrontBuffer] is false (used for secondary split/popup
+ * panes so only one front-buffered SurfaceView competes for HWC scanout), live ink runs on the fast
+ * 120 Hz unbuffered vector path with motion prediction.
  */
-class HandwritingCanvasContainer(context: Context) : FrameLayout(context) {
+class HandwritingCanvasContainer(
+    context: Context,
+    private val enableFrontBuffer: Boolean = true
+) : FrameLayout(context) {
     val canvasView = HandwritingCanvasView(context)
-    val inProgressStrokesView = InProgressStrokesView(context).apply {
-        isClickable = false
-        isFocusable = false
-        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+    val inProgressStrokesView: InProgressStrokesView? = if (enableFrontBuffer) {
+        InProgressStrokesView(context).apply {
+            isClickable = false
+            isFocusable = false
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+    } else {
+        null
     }
 
     init {
@@ -2933,11 +2944,13 @@ class HandwritingCanvasContainer(context: Context) : FrameLayout(context) {
             canvasView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
-        addView(
-            inProgressStrokesView,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
-        )
-        canvasView.attachInProgressStrokesView(inProgressStrokesView)
+        inProgressStrokesView?.let { wetView ->
+            addView(
+                wetView,
+                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+            )
+            canvasView.attachInProgressStrokesView(wetView)
+        }
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
@@ -2946,8 +2959,9 @@ class HandwritingCanvasContainer(context: Context) : FrameLayout(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        val wetView = inProgressStrokesView ?: return
         if (InkRuntime.isAvailable) {
-            runCatching { inProgressStrokesView.eagerInit() }
+            runCatching { wetView.eagerInit() }
         }
     }
 }
@@ -2984,11 +2998,12 @@ fun HandwritingCanvas(
     onCaptureDragMove: (Float, Float) -> Unit = { _, _ -> },
     onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
     onCaptureDragCancel: () -> Unit = {},
+    enableFrontBuffer: Boolean = true,
 ) {
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
-            HandwritingCanvasContainer(ctx).apply {
+            HandwritingCanvasContainer(ctx, enableFrontBuffer = enableFrontBuffer).apply {
                 canvasView.tag = resetZoomTrigger
             }
         },

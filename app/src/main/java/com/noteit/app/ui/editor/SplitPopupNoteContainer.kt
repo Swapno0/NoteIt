@@ -74,6 +74,7 @@ import androidx.compose.ui.unit.dp
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
+import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
@@ -90,6 +91,8 @@ import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.snapshotFlow
@@ -137,6 +140,7 @@ fun SecondaryNotePane(
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val clipboardItem by container.clipboard.collectAsState()
+    val prefs by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
 
     var notebook by remember(notebookId) { mutableStateOf<NotebookEntity?>(null) }
     var pages by remember(notebookId) { mutableStateOf<List<PageEntity>>(emptyList()) }
@@ -148,6 +152,9 @@ fun SecondaryNotePane(
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
     var lastLocalJson by remember(notebookId) { mutableStateOf("") }
     var hasUnsavedEdits by remember(notebookId) { mutableStateOf(false) }
+    var saveJob by remember(notebookId) { mutableStateOf<Job?>(null) }
+    var pendingSavePageId by remember(notebookId) { mutableStateOf<String?>(null) }
+    var pendingSaveContent by remember(notebookId) { mutableStateOf<PageContent?>(null) }
     val undoManager = remember(notebookId) { UndoRedoManager(40) }
     var canUndo by remember(notebookId) { mutableStateOf(false) }
     val secondaryContentCache = remember(notebookId) { LruCache<String, PageContent>(8) }
@@ -172,18 +179,65 @@ fun SecondaryNotePane(
         )
     }
 
+    val effectiveToolConfig = remember(
+        toolConfig,
+        direction,
+        prefs.palmRejectionMode,
+        prefs.motionPredictionEnabled,
+        prefs.autoShapeSnapEnabled,
+        prefs.twoFingerUndoEnabled,
+        prefs.threeFingerRedoEnabled
+    ) {
+        toolConfig.copy(
+            pageScrollDirection = direction,
+            palmRejectionMode = prefs.palmRejectionMode,
+            motionPredictionEnabled = prefs.motionPredictionEnabled,
+            autoShapeSnapEnabled = prefs.autoShapeSnapEnabled,
+            twoFingerUndoEnabled = prefs.twoFingerUndoEnabled,
+            threeFingerRedoEnabled = prefs.threeFingerRedoEnabled
+        )
+    }
+
     // Popup drag/resize state
     var offsetX by remember { mutableFloatStateOf(40f) }
     var offsetY by remember { mutableFloatStateOf(140f) }
     var popupWidthPx by remember { mutableFloatStateOf(with(density) { 350.dp.toPx() }) }
     var popupHeightPx by remember { mutableFloatStateOf(with(density) { 470.dp.toPx() }) }
 
+    fun flushPendingSaveDetached() {
+        saveJob?.cancel()
+        saveJob = null
+        val pid = pendingSavePageId
+        val content = pendingSaveContent
+        if (hasUnsavedEdits && pid != null && content != null) {
+            hasUnsavedEdits = false
+            pendingSavePageId = null
+            pendingSaveContent = null
+            repo.savePageContentDetached(notebookId, pid, content)
+        }
+    }
+
     fun saveAndPropagate(updated: PageContent) {
         val page = pages.getOrNull(pageIndex) ?: return
-        hasUnsavedEdits = false
-        lastLocalJson = PageContentSerializer.encode(updated)
-        scope.launch {
-            repo.savePageContent(notebookId, page.id, updated)
+        hasUnsavedEdits = true
+        pendingSavePageId = page.id
+        pendingSaveContent = updated
+        secondaryContentCache.put(page.id, updated)
+        container.driveSyncManager.markEditedInEditor()
+        saveJob?.cancel()
+        saveJob = scope.launch {
+            delay(400L)
+            val encoded = withContext(Dispatchers.Default) {
+                PageContentSerializer.encode(updated)
+            }
+            val stored = repo.savePageContentEncoded(notebookId, page.id, encoded, updated.strokes.size)
+            lastLocalJson = stored
+            secondaryLastJson.put(page.id, stored)
+            if (pendingSavePageId == page.id && pendingSaveContent === updated) {
+                hasUnsavedEdits = false
+                pendingSavePageId = null
+                pendingSaveContent = null
+            }
         }
     }
 
@@ -215,9 +269,14 @@ fun SecondaryNotePane(
                 onCurrentPageChanged(safeIdx)
             }
             val page = loadedPages[safeIdx]
-            val decoded = PageContentSerializer.decode(page.contentJson)
-            val base = if (page.contentJson != lastLocalJson) {
+            val jsonChangedRemotely = page.contentJson != lastLocalJson && saveJob?.isActive != true && !hasUnsavedEdits
+            val base = if (jsonChangedRemotely) {
+                val decoded = withContext(Dispatchers.Default) {
+                    PageContentSerializer.decode(page.contentJson)
+                }
                 lastLocalJson = page.contentJson
+                secondaryContentCache.put(page.id, decoded)
+                secondaryLastJson.put(page.id, page.contentJson)
                 decoded
             } else {
                 currentContent
@@ -233,11 +292,17 @@ fun SecondaryNotePane(
     // Handle Flexcil jump-back reference links targeting this pane
     LaunchedEffect(jumpToken) {
         if (targetPageIndex != null && pages.isNotEmpty()) {
+            flushPendingSaveDetached()
             val safe = targetPageIndex.coerceIn(0, pages.lastIndex)
             pageIndex = safe
             onCurrentPageChanged(safe)
             val p = pages[safe]
-            currentContent = PageContentSerializer.decode(p.contentJson)
+            val decoded = secondaryContentCache.get(p.id)?.takeIf { secondaryLastJson.get(p.id) == p.contentJson }
+                ?: withContext(Dispatchers.Default) { PageContentSerializer.decode(p.contentJson) }.also {
+                    secondaryContentCache.put(p.id, it)
+                    secondaryLastJson.put(p.id, p.contentJson)
+                }
+            currentContent = SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
             lastLocalJson = p.contentJson
             contentVersion++
             undoManager.clear()
@@ -247,25 +312,38 @@ fun SecondaryNotePane(
 
     DisposableEffect(notebookId) {
         onDispose {
-            if (!hasUnsavedEdits) return@onDispose
-            val page = pages.getOrNull(pageIndex) ?: return@onDispose
-            hasUnsavedEdits = false
-            scope.launch { repo.savePageContent(notebookId, page.id, currentContent) }
+            flushPendingSaveDetached()
         }
     }
 
     fun switchPage(newIdx: Int, content: PageContent? = null) {
         if (pages.isEmpty()) return
         val safe = newIdx.coerceIn(0, pages.lastIndex)
-        if (hasUnsavedEdits) {
-            saveAndPropagate(currentContent)
-        }
+        flushPendingSaveDetached()
         pageIndex = safe
         onCurrentPageChanged(safe)
         val page = pages[safe]
-        currentContent = content ?: SyncedBlockMerger.mergeIntoPage(PageContentSerializer.decode(page.contentJson), syncedBlocks)
-        lastLocalJson = page.contentJson
-        contentVersion++
+        val cached = content ?: secondaryContentCache.get(page.id)?.takeIf { secondaryLastJson.get(page.id) == page.contentJson }
+        if (cached != null) {
+            currentContent = SyncedBlockMerger.mergeIntoPage(cached, syncedBlocks)
+            lastLocalJson = page.contentJson
+            contentVersion++
+        } else {
+            currentContent = PageContent()
+            lastLocalJson = page.contentJson
+            contentVersion++
+            scope.launch {
+                val decoded = withContext(Dispatchers.Default) {
+                    PageContentSerializer.decode(page.contentJson)
+                }
+                secondaryContentCache.put(page.id, decoded)
+                secondaryLastJson.put(page.id, page.contentJson)
+                if (pageIndex == safe) {
+                    currentContent = SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                    contentVersion++
+                }
+            }
+        }
         selectedBlockId = null
         undoManager.clear()
         canUndo = false
@@ -569,10 +647,8 @@ fun SecondaryNotePane(
                     .fillMaxWidth()
                     .background(MaterialTheme.colorScheme.background)
             ) {
-                HandwritingCanvas(
-                    modifier = Modifier.fillMaxSize(),
-                    currentPageIndex = pageIndex,
-                    pageAt = rememberPageLookup(container, notebook?.pdfFileName, pages, pageIndex, 900, secondaryCacheVersion) { page ->
+                val pageContentLookup = remember(notebookId, syncedBlocks) {
+                    { page: PageEntity ->
                         val cached = secondaryContentCache.get(page.id)
                         if (cached != null && secondaryLastJson.get(page.id) == page.contentJson) {
                             SyncedBlockMerger.mergeIntoPage(cached, syncedBlocks)
@@ -598,14 +674,28 @@ fun SecondaryNotePane(
                             }
                             cached?.let { SyncedBlockMerger.mergeIntoPage(it, syncedBlocks) } ?: PageContent()
                         }
-                    },
+                    }
+                }
+                HandwritingCanvas(
+                    modifier = Modifier.fillMaxSize(),
+                    currentPageIndex = pageIndex,
+                    pageAt = rememberPageLookup(
+                        container,
+                        notebook?.pdfFileName,
+                        pages,
+                        pageIndex,
+                        900,
+                        secondaryCacheVersion,
+                        pageContentLookup
+                    ),
                     onFocusPage = { index, content -> switchPage(index, content) },
                     imageDir = repo.imageDir,
                     content = currentContent,
                     contentVersion = contentVersion,
-                    toolConfig = toolConfig.copy(pageScrollDirection = direction),
+                    toolConfig = effectiveToolConfig,
                     selection = SelectionSet(),
                     selectedBlockId = selectedBlockId,
+                    enableFrontBuffer = false,
                     onContentMutated = { prev, updated ->
                         undoManager.record(prev)
                         canUndo = undoManager.canUndo
