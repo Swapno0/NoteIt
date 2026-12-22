@@ -30,7 +30,7 @@ import kotlin.math.sin
         PenPresetEntity::class,
         SyncedBlockEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class NoteItDatabase : RoomDatabase() {
@@ -56,13 +56,19 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE pages ADD COLUMN strokeCount INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         fun getInstance(context: Context): NoteItDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NoteItDatabase::class.java,
                     "noteit.db"
-                ).addMigrations(MIGRATION_1_2)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -266,6 +272,7 @@ abstract class NoteItDatabase : RoomDatabase() {
                             template = PaperTemplate.CORNELL.name,
                             paperColorHex = "#FAF6EE",
                             contentJson = PageContentSerializer.encode(page1Content),
+                            strokeCount = page1Content.strokes.size,
                             updatedAt = now
                         ),
                         PageEntity(
@@ -277,6 +284,7 @@ abstract class NoteItDatabase : RoomDatabase() {
                             template = PaperTemplate.DOTTED.name,
                             paperColorHex = "#FFFFFF",
                             contentJson = PageContentSerializer.encode(page2Content),
+                            strokeCount = page2Content.strokes.size,
                             updatedAt = now
                         )
                     )

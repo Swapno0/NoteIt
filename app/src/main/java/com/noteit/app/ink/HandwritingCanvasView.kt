@@ -108,7 +108,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
         const val STYLUS_LIFT_GRACE_MS = 180L
         const val PALM_TOUCH_MAJOR_DP = 36f
         const val RENDER_NODE_SCALE_REFRESH_RATIO = 0.35f
+        const val STROKE_CHUNK_SIZE = 200
     }
+
+    private class StrokeChunkNode(
+        val node: RenderNode,
+        var recordedStrokes: List<InkStroke> = emptyList(),
+        var recordedDark: Boolean = false,
+        var recordedScale: Float = -1f,
+        var recordedWidth: Int = -1,
+        var recordedHeight: Int = -1
+    )
 
     // Front-buffered Jetpack Ink wet-stroke overlay (owned by HandwritingCanvasContainer)
     private var inProgressStrokesView: InProgressStrokesView? = null
@@ -220,11 +230,34 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var fingerControllingBlock = false
 
     // Pure-vector GPU rendering layers — razor sharp at ANY zoom level (up to 500%+) and silky 120Hz:
-    // - pageRenderNode: hardware-accelerated vector display list (no compositing bitmap!) on API 29+
+    // - Chunked RenderNodes on API 29+ keep pen-up re-recording strictly O(<= STROKE_CHUNK_SIZE)
+    // - Exact z-order: background+images+blocks -> highlighter chunks -> shapes -> ink chunks -> text boxes
     // - liveVectorPath: resolution-independent live active stroke Path updated in O(1)
-    private val pageRenderNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        RenderNode("NoteItPage")
+    private val backgroundLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        RenderNode("NoteItBg")
     } else null
+    private val shapesLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        RenderNode("NoteItShapes")
+    } else null
+    private val textLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        RenderNode("NoteItText")
+    } else null
+    private val highlighterChunkNodes = mutableListOf<StrokeChunkNode>()
+    private val inkChunkNodes = mutableListOf<StrokeChunkNode>()
+    private var recordedBgWidth = -1
+    private var recordedBgHeight = -1
+    private var recordedBgTemplate: PaperTemplate? = null
+    private var recordedBgColorHex = ""
+    private var recordedBgPdf: Bitmap? = null
+    private var recordedBgImages: List<com.noteit.app.model.CanvasImage> = emptyList()
+    private var recordedBgBlocks: List<CanvasBlock> = emptyList()
+    private var recordedBgDark = false
+    private var recordedShapesWidth = -1
+    private var recordedShapesHeight = -1
+    private var recordedShapesList: List<CanvasShape> = emptyList()
+    private var recordedTextWidth = -1
+    private var recordedTextHeight = -1
+    private var recordedTextList: List<CanvasTextBox> = emptyList()
     private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val liveVectorPath = Path()
     private val liveVectorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -543,6 +576,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setPages(index: Int, lookup: (Int) -> PagePreviewData?, images: File?) {
+        val lookupChanged = pageAt !== lookup
         pageAt = lookup
         val sheet = lookup(index) ?: return
         val jumped = index != currentPageIndex
@@ -552,7 +586,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         currentPageIndex = index
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
-        if (jumped) resetZoom()
+        if (jumped) {
+            resetZoom()
+        } else if (lookupChanged) {
+            invalidate()
+        }
     }
 
     private fun fitScale(w: Float, h: Float): Float =
@@ -810,26 +848,169 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun rebuildRenderNode(node: RenderNode, isDarkPaper: Boolean, totalScale: Float) {
+    private fun drawChunkedPageLayers(canvas: Canvas, isDarkPaper: Boolean, totalScale: Float) {
         val w = ceil(pageWidth).toInt().coerceAtLeast(1)
         val h = ceil(pageHeight).toInt().coerceAtLeast(1)
-        node.setPosition(0, 0, w, h)
-        node.clipToBounds = true
         renderNodeScaleMatrix.setScale(totalScale, totalScale)
-        val recordingCanvas = node.beginRecording(w, h)
-        try {
-            // Pure vector display list — never call setUseCompositingLayer(true, ...) so zoom stays razor sharp!
-            renderCommittedPageVector(
-                canvas = recordingCanvas,
-                isDarkPaper = isDarkPaper,
-                strokeToScreenMatrix = renderNodeScaleMatrix,
-                viewportBounds = null
-            )
-        } finally {
-            node.endRecording()
+
+        // 1. Background + PDF + images + Notion blocks
+        val bgNode = backgroundLayerNode ?: return
+        val bgInvalid = cacheDirty || !bgNode.hasDisplayList() ||
+            recordedBgWidth != w || recordedBgHeight != h ||
+            recordedBgTemplate != paperTemplate || recordedBgColorHex != paperColorHex ||
+            recordedBgPdf !== pdfBackgroundBitmap ||
+            recordedBgImages != pageContent.images || recordedBgBlocks != pageContent.blocks ||
+            recordedBgDark != isDarkPaper
+        if (bgInvalid) {
+            bgNode.setPosition(0, 0, w, h)
+            bgNode.clipToBounds = true
+            val c = bgNode.beginRecording(w, h)
+            try {
+                val pdf = pdfBackgroundBitmap
+                if (pdf != null && !pdf.isRecycled) {
+                    c.drawColor(Color.WHITE)
+                    c.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
+                } else {
+                    PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex)
+                }
+                val dir = imageDir
+                if (dir != null) {
+                    pageContent.images.forEach { img -> StrokeCanvasRenderer.drawImage(c, img, dir) }
+                }
+                pageContent.blocks.forEach { block -> StrokeCanvasRenderer.drawBlock(c, block, isDarkPaper) }
+            } finally {
+                bgNode.endRecording()
+            }
+            recordedBgWidth = w
+            recordedBgHeight = h
+            recordedBgTemplate = paperTemplate
+            recordedBgColorHex = paperColorHex
+            recordedBgPdf = pdfBackgroundBitmap
+            recordedBgImages = pageContent.images
+            recordedBgBlocks = pageContent.blocks
+            recordedBgDark = isDarkPaper
         }
+        canvas.drawRenderNode(bgNode)
+
+        // 2. Partition strokes preserving relative order (highlighters beneath shapes & ink)
+        val allStrokes = pageContent.strokes
+        val highlighters = ArrayList<InkStroke>()
+        val regularInk = ArrayList<InkStroke>(allStrokes.size)
+        for (i in allStrokes.indices) {
+            val s = allStrokes[i]
+            if (s.toolType == ToolType.HIGHLIGHTER) highlighters.add(s) else regularInk.add(s)
+        }
+        syncAndDrawStrokeChunks(canvas, highlighterChunkNodes, highlighters, isDarkPaper, totalScale, w, h, "NoteItHl")
+
+        // 3. Shapes layer
+        val shNode = shapesLayerNode ?: return
+        val shapesInvalid = !shNode.hasDisplayList() ||
+            recordedShapesWidth != w || recordedShapesHeight != h ||
+            recordedShapesList != pageContent.shapes
+        if (shapesInvalid) {
+            shNode.setPosition(0, 0, w, h)
+            shNode.clipToBounds = true
+            val c = shNode.beginRecording(w, h)
+            try {
+                pageContent.shapes.forEach { shape -> StrokeCanvasRenderer.drawShape(c, shape) }
+            } finally {
+                shNode.endRecording()
+            }
+            recordedShapesWidth = w
+            recordedShapesHeight = h
+            recordedShapesList = pageContent.shapes
+        }
+        canvas.drawRenderNode(shNode)
+
+        // 4. Regular ink chunks (Fountain, Ballpoint, Brush, Pencil)
+        syncAndDrawStrokeChunks(canvas, inkChunkNodes, regularInk, isDarkPaper, totalScale, w, h, "NoteItInk")
+
+        // 5. Text boxes layer
+        val txNode = textLayerNode ?: return
+        val textInvalid = !txNode.hasDisplayList() ||
+            recordedTextWidth != w || recordedTextHeight != h ||
+            recordedTextList != pageContent.textBoxes
+        if (textInvalid) {
+            txNode.setPosition(0, 0, w, h)
+            txNode.clipToBounds = true
+            val c = txNode.beginRecording(w, h)
+            try {
+                pageContent.textBoxes.forEach { tb -> StrokeCanvasRenderer.drawTextBox(c, tb) }
+            } finally {
+                txNode.endRecording()
+            }
+            recordedTextWidth = w
+            recordedTextHeight = h
+            recordedTextList = pageContent.textBoxes
+        }
+        canvas.drawRenderNode(txNode)
+
         recordedRenderNodeScale = totalScale
         cacheDirty = false
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun syncAndDrawStrokeChunks(
+        canvas: Canvas,
+        chunks: MutableList<StrokeChunkNode>,
+        strokes: List<InkStroke>,
+        isDarkPaper: Boolean,
+        totalScale: Float,
+        w: Int,
+        h: Int,
+        labelPrefix: String
+    ) {
+        val chunkCount = if (strokes.isEmpty()) 0 else ((strokes.size - 1) / STROKE_CHUNK_SIZE) + 1
+        while (chunks.size > chunkCount) {
+            val removed = chunks.removeAt(chunks.lastIndex)
+            removed.node.discardDisplayList()
+        }
+        for (chunkIdx in 0 until chunkCount) {
+            val start = chunkIdx * STROKE_CHUNK_SIZE
+            val end = min(start + STROKE_CHUNK_SIZE, strokes.size)
+            val sliceSize = end - start
+            val entry = if (chunkIdx < chunks.size) {
+                chunks[chunkIdx]
+            } else {
+                StrokeChunkNode(RenderNode("$labelPrefix$chunkIdx")).also { chunks.add(it) }
+            }
+            val scaleChanged = entry.recordedScale <= 0f ||
+                abs(totalScale / entry.recordedScale.coerceAtLeast(0.1f) - 1f) > RENDER_NODE_SCALE_REFRESH_RATIO
+            val matches = entry.node.hasDisplayList() &&
+                !scaleChanged &&
+                entry.recordedDark == isDarkPaper &&
+                entry.recordedWidth == w &&
+                entry.recordedHeight == h &&
+                entry.recordedStrokes.size == sliceSize &&
+                (0 until sliceSize).all { k -> entry.recordedStrokes[k] === strokes[start + k] }
+
+            if (!matches) {
+                val slice = strokes.subList(start, end).toList()
+                entry.node.setPosition(0, 0, w, h)
+                entry.node.clipToBounds = true
+                val c = entry.node.beginRecording(w, h)
+                try {
+                    for (k in slice.indices) {
+                        StrokeCanvasRenderer.drawStroke(
+                            canvas = c,
+                            stroke = slice[k],
+                            isDarkPaper = isDarkPaper,
+                            strokeToScreenMatrix = renderNodeScaleMatrix,
+                            viewportBounds = null,
+                            useInkRenderer = true
+                        )
+                    }
+                } finally {
+                    entry.node.endRecording()
+                }
+                entry.recordedStrokes = slice
+                entry.recordedDark = isDarkPaper
+                entry.recordedScale = totalScale
+                entry.recordedWidth = w
+                entry.recordedHeight = h
+            }
+            canvas.drawRenderNode(entry.node)
+        }
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -863,16 +1044,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         canvas.clipRect(0f, 0f, pageWidth, pageHeight)
 
-        // Draw committed page as pure vectors (GPU RenderNode display list on API 29+, direct vector fallback on API 26-28)
+        // Draw committed page as pure vectors (chunked GPU RenderNode display lists on API 29+, direct fallback on API 26-28)
         val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.1f)
-        val node = pageRenderNode
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated && node != null) {
-            val scaleChangedEnough = abs(totalScale / recordedRenderNodeScale.coerceAtLeast(0.1f) - 1f) >
-                RENDER_NODE_SCALE_REFRESH_RATIO
-            if (cacheDirty || !node.hasDisplayList() || scaleChangedEnough) {
-                rebuildRenderNode(node, isDarkPaper, totalScale)
-            }
-            canvas.drawRenderNode(node)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated &&
+            backgroundLayerNode != null && shapesLayerNode != null && textLayerNode != null
+        ) {
+            drawChunkedPageLayers(canvas, isDarkPaper, totalScale)
         } else {
             screenBoundsRect.set(0f, 0f, width.toFloat(), height.toFloat())
             inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
@@ -2470,7 +2647,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
         velocityTracker?.recycle()
         velocityTracker = null
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            pageRenderNode?.discardDisplayList()
+            backgroundLayerNode?.discardDisplayList()
+            shapesLayerNode?.discardDisplayList()
+            textLayerNode?.discardDisplayList()
+            highlighterChunkNodes.forEach { it.node.discardDisplayList() }
+            highlighterChunkNodes.clear()
+            inkChunkNodes.forEach { it.node.discardDisplayList() }
+            inkChunkNodes.clear()
         }
         super.onDetachedFromWindow()
     }

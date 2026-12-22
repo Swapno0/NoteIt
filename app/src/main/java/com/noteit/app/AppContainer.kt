@@ -35,7 +35,8 @@ class AppContainer(context: Context) {
             prefsRepo = preferencesRepository,
             authManager = driveAuthManager,
             apiClient = driveApiClient,
-            pdfExportManager = pdfExportManager
+            pdfExportManager = pdfExportManager,
+            pdfPageCache = pdfPageCache
         ).also { manager ->
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()

@@ -74,6 +74,7 @@ data class PageEntity(
     val paperColorHex: String = "#FFFFFF",
     val pdfPageIndex: Int? = null,
     val contentJson: String = "",
+    val strokeCount: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
 )
 

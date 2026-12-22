@@ -14,7 +14,7 @@ import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import java.io.ByteArrayOutputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.OutputStream
 
@@ -83,14 +83,24 @@ class PdfExportManager(
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val safeName = notebook.title.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().ifEmpty { "note" }
             val outFile = File(exportDir, "$safeName.pdf")
-            val ok = outFile.outputStream().use { exportToStream(notebook, pages, it) }
+            val ok = BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it) }
             if (ok && outFile.exists()) outFile else null
         }
 
-    suspend fun exportToBytes(notebook: NotebookEntity, pages: List<PageEntity>): ByteArray? =
+    suspend fun exportToTempFile(notebook: NotebookEntity, pages: List<PageEntity>): File? =
         withContext(Dispatchers.IO) {
-            val baos = ByteArrayOutputStream()
-            val ok = exportToStream(notebook, pages, baos)
-            if (ok) baos.toByteArray() else null
+            val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
+            val outFile = File(exportDir, "sync_${notebook.id}_${System.currentTimeMillis()}.pdf")
+            val ok = try {
+                BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it) }
+            } catch (_: Throwable) {
+                false
+            }
+            if (ok && outFile.exists() && outFile.length() > 0L) {
+                outFile
+            } else {
+                outFile.delete()
+                null
+            }
         }
 }

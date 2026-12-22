@@ -116,6 +116,11 @@ interface NotebookDao {
     suspend fun emptyTrash()
 }
 
+data class PageDimensions(
+    val widthPt: Float,
+    val heightPt: Float
+)
+
 @Dao
 interface PageDao {
     @Query("SELECT * FROM pages WHERE notebookId = :notebookId ORDER BY pageIndex ASC")
@@ -127,17 +132,44 @@ interface PageDao {
     @Query("SELECT * FROM pages WHERE id = :pageId LIMIT 1")
     suspend fun getById(pageId: String): PageEntity?
 
+    @Query("SELECT COUNT(*) FROM pages WHERE notebookId = :notebookId")
+    suspend fun countPages(notebookId: String): Int
+
+    @Query("SELECT widthPt, heightPt FROM pages WHERE notebookId = :notebookId ORDER BY pageIndex DESC LIMIT 1")
+    suspend fun getLastPageDimensions(notebookId: String): PageDimensions?
+
+    @Query("SELECT id FROM pages WHERE notebookId = :notebookId AND pageIndex = :pageIndex LIMIT 1")
+    suspend fun getPageIdAtIndex(notebookId: String, pageIndex: Int): String?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(page: PageEntity)
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertAll(pages: List<PageEntity>)
 
-    @Query("UPDATE pages SET contentJson = :contentJson, updatedAt = :now WHERE id = :pageId")
-    suspend fun updateContent(pageId: String, contentJson: String, now: Long)
+    @Query("UPDATE pages SET contentJson = :contentJson, strokeCount = :strokeCount, updatedAt = :now WHERE id = :pageId")
+    suspend fun updateContent(pageId: String, contentJson: String, strokeCount: Int, now: Long)
+
+    @Query("UPDATE pages SET strokeCount = :strokeCount WHERE id = :pageId")
+    suspend fun updateStrokeCount(pageId: String, strokeCount: Int)
 
     @Query("UPDATE pages SET template = :template, paperColorHex = :paperColorHex, updatedAt = :now WHERE id = :pageId")
     suspend fun updateStyle(pageId: String, template: String, paperColorHex: String, now: Long)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex + 1 WHERE notebookId = :notebookId AND pageIndex >= :fromIndex")
+    suspend fun shiftPageIndicesUp(notebookId: String, fromIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex - 1 WHERE notebookId = :notebookId AND pageIndex > :afterIndex")
+    suspend fun shiftPageIndicesDown(notebookId: String, afterIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex + 1 WHERE notebookId = :notebookId AND pageIndex >= :startIndex AND pageIndex <= :endIndex")
+    suspend fun shiftPageRangeUp(notebookId: String, startIndex: Int, endIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = pageIndex - 1 WHERE notebookId = :notebookId AND pageIndex >= :startIndex AND pageIndex <= :endIndex")
+    suspend fun shiftPageRangeDown(notebookId: String, startIndex: Int, endIndex: Int)
+
+    @Query("UPDATE pages SET pageIndex = :newIndex, updatedAt = :now WHERE id = :pageId")
+    suspend fun updatePageIndex(pageId: String, newIndex: Int, now: Long)
 
     @Query("DELETE FROM pages WHERE id = :pageId")
     suspend fun deleteById(pageId: String)

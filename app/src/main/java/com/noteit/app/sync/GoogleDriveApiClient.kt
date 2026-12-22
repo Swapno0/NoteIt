@@ -10,6 +10,9 @@ import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.net.URLEncoder
 import java.time.Instant
 import java.util.concurrent.TimeUnit
@@ -45,8 +48,8 @@ class DriveApiException(val code: Int, override val message: String) : Exception
 class GoogleDriveApiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
-        .readTimeout(40, TimeUnit.SECONDS)
-        .writeTimeout(40, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .build()
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
@@ -56,6 +59,22 @@ class GoogleDriveApiClient(
         private const val BASE_URL = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3"
         private const val FIELDS = "id,name,mimeType,parents,modifiedTime,trashed,appProperties"
+        const val RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024 // 4 MiB (multiple of 256 KiB)
+
+        /**
+         * Parses a Drive resumable upload `Range` header such as `"bytes=0-4194303"`
+         * and returns the inclusive last byte index received by Drive, or null if invalid.
+         */
+        internal fun parseResumableRangeEnd(rangeHeader: String?): Long? {
+            if (rangeHeader.isNullOrBlank()) return null
+            val trimmed = rangeHeader.trim()
+            val prefixIdx = trimmed.indexOf('=')
+            val rangePart = if (prefixIdx >= 0) trimmed.substring(prefixIdx + 1) else trimmed
+            val dashIdx = rangePart.indexOf('-')
+            if (dashIdx < 0 || dashIdx + 1 >= rangePart.length) return null
+            val endStr = rangePart.substring(dashIdx + 1).trim()
+            return endStr.toLongOrNull()?.takeIf { it >= 0L }
+        }
     }
 
     suspend fun findOrCreateRootFolder(token: String, name: String = "NoteIt"): RemoteDriveItem =
@@ -206,6 +225,161 @@ class GoogleDriveApiClient(
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw DriveApiException(res.code, "Upload failed (${res.code}): $body")
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+        }
+    }
+
+    suspend fun uploadFileResumable(
+        token: String,
+        existingFileId: String?,
+        name: String,
+        parentId: String?,
+        mimeType: String,
+        file: File,
+        appProperties: Map<String, String>
+    ): RemoteDriveItem = withContext(Dispatchers.IO) {
+        val totalSize = file.length().coerceAtLeast(0L)
+        val meta = DriveMetadataPayload(
+            name = name,
+            mimeType = if (existingFileId == null) mimeType else null,
+            parents = if (existingFileId == null && parentId != null) listOf(parentId) else null,
+            appProperties = appProperties
+        )
+        val initUrl = if (existingFileId == null) {
+            "$UPLOAD_URL/files?uploadType=resumable&fields=$FIELDS"
+        } else {
+            "$UPLOAD_URL/files/$existingFileId?uploadType=resumable&fields=$FIELDS"
+        }
+        val initBody = json.encodeToString(meta).toRequestBody(jsonMediaType)
+        val initReqBuilder = Request.Builder()
+            .url(initUrl)
+            .header("Authorization", "Bearer $token")
+            .header("X-Upload-Content-Type", mimeType)
+            .header("X-Upload-Content-Length", totalSize.toString())
+        val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
+
+        val sessionUri = httpClient.newCall(initReq).execute().use { res ->
+            if (!res.isSuccessful) {
+                val body = res.body?.string().orEmpty()
+                throw DriveApiException(res.code, "Resumable upload init failed (${res.code}): $body")
+            }
+            res.header("Location")?.takeIf { it.isNotBlank() }
+                ?: throw DriveApiException(res.code, "Resumable upload missing Location header")
+        }
+
+        val mediaType = mimeType.toMediaType()
+        if (totalSize == 0L) {
+            val req = Request.Builder()
+                .url(sessionUri)
+                .header("Content-Range", "bytes */0")
+                .put(ByteArray(0).toRequestBody(mediaType))
+                .build()
+            return@withContext httpClient.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) throw DriveApiException(res.code, "Empty resumable upload failed (${res.code}): $body")
+                json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+            }
+        }
+
+        val chunkBufSize = minOf(RESUMABLE_CHUNK_SIZE.toLong(), totalSize).toInt().coerceAtLeast(1)
+        val buffer = ByteArray(chunkBufSize)
+        var offset = 0L
+
+        RandomAccessFile(file, "r").use { raf ->
+            while (offset < totalSize) {
+                raf.seek(offset)
+                val remaining = (totalSize - offset).coerceAtMost(buffer.size.toLong()).toInt()
+                var bytesRead = 0
+                while (bytesRead < remaining) {
+                    val r = raf.read(buffer, bytesRead, remaining - bytesRead)
+                    if (r < 0) break
+                    bytesRead += r
+                }
+                if (bytesRead <= 0) break
+
+                val rangeEnd = offset + bytesRead - 1L
+                val chunkReq = Request.Builder()
+                    .url(sessionUri)
+                    .header("Content-Range", "bytes $offset-$rangeEnd/$totalSize")
+                    .put(buffer.toRequestBody(mediaType, 0, bytesRead))
+                    .build()
+
+                val completedItem = httpClient.newCall(chunkReq).execute().use { res ->
+                    when {
+                        res.code == 308 -> {
+                            val ackEnd = parseResumableRangeEnd(res.header("Range"))
+                            offset = if (ackEnd != null) ackEnd + 1L else offset + bytesRead
+                            null
+                        }
+                        res.isSuccessful -> {
+                            val body = res.body?.string().orEmpty()
+                            json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+                        }
+                        else -> {
+                            val body = res.body?.string().orEmpty()
+                            throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+                        }
+                    }
+                }
+                if (completedItem != null) return@withContext completedItem
+            }
+        }
+        throw DriveApiException(500, "Resumable upload ended before server returned completion metadata")
+    }
+
+    suspend fun uploadAppDataFileFromFile(
+        token: String,
+        existingFileId: String?,
+        name: String,
+        mimeType: String,
+        file: File,
+        appProperties: Map<String, String>
+    ): RemoteDriveItem = uploadFileResumable(
+        token = token,
+        existingFileId = existingFileId,
+        name = name,
+        parentId = if (existingFileId == null) "appDataFolder" else null,
+        mimeType = mimeType,
+        file = file,
+        appProperties = appProperties
+    )
+
+    suspend fun downloadFileToFile(token: String, fileId: String, destFile: File): Boolean = withContext(Dispatchers.IO) {
+        val parent = destFile.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tempFile = File(parent, "${destFile.name}.part")
+        val req = Request.Builder()
+            .url("$BASE_URL/files/$fileId?alt=media")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+
+        var succeeded = false
+        try {
+            httpClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) {
+                    throw DriveApiException(res.code, "Download failed (${res.code})")
+                }
+                val bodyStream = res.body?.byteStream() ?: return@withContext false
+                bodyStream.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                        output.flush()
+                    }
+                }
+            }
+            if (destFile.exists() && !destFile.delete()) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            } else if (!tempFile.renameTo(destFile)) {
+                tempFile.copyTo(destFile, overwrite = true)
+                tempFile.delete()
+            }
+            succeeded = destFile.exists()
+            succeeded
+        } finally {
+            if (!succeeded && tempFile.exists()) {
+                tempFile.delete()
+            }
         }
     }
 

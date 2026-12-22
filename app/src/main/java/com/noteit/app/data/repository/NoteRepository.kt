@@ -2,6 +2,7 @@ package com.noteit.app.data.repository
 
 import android.content.Context
 import android.net.Uri
+import androidx.room.withTransaction
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.data.local.NotebookEntity
@@ -360,7 +361,7 @@ class NoteRepository(
                     while (offset <= totalLen) {
                         sqlDb.query(
                             "SELECT SUBSTR(contentJson, ?, ?) FROM pages WHERE id = ?",
-                            arrayOf(offset, chunkSize, pageId)
+                            arrayOf<Any>(offset, chunkSize, pageId)
                         ).use { c ->
                             if (c.moveToFirst() && !c.isNull(0)) {
                                 sb.append(c.getString(0))
@@ -385,14 +386,46 @@ class NoteRepository(
         }
     }
 
-    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String = withContext(Dispatchers.IO) {
-        savePageContentEncoded(notebookId, pageId, PageContentSerializer.encode(content))
+    suspend fun backfillStrokeCountsIfNeeded(): Int = withContext(Dispatchers.IO) {
+        var updated = 0
+        runCatching {
+            val sqlDb = db.openHelper.readableDatabase
+            val targets = mutableListOf<Pair<String, String>>()
+            sqlDb.query(
+                "SELECT id, contentJson FROM pages WHERE strokeCount = 0 AND contentJson != '' AND contentJson != '{}'"
+            ).use { cursor ->
+                while (cursor.moveToNext()) {
+                    targets.add(cursor.getString(0) to cursor.getString(1))
+                }
+            }
+            for ((pageId, contentJson) in targets) {
+                val count = PageContentSerializer.decode(contentJson).strokes.size
+                if (count > 0) {
+                    pageDao.updateStrokeCount(pageId, count)
+                    updated++
+                }
+            }
+        }
+        updated
     }
 
-    suspend fun savePageContentEncoded(notebookId: String, pageId: String, encodedJson: String): String = withContext(Dispatchers.IO) {
+    suspend fun updatePageStrokeCount(pageId: String, strokeCount: Int) {
+        pageDao.updateStrokeCount(pageId, strokeCount)
+    }
+
+    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String = withContext(Dispatchers.IO) {
+        savePageContentEncoded(notebookId, pageId, PageContentSerializer.encode(content), content.strokes.size)
+    }
+
+    suspend fun savePageContentEncoded(
+        notebookId: String,
+        pageId: String,
+        encodedJson: String,
+        strokeCount: Int = 0
+    ): String = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val stored = PageContentStorage.writeIfLarge(pageId, encodedJson, now)
-        pageDao.updateContent(pageId, stored, now)
+        pageDao.updateContent(pageId, stored, strokeCount, now)
         notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
         stored
     }
@@ -429,70 +462,85 @@ class NoteRepository(
         afterIndex: Int? = null,
         template: PaperTemplate? = null,
         paperColorHex: String? = null
-    ): PageEntity {
+    ): PageEntity = db.withTransaction {
         val nb = notebookDao.getById(notebookId)
-        val existing = pageDao.getPages(notebookId).toMutableList()
+        val count = pageDao.countPages(notebookId)
+        val lastDims = pageDao.getLastPageDimensions(notebookId)
         val now = System.currentTimeMillis()
-        val insertAt = (afterIndex?.plus(1) ?: existing.size).coerceIn(0, existing.size)
+        val insertAt = (afterIndex?.plus(1) ?: count).coerceIn(0, count)
+        if (insertAt < count) {
+            pageDao.shiftPageIndicesUp(notebookId, insertAt)
+        }
         val newPage = PageEntity(
             id = UUID.randomUUID().toString(),
             notebookId = notebookId,
             pageIndex = insertAt,
-            widthPt = existing.lastOrNull()?.widthPt ?: PageSizes.A4_WIDTH,
-            heightPt = existing.lastOrNull()?.heightPt ?: PageSizes.A4_HEIGHT,
+            widthPt = lastDims?.widthPt ?: PageSizes.A4_WIDTH,
+            heightPt = lastDims?.heightPt ?: PageSizes.A4_HEIGHT,
             template = template?.name ?: nb?.defaultTemplate ?: PaperTemplate.RULED.name,
             paperColorHex = paperColorHex ?: nb?.defaultPaperColorHex ?: "#FFFFFF",
             contentJson = "",
+            strokeCount = 0,
             updatedAt = now
         )
-        existing.add(insertAt, newPage)
-        val reindexed = existing.mapIndexed { idx, p -> p.copy(pageIndex = idx) }
-        pageDao.upsertAll(reindexed)
-        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
-        return reindexed[insertAt]
+        pageDao.upsert(newPage)
+        notebookDao.updatePageCountAndDirty(notebookId, count + 1, SyncStatus.DIRTY.name, now)
+        newPage
     }
 
-    suspend fun duplicatePage(notebookId: String, pageId: String): PageEntity? {
-        val existing = pageDao.getPages(notebookId).toMutableList()
-        val idx = existing.indexOfFirst { it.id == pageId }
-        if (idx < 0) return null
-        val src = existing[idx]
+    suspend fun duplicatePage(notebookId: String, pageId: String): PageEntity? = db.withTransaction {
+        val src = pageDao.getById(pageId) ?: return@withTransaction null
+        if (src.notebookId != notebookId) return@withTransaction null
+        val count = pageDao.countPages(notebookId)
         val now = System.currentTimeMillis()
+        val insertAt = (src.pageIndex + 1).coerceIn(0, count)
+        if (insertAt < count) {
+            pageDao.shiftPageIndicesUp(notebookId, insertAt)
+        }
         val newPageId = UUID.randomUUID().toString()
         val copy = src.copy(
             id = newPageId,
+            pageIndex = insertAt,
             contentJson = PageContentStorage.cloneExternalIfNeeded(src.contentJson, newPageId),
+            strokeCount = src.strokeCount,
             updatedAt = now
         )
-        existing.add(idx + 1, copy)
-        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i) }
-        pageDao.upsertAll(reindexed)
-        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
-        return reindexed[idx + 1]
+        pageDao.upsert(copy)
+        notebookDao.updatePageCountAndDirty(notebookId, count + 1, SyncStatus.DIRTY.name, now)
+        copy
     }
 
     suspend fun deletePage(notebookId: String, pageId: String): Boolean {
-        val existing = pageDao.getPages(notebookId).toMutableList()
-        if (existing.size <= 1) return false
-        val target = existing.firstOrNull { it.id == pageId } ?: return false
-        existing.remove(target)
-        PageContentStorage.deleteExternalFile(target.contentJson)
-        val now = System.currentTimeMillis()
-        pageDao.deleteById(pageId)
-        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i) }
-        pageDao.upsertAll(reindexed)
-        notebookDao.updatePageCountAndDirty(notebookId, reindexed.size, SyncStatus.DIRTY.name, now)
-        return true
+        var deletedJson: String? = null
+        val deleted = db.withTransaction {
+            val count = pageDao.countPages(notebookId)
+            if (count <= 1) return@withTransaction false
+            val target = pageDao.getById(pageId) ?: return@withTransaction false
+            if (target.notebookId != notebookId) return@withTransaction false
+            deletedJson = target.contentJson
+            val now = System.currentTimeMillis()
+            pageDao.deleteById(pageId)
+            pageDao.shiftPageIndicesDown(notebookId, target.pageIndex)
+            notebookDao.updatePageCountAndDirty(notebookId, count - 1, SyncStatus.DIRTY.name, now)
+            true
+        }
+        if (deleted) {
+            deletedJson?.let { PageContentStorage.deleteExternalFile(it) }
+        }
+        return deleted
     }
 
-    suspend fun reorderPage(notebookId: String, fromIndex: Int, toIndex: Int) {
-        val existing = pageDao.getPages(notebookId).toMutableList()
-        if (fromIndex !in existing.indices || toIndex !in existing.indices || fromIndex == toIndex) return
-        val moved = existing.removeAt(fromIndex)
-        existing.add(toIndex, moved)
+    suspend fun reorderPage(notebookId: String, fromIndex: Int, toIndex: Int) = db.withTransaction {
+        val count = pageDao.countPages(notebookId)
+        if (fromIndex !in 0 until count || toIndex !in 0 until count || fromIndex == toIndex) return@withTransaction
+        val movedId = pageDao.getPageIdAtIndex(notebookId, fromIndex) ?: return@withTransaction
         val now = System.currentTimeMillis()
-        val reindexed = existing.mapIndexed { i, p -> p.copy(pageIndex = i, updatedAt = now) }
-        pageDao.upsertAll(reindexed)
+        if (fromIndex < toIndex) {
+            pageDao.shiftPageRangeDown(notebookId, fromIndex + 1, toIndex)
+        } else {
+            pageDao.shiftPageRangeUp(notebookId, toIndex, fromIndex - 1)
+        }
+        pageDao.updatePageIndex(movedId, toIndex, now)
         notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
     }
 

@@ -30,10 +30,37 @@ data class CachedNativeStroke(
  */
 object InkStrokeBridge {
 
-    private val strokeCache = LruCache<String, CachedNativeStroke>(1500)
+    private val cacheLock = Any()
+    private var maxCacheEntries = 1500
+    private val strokeCache = LruCache<String, CachedNativeStroke>(maxCacheEntries)
+
+    fun computeRecommendedCacheSize(memoryClassMb: Int): Int {
+        return when {
+            memoryClassMb >= 512 -> 4000
+            memoryClassMb >= 256 -> 2800
+            memoryClassMb >= 192 -> 2000
+            else -> 1500
+        }
+    }
+
+    fun configureCacheCapacity(maxEntries: Int) {
+        val clamped = maxEntries.coerceIn(500, 6000)
+        synchronized(cacheLock) {
+            maxCacheEntries = clamped
+            strokeCache.resize(clamped)
+        }
+    }
+
+    fun trimCache(targetFraction: Float = 0.5f) {
+        val clampedFraction = targetFraction.coerceIn(0f, 1f)
+        synchronized(cacheLock) {
+            val targetSize = (maxCacheEntries * clampedFraction).toInt().coerceAtLeast(0)
+            strokeCache.trimToSize(targetSize)
+        }
+    }
 
     fun clearCache() {
-        synchronized(strokeCache) {
+        synchronized(cacheLock) {
             strokeCache.evictAll()
         }
     }
@@ -87,7 +114,7 @@ object InkStrokeBridge {
             inkMeshBase64 = encodedMesh
         )
         val bounds = computeBounds(stroke, points)
-        synchronized(strokeCache) {
+        synchronized(cacheLock) {
             strokeCache.put(cacheKey(model, isDarkPaper), CachedNativeStroke(stroke, bounds))
         }
         return model
@@ -100,7 +127,7 @@ object InkStrokeBridge {
     fun getOrCreateNativeStroke(model: InkStroke, isDarkPaper: Boolean = false): CachedNativeStroke? {
         if (!InkRuntime.isAvailable) return null
         val key = cacheKey(model, isDarkPaper)
-        synchronized(strokeCache) {
+        synchronized(cacheLock) {
             strokeCache.get(key)?.let { return it }
         }
 
@@ -125,7 +152,7 @@ object InkStrokeBridge {
             CachedNativeStroke(nativeStroke, computeBounds(nativeStroke, model.points))
         }.getOrNull() ?: return null
 
-        synchronized(strokeCache) {
+        synchronized(cacheLock) {
             strokeCache.put(key, built)
         }
         return built

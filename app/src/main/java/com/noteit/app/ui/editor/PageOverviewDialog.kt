@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.noteit.app.data.local.PageEntity
-import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.ui.components.parseHexColor
 
 @Composable
@@ -96,7 +95,6 @@ fun PageOverviewDialog(
                 ) {
                     itemsIndexed(pages, key = { _, p -> p.id }) { idx, page ->
                         val isCurrent = idx == currentPageIndex
-                        val content = PageContentSerializer.decode(page.contentJson)
                         val paperColor = parseHexColor(page.paperColorHex)
 
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -123,9 +121,9 @@ fun PageOverviewDialog(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    if (!content.isEmpty) {
+                                    if (page.strokeCount > 0) {
                                         Text(
-                                            "${content.strokes.size} strokes",
+                                            "${page.strokeCount} strokes",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.primary
                                         )

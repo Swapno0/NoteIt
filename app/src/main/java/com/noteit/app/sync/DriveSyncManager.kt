@@ -28,6 +28,7 @@ import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.SyncedBlockRecord
 import com.noteit.app.pdf.PdfExportManager
+import com.noteit.app.pdf.PdfPageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -41,9 +42,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.decodeFromStream
+import kotlinx.serialization.json.encodeToStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.PushbackInputStream
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 data class SyncUiState(
     val isSyncing: Boolean = false,
@@ -67,7 +78,8 @@ class DriveSyncManager(
     private val prefsRepo: UserPreferencesRepository,
     private val authManager: GoogleDriveAuthManager,
     private val apiClient: GoogleDriveApiClient,
-    private val pdfExportManager: PdfExportManager
+    private val pdfExportManager: PdfExportManager,
+    private val pdfPageCache: PdfPageCache
 ) {
     private val syncMutex = Mutex()
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -82,6 +94,7 @@ class DriveSyncManager(
     companion object {
         private const val PERIODIC_WORK_NAME = "noteit_periodic_drive_sync"
         private const val MIME_GZIP = "application/gzip"
+        private const val MAX_AUTO_PDF_EXPORT_PAGES = 100
         private const val FOLDERS_INDEX_FILE = DriveSyncPlanner.FOLDERS_INDEX_GZ_FILE
         private const val KIND_FOLDERS_INDEX = DriveSyncPlanner.KIND_FOLDERS_INDEX
         private const val NOTEBOOK_GZ_SUFFIX = DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX
@@ -557,31 +570,39 @@ class DriveSyncManager(
             embeddedImagesBase64 = embeddedImages
         )
 
-        val jsonBytes = PageContentSerializer.json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
-        val compressedBytes = GzipCodec.compress(jsonBytes)
-
-        val uploaded = apiClient.uploadAppDataFile(
-            token = token,
-            existingFileId = existingAppDataFileId,
-            name = "${notebook.id}$NOTEBOOK_GZ_SUFFIX",
-            mimeType = MIME_GZIP,
-            bytes = compressedBytes,
-            appProperties = mapOf(
-                "noteit_id" to notebook.id,
-                "noteit_kind" to "notebook"
+        val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
+        val tmpGz = File(syncTmpDir, "${notebook.id}_${System.currentTimeMillis()}.noteit.gz")
+        val uploaded = try {
+            @OptIn(ExperimentalSerializationApi::class)
+            GZIPOutputStream(BufferedOutputStream(FileOutputStream(tmpGz))).use { gz ->
+                PageContentSerializer.json.encodeToStream(bundle, gz)
+                gz.finish()
+            }
+            apiClient.uploadAppDataFileFromFile(
+                token = token,
+                existingFileId = existingAppDataFileId,
+                name = "${notebook.id}$NOTEBOOK_GZ_SUFFIX",
+                mimeType = MIME_GZIP,
+                file = tmpGz,
+                appProperties = mapOf(
+                    "noteit_id" to notebook.id,
+                    "noteit_kind" to "notebook"
+                )
             )
-        )
+        } finally {
+            tmpGz.delete()
+        }
 
-        // Upload hidden original source PDF into appDataFolder so annotated PDFs survive reinstall cleanly
+        // Upload hidden original source PDF into appDataFolder using resumable streaming so huge PDFs never OOM
         var sourcePdfRemoteId = existingSourcePdfId ?: notebook.driveSourcePdfFileId
         val localPdf = notebook.pdfFileName?.let { repository.pdfFile(it) }
         if (localPdf != null && localPdf.exists() && sourcePdfRemoteId == null) {
-            val uploadedSrc = apiClient.uploadAppDataFile(
+            val uploadedSrc = apiClient.uploadAppDataFileFromFile(
                 token = token,
                 existingFileId = null,
                 name = "${notebook.id}.source.pdf",
                 mimeType = DriveSyncPlanner.MIME_PDF,
-                bytes = localPdf.readBytes(),
+                file = localPdf,
                 appProperties = mapOf(
                     "noteit_id" to notebook.id,
                     "noteit_kind" to DriveSyncPlanner.KIND_SOURCE_PDF
@@ -601,13 +622,31 @@ class DriveSyncManager(
         )
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
     private suspend fun fetchNotebookBundle(token: String, fileId: String): NotebookExportBundle? {
-        val rawBytes = apiClient.downloadFileBytes(token, fileId)
-        if (rawBytes.isEmpty()) return null
-        val jsonText = GzipCodec.decompressIfGzipped(rawBytes).toString(Charsets.UTF_8)
-        return runCatching {
-            PageContentSerializer.json.decodeFromString<NotebookExportBundle>(jsonText)
-        }.getOrNull()
+        val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
+        val tmpFile = File(syncTmpDir, "dl_${fileId}_${System.currentTimeMillis()}.noteit.gz")
+        return try {
+            val downloaded = apiClient.downloadFileToFile(token, fileId, tmpFile)
+            if (!downloaded || tmpFile.length() == 0L) return null
+            runCatching {
+                PushbackInputStream(BufferedInputStream(FileInputStream(tmpFile)), 2).use { pbis ->
+                    val magic = ByteArray(2)
+                    val read = pbis.read(magic)
+                    if (read > 0) pbis.unread(magic, 0, read)
+                    val isGzip = read == 2 && magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
+                    if (isGzip) {
+                        GZIPInputStream(pbis).use { gz ->
+                            PageContentSerializer.json.decodeFromStream<NotebookExportBundle>(gz)
+                        }
+                    } else {
+                        PageContentSerializer.json.decodeFromStream<NotebookExportBundle>(pbis)
+                    }
+                }
+            }.getOrNull()
+        } finally {
+            tmpFile.delete()
+        }
     }
 
     private suspend fun downloadNotebookFromDrive(
@@ -649,8 +688,8 @@ class DriveSyncManager(
             sourcePdfRemoteId = remoteSrc?.id
             if (!localPdf.exists() && remoteSrc != null) {
                 runCatching {
-                    val pdfBytes = apiClient.downloadFileBytes(token, remoteSrc.id)
-                    if (pdfBytes.isNotEmpty()) localPdf.writeBytes(pdfBytes)
+                    pdfPageCache.evictNotebook(bundle.pdfFileName)
+                    apiClient.downloadFileToFile(token, remoteSrc.id, localPdf)
                 }
             }
         }
@@ -689,6 +728,7 @@ class DriveSyncManager(
                 paperColorHex = p.paperColorHex,
                 pdfPageIndex = p.pdfPageIndex,
                 contentJson = PageContentStorage.writeIfLarge(p.id, PageContentSerializer.encode(p.content), now),
+                strokeCount = p.content.strokes.size,
                 updatedAt = p.updatedAt
             )
         }
@@ -745,22 +785,28 @@ class DriveSyncManager(
 
             // Only re-export PDF if notebook was modified after the last PDF backup
             if (existingPdf != null && nb.updatedAt <= existingPdf.modifiedTimeMs + 2000L) continue
+            // Skip automatic background flattened-PDF export for very large imported PDFs;
+            // the original source PDF and .noteit.gz ink backup are already safely synced.
+            if (nb.pdfFileName != null && pages.size > MAX_AUTO_PDF_EXPORT_PAGES) continue
 
             val safeName = sanitizeFileName(nb.title)
-            val pdfBytes = pdfExportManager.exportToBytes(nb, pages) ?: continue
-            if (pdfBytes.isEmpty()) continue
+            val tmpPdf = pdfExportManager.exportToTempFile(nb, pages) ?: continue
 
-            runCatching {
-                val uploaded = apiClient.uploadFileMultipart(
-                    token = token,
-                    existingFileId = existingPdf?.id,
-                    name = "$safeName.pdf",
-                    parentId = parentDriveId,
-                    mimeType = DriveSyncPlanner.MIME_PDF,
-                    bytes = pdfBytes,
-                    appProperties = mapOf("noteit_id" to nb.id, "noteit_kind" to DriveSyncPlanner.KIND_PDF_BACKUP)
-                )
-                repository.updateNotebookSyncState(nb.copy(drivePdfFileId = uploaded.id))
+            try {
+                runCatching {
+                    val uploaded = apiClient.uploadFileResumable(
+                        token = token,
+                        existingFileId = existingPdf?.id,
+                        name = "$safeName.pdf",
+                        parentId = parentDriveId,
+                        mimeType = DriveSyncPlanner.MIME_PDF,
+                        file = tmpPdf,
+                        appProperties = mapOf("noteit_id" to nb.id, "noteit_kind" to DriveSyncPlanner.KIND_PDF_BACKUP)
+                    )
+                    repository.updateNotebookSyncState(nb.copy(drivePdfFileId = uploaded.id))
+                }
+            } finally {
+                tmpPdf.delete()
             }
         }
     }

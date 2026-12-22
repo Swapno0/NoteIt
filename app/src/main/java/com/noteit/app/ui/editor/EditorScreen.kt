@@ -112,6 +112,7 @@ fun EditorScreen(
     onBack: () -> Unit
 ) {
     val state by viewModel.state.collectAsState()
+    val cachedPageVersion by viewModel.cachedPageVersion.collectAsState()
     val presets by viewModel.penPresets.collectAsState()
     val allNotebooks by viewModel.allNotebooks.collectAsState()
     val context = LocalContext.current
@@ -340,7 +341,7 @@ fun EditorScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 pageAt = rememberPageLookup(
                                     container, state.notebook?.pdfFileName, state.pages,
-                                    state.currentPageIndex, 2000, viewModel::pageContent
+                                    state.currentPageIndex, 2000, cachedPageVersion, viewModel::pageContentOrSchedule
                                 ),
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,

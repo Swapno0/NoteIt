@@ -1,5 +1,6 @@
 package com.noteit.app.ui.editor
 
+import android.util.LruCache
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -72,10 +73,13 @@ import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Collections
 import kotlin.math.roundToInt
 
 /**
@@ -117,6 +121,10 @@ fun SecondaryNotePane(
     var hasUnsavedEdits by remember(notebookId) { mutableStateOf(false) }
     val undoManager = remember(notebookId) { UndoRedoManager(40) }
     var canUndo by remember(notebookId) { mutableStateOf(false) }
+    val secondaryContentCache = remember(notebookId) { LruCache<String, PageContent>(8) }
+    val secondaryLastJson = remember(notebookId) { LruCache<String, String>(16) }
+    val secondaryInFlight = remember(notebookId) { Collections.synchronizedSet(mutableSetOf<String>()) }
+    var secondaryCacheVersion by remember(notebookId) { mutableLongStateOf(0L) }
 
     var toolConfig by remember {
         mutableStateOf(
@@ -447,8 +455,32 @@ fun SecondaryNotePane(
                 HandwritingCanvas(
                     modifier = Modifier.fillMaxSize(),
                     currentPageIndex = pageIndex,
-                    pageAt = rememberPageLookup(container, notebook?.pdfFileName, pages, pageIndex, 900) { page ->
-                        SyncedBlockMerger.mergeIntoPage(PageContentSerializer.decode(page.contentJson), syncedBlocks)
+                    pageAt = rememberPageLookup(container, notebook?.pdfFileName, pages, pageIndex, 900, secondaryCacheVersion) { page ->
+                        val cached = secondaryContentCache.get(page.id)
+                        if (cached != null && secondaryLastJson.get(page.id) == page.contentJson) {
+                            SyncedBlockMerger.mergeIntoPage(cached, syncedBlocks)
+                        } else if (page.contentJson.isEmpty() || page.contentJson == "{}") {
+                            val empty = PageContent()
+                            secondaryContentCache.put(page.id, empty)
+                            secondaryLastJson.put(page.id, page.contentJson)
+                            empty
+                        } else {
+                            if (secondaryInFlight.add(page.id)) {
+                                scope.launch(Dispatchers.Default) {
+                                    try {
+                                        val decoded = PageContentSerializer.decode(page.contentJson)
+                                        secondaryContentCache.put(page.id, decoded)
+                                        secondaryLastJson.put(page.id, page.contentJson)
+                                        withContext(Dispatchers.Main) {
+                                            secondaryCacheVersion++
+                                        }
+                                    } finally {
+                                        secondaryInFlight.remove(page.id)
+                                    }
+                                }
+                            }
+                            cached?.let { SyncedBlockMerger.mergeIntoPage(it, syncedBlocks) } ?: PageContent()
+                        }
                     },
                     onFocusPage = { index, content -> switchPage(index, content) },
                     imageDir = repo.imageDir,
