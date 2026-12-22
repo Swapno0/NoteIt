@@ -58,6 +58,7 @@ import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.NoteAdd
@@ -326,7 +327,7 @@ fun LibraryScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Text(
-                                        text = if (state.breadcrumbs.isEmpty()) state.filter.label else "All Notes",
+                                        text = if (state.breadcrumbs.isEmpty()) state.filter.label else "Home",
                                         style = if (state.breadcrumbs.isEmpty()) MaterialTheme.typography.headlineSmall
                                         else MaterialTheme.typography.titleMedium,
                                         color = if (state.breadcrumbs.isEmpty()) MaterialTheme.colorScheme.onSurface
@@ -489,7 +490,7 @@ fun LibraryScreen(
                     }
 
                     // One-tap Google Drive account restore & sync banner (like Samsung Notes)
-                    if (state.preferences.googleAccountEmail.isNullOrBlank() && !dismissRestoreBanner && state.filter == LibraryFilter.ALL) {
+                    if (state.preferences.googleAccountEmail.isNullOrBlank() && !dismissRestoreBanner && state.filter == LibraryFilter.HOME) {
                         Surface(
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                             shape = MaterialTheme.shapes.medium,
@@ -831,7 +832,9 @@ private fun LibrarySidebar(
             .mapValues { (_, list) -> list.sortedBy { it.name.lowercase() } }
     }
     val notebooksByFolder = remember(state.allNotebooks) {
-        state.allNotebooks.groupBy { it.folderId }
+        state.allNotebooks
+            .filterNot { it.isDatabaseNotebook }
+            .groupBy { it.folderId }
             .mapValues { (_, list) -> list.sortedBy { it.title.lowercase() } }
     }
     Column(
@@ -868,11 +871,18 @@ private fun LibrarySidebar(
 
         val isNotes = activeDestination is WorkspaceDestination.Notes
         SidebarFilterItem(
+            label = "Home",
+            icon = Icons.Default.Home,
+            count = state.homeCount,
+            selected = isNotes && state.filter == LibraryFilter.HOME && state.selectedFolderId == null,
+            onClick = { onSelectFilter(LibraryFilter.HOME) }
+        )
+        SidebarFilterItem(
             label = "All Notes",
             icon = Icons.Default.Description,
             count = state.allCount,
-            selected = isNotes && state.filter == LibraryFilter.ALL && state.selectedFolderId == null,
-            onClick = { onSelectFilter(LibraryFilter.ALL) }
+            selected = isNotes && state.filter == LibraryFilter.ALL_NOTES,
+            onClick = { onSelectFilter(LibraryFilter.ALL_NOTES) }
         )
         SidebarFilterItem(
             label = "Favorites",
@@ -1476,17 +1486,17 @@ private fun NotebookGridCard(
                 }
             }
 
-            // PDF pill badge
-            if (notebook.pdfFileName != null) {
+            // PDF or Database pill badge
+            if (notebook.pdfFileName != null || notebook.isDatabaseNotebook) {
                 Surface(
-                    color = Color(0xFFDC2626),
+                    color = if (notebook.pdfFileName != null) Color(0xFFDC2626) else MaterialTheme.colorScheme.secondary,
                     shape = RoundedCornerShape(6.dp),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
                 ) {
                     Text(
-                        "PDF",
+                        if (notebook.pdfFileName != null) "PDF" else "DB",
                         color = Color.White,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1646,7 +1656,32 @@ private fun NotebookListRow(
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(notebook.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        notebook.title,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (notebook.isDatabaseNotebook) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            shape = RoundedCornerShape(4.dp)
+                        ) {
+                            Text(
+                                "Database",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                fontSize = 9.sp,
+                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                }
                 Text(
                     "${notebook.pageCount} pages • ${formatRelativeTime(notebook.updatedAt)}",
                     style = MaterialTheme.typography.labelSmall,

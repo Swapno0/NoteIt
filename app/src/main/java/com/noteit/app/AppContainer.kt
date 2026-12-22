@@ -3,6 +3,7 @@ package com.noteit.app
 import android.content.Context
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.data.preferences.UserPreferencesRepository
+import com.noteit.app.data.repository.DeviceCalendarRepository
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.data.repository.PlannerRepository
 import com.noteit.app.model.AppClipboardItem
@@ -25,6 +26,7 @@ class AppContainer(context: Context) {
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
     val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository) }
+    val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pdfImportManager: PdfImportManager by lazy {
@@ -51,7 +53,7 @@ class AppContainer(context: Context) {
                 manager.requestDebouncedSync()
             }
             plannerRepository.onLocalDataChanged = {
-                manager.requestDebouncedSync()
+                manager.markPlannerDataChanged()
             }
         }
     }

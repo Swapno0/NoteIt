@@ -27,7 +27,8 @@ import kotlinx.coroutines.launch
 import java.io.File
 
 enum class LibraryFilter(val label: String) {
-    ALL("All Notes"),
+    HOME("Home"),
+    ALL_NOTES("All Notes"),
     FAVORITES("Favorites"),
     RECENT("Recent"),
     PDFS("PDFs"),
@@ -42,7 +43,7 @@ enum class SortOption(val label: String) {
 }
 
 data class LibraryUiState(
-    val filter: LibraryFilter = LibraryFilter.ALL,
+    val filter: LibraryFilter = LibraryFilter.HOME,
     val selectedFolderId: String? = null,
     val searchQuery: String = "",
     val sortOption: SortOption = SortOption.UPDATED,
@@ -54,6 +55,7 @@ data class LibraryUiState(
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
+    val homeCount: Int = 0,
     val allCount: Int = 0,
     val favCount: Int = 0,
     val pdfCount: Int = 0,
@@ -68,7 +70,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     private val prefsRepo = container.preferencesRepository
     private val syncManager = container.driveSyncManager
 
-    private val _filter = MutableStateFlow(LibraryFilter.ALL)
+    private val _filter = MutableStateFlow(LibraryFilter.HOME)
     private val _selectedFolderId = MutableStateFlow<String?>(null)
     private val _searchQuery = MutableStateFlow("")
     private val _sortOption = MutableStateFlow(SortOption.UPDATED)
@@ -93,8 +95,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             FilterParams(f, fid, q, s, g)
         },
         repo.observeFolders(),
-        repo.observeLibraryNotebooks(),
-        repo.observeLibraryTrash(),
+        repo.observeNotebooks(),
+        repo.observeTrash(),
         plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
         syncManager.uiState
@@ -114,7 +116,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val folderMap = allFolders.associateBy { it.id }
         val breadcrumbs = buildBreadcrumbs(params.folderId, folderMap)
 
-        val childFolders = if (params.filter == LibraryFilter.ALL && params.query.isBlank()) {
+        val childFolders = if (params.filter == LibraryFilter.HOME && params.query.isBlank()) {
             allFolders.filter { it.parentFolderId == params.folderId }
         } else emptyList()
 
@@ -123,13 +125,14 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             LibraryFilter.FAVORITES -> allNotebooks.filter { it.isFavorite }
             LibraryFilter.PDFS -> allNotebooks.filter { it.pdfFileName != null }
             LibraryFilter.RECENT -> allNotebooks.sortedByDescending { it.lastOpenedAt }.take(20)
-            LibraryFilter.ALL -> {
+            LibraryFilter.ALL_NOTES -> allNotebooks
+            LibraryFilter.HOME -> {
                 if (params.folderId != null) {
-                    allNotebooks.filter { it.folderId == params.folderId }
+                    allNotebooks.filter { it.folderId == params.folderId && !it.isDatabaseNotebook }
                 } else if (params.query.isNotBlank()) {
                     allNotebooks
                 } else {
-                    allNotebooks
+                    allNotebooks.filter { it.folderId == null && !it.isDatabaseNotebook }
                 }
             }
         }
@@ -159,6 +162,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             notebooks = sorted,
             allNotebooks = allNotebooks,
             trashCount = trash.size,
+            homeCount = allNotebooks.count { it.folderId == null && !it.isDatabaseNotebook },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },
             pdfCount = allNotebooks.count { it.pdfFileName != null },
@@ -193,7 +197,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun selectFolder(folderId: String?) {
-        _filter.value = LibraryFilter.ALL
+        _filter.value = LibraryFilter.HOME
         _selectedFolderId.value = folderId
     }
 

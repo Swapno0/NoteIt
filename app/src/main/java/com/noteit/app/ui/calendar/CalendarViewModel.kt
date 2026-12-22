@@ -5,11 +5,15 @@ import androidx.lifecycle.viewModelScope
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.CalendarEventEntity
 import com.noteit.app.data.local.UserDatabaseEntity
+import com.noteit.app.data.repository.DeviceCalendarEvent
+import com.noteit.app.data.repository.DeviceCalendarInfo
 import com.noteit.app.model.CellValue
 import com.noteit.app.model.CoverStyle
+import com.noteit.app.model.DatabaseSchema
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.PlannerEngine
 import com.noteit.app.model.PlannerSerializer
+import com.noteit.app.model.PropertyOption
 import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
 import com.noteit.app.model.StatusGroup
@@ -20,8 +24,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.time.DayOfWeek
@@ -60,6 +67,8 @@ data class UnifiedCalendarItem(
     val eventEntity: CalendarEventEntity? = null,
     val databaseId: String? = null,
     val rowId: String? = null,
+    val deviceEvent: DeviceCalendarEvent? = null,
+    val deviceCalendarWritable: Boolean = false,
     val linkedNotebookId: String? = null,
     val linkedPageIndex: Int? = null
 )
@@ -70,6 +79,9 @@ data class CalendarUiState(
     val selectedDate: LocalDate = LocalDate.now(),
     val layers: List<CalendarLayer> = emptyList(),
     val datedDatabases: List<UserDatabaseEntity> = emptyList(),
+    val isGoogleCalendarEnabled: Boolean = false,
+    val hasCalendarPermission: Boolean = false,
+    val writableGoogleCalendars: List<DeviceCalendarInfo> = emptyList(),
     val items: List<UnifiedCalendarItem> = emptyList(),
     val itemsByDay: Map<Long, List<UnifiedCalendarItem>> = emptyMap(),
     val todayEpochDay: Long = LocalDate.now().toEpochDay()
@@ -80,11 +92,14 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
 
     private val plannerRepo = container.plannerRepository
     private val noteRepo = container.noteRepository
+    private val deviceCalendarRepo = container.deviceCalendarRepository
+    private val prefsRepo = container.preferencesRepository
 
     private val _viewMode = MutableStateFlow(CalendarViewMode.MONTH)
     private val _anchorDate = MutableStateFlow(LocalDate.now())
     private val _selectedDate = MutableStateFlow(LocalDate.now())
     private val _hiddenSourceIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _deviceRefreshTick = MutableStateFlow(0)
 
     private val windowFlow = combine(_viewMode, _anchorDate) { mode, anchor ->
         when (mode) {
@@ -104,14 +119,48 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    val uiState: StateFlow<CalendarUiState> = windowFlow.flatMapLatest { (winStart, winEnd) ->
+    private data class DeviceCalendarSnapshot(
+        val enabled: Boolean = false,
+        val hasPermission: Boolean = false,
+        val calendars: List<DeviceCalendarInfo> = emptyList(),
+        val events: List<DeviceCalendarEvent> = emptyList()
+    )
+
+    private val deviceCalendarFlow = combine(
+        windowFlow.distinctUntilChanged(),
+        prefsRepo.preferencesFlow.map { it.googleCalendarSyncEnabled }.distinctUntilChanged(),
+        _deviceRefreshTick
+    ) { window, syncEnabled, _ ->
+        Triple(window, syncEnabled, deviceCalendarRepo.hasReadPermission())
+    }.flatMapLatest { (window, syncEnabled, hasPerm) ->
+        flow {
+            if (!syncEnabled || !hasPerm) {
+                emit(DeviceCalendarSnapshot(enabled = false, hasPermission = hasPerm))
+            } else {
+                val (winStart, winEnd) = window
+                val cals = deviceCalendarRepo.listCalendars()
+                val calMap = cals.associateBy { it.id }
+                val evs = deviceCalendarRepo.queryInstancesInWindow(winStart, winEnd, calMap)
+                emit(DeviceCalendarSnapshot(enabled = true, hasPermission = true, calendars = cals, events = evs))
+            }
+        }.flowOn(Dispatchers.IO)
+    }
+
+    val uiState: StateFlow<CalendarUiState> = windowFlow.distinctUntilChanged().flatMapLatest { (winStart, winEnd) ->
         combine(
             plannerRepo.observeCalendarEntriesInWindow(winStart, winEnd),
             plannerRepo.observeDatabases(),
             combine(_viewMode, _anchorDate, _selectedDate, _hiddenSourceIds) { m, a, s, h ->
                 NavParams(m, a, s, h)
-            }
-        ) { windowBundle, allDbs, params ->
+            },
+            deviceCalendarFlow
+        ) { windowBundle, allDbs, params, deviceSnap ->
+            val hasPerm = deviceSnap.hasPermission
+            val gcalEnabled = deviceSnap.enabled && hasPerm
+            val deviceCalendars = deviceSnap.calendars
+            val deviceCalMap = deviceCalendars.associateBy { it.id }
+            val deviceEvents = deviceSnap.events
+
             val datedDbs = allDbs.filter { db ->
                 db.showInCalendar && PlannerSerializer.decodeSchema(db.schemaJson).properties.any { it.type == PropertyType.DATE }
             }
@@ -137,6 +186,19 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                             colorHex = db.colorHex,
                             isEventsLayer = false,
                             isVisible = db.id !in params.hiddenIds
+                        )
+                    )
+                }
+                deviceCalendars.forEach { cal ->
+                    val layerId = "$GCAL_LAYER_PREFIX${cal.id}"
+                    add(
+                        CalendarLayer(
+                            id = layerId,
+                            name = cal.displayName,
+                            icon = "🗓️",
+                            colorHex = cal.colorHex,
+                            isEventsLayer = false,
+                            isVisible = layerId !in params.hiddenIds
                         )
                     )
                 }
@@ -241,6 +303,31 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 )
             }
 
+            // Synced Google / Device Calendar events
+            deviceEvents.forEach { dev ->
+                val layerId = "$GCAL_LAYER_PREFIX${dev.calendarId}"
+                if (layerId in params.hiddenIds) return@forEach
+                val cal = deviceCalMap[dev.calendarId]
+                items.add(
+                    UnifiedCalendarItem(
+                        uniqueKey = "gcal-${dev.instanceId}-${dev.startEpochDay}",
+                        sourceId = layerId,
+                        sourceName = dev.calendarName,
+                        sourceIcon = "🗓️",
+                        title = dev.title,
+                        colorHex = dev.colorHex,
+                        startEpochDay = dev.startEpochDay,
+                        endEpochDay = dev.endEpochDay,
+                        startTimeMinutes = dev.startTimeMinutes,
+                        endTimeMinutes = dev.endTimeMinutes,
+                        isAllDay = dev.isAllDay,
+                        isCompleted = false,
+                        deviceEvent = dev,
+                        deviceCalendarWritable = cal?.isWritable == true && deviceCalendarRepo.hasWritePermission()
+                    )
+                )
+            }
+
             val byDay = mutableMapOf<Long, MutableList<UnifiedCalendarItem>>()
             items.forEach { item ->
                 var d = maxOf(item.startEpochDay, winStart)
@@ -260,6 +347,11 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 selectedDate = params.selected,
                 layers = layers,
                 datedDatabases = datedDbs,
+                isGoogleCalendarEnabled = gcalEnabled,
+                hasCalendarPermission = hasPerm,
+                writableGoogleCalendars = if (gcalEnabled && deviceCalendarRepo.hasWritePermission()) {
+                    deviceCalendars.filter { it.isWritable }
+                } else emptyList(),
                 items = items,
                 itemsByDay = sortedByDay,
                 todayEpochDay = LocalDate.now().toEpochDay()
@@ -357,15 +449,96 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun createRowInDatabaseOnDate(databaseId: String, title: String, epochDay: Long) {
+    fun onGoogleCalendarPermissionResult(granted: Boolean) {
+        viewModelScope.launch {
+            prefsRepo.setGoogleCalendarSyncEnabled(granted)
+            _deviceRefreshTick.value += 1
+        }
+    }
+
+    fun disconnectGoogleCalendar() {
+        viewModelScope.launch {
+            prefsRepo.setGoogleCalendarSyncEnabled(false)
+            _deviceRefreshTick.value += 1
+        }
+    }
+
+    fun refreshDeviceCalendars() {
+        _deviceRefreshTick.value += 1
+    }
+
+    fun onScreenActive(active: Boolean) {
+        if (active) {
+            container.driveSyncManager.setPlannerActive(true)
+        } else {
+            container.driveSyncManager.requestSyncAfterPlannerExit()
+        }
+    }
+
+    fun saveEventToGoogleCalendar(
+        calendarId: Long,
+        title: String,
+        description: String,
+        location: String,
+        startEpochDay: Long,
+        endEpochDay: Long,
+        startTimeMinutes: Int?,
+        endTimeMinutes: Int?,
+        isAllDay: Boolean
+    ) {
+        viewModelScope.launch {
+            deviceCalendarRepo.insertEvent(
+                calendarId = calendarId,
+                title = title,
+                description = description,
+                location = location,
+                startEpochDay = startEpochDay,
+                endEpochDay = endEpochDay,
+                startTimeMinutes = startTimeMinutes,
+                endTimeMinutes = endTimeMinutes,
+                isAllDay = isAllDay
+            )
+            _deviceRefreshTick.value += 1
+        }
+    }
+
+    fun deleteDeviceCalendarEvent(eventId: Long) {
+        viewModelScope.launch {
+            deviceCalendarRepo.deleteEvent(eventId)
+            _deviceRefreshTick.value += 1
+        }
+    }
+
+    fun schemaForDatabase(db: UserDatabaseEntity): DatabaseSchema =
+        PlannerSerializer.decodeSchema(db.schemaJson)
+
+    fun createRowInDatabase(
+        databaseId: String,
+        title: String,
+        props: Map<String, CellValue>,
+        fallbackEpochDay: Long
+    ) {
         viewModelScope.launch {
             val db = plannerRepo.getDatabaseById(databaseId) ?: return@launch
             val schema = PlannerSerializer.decodeSchema(db.schemaJson)
-            val dateProp = schema.properties.firstOrNull { it.type == PropertyType.DATE }
-            val initialProps = if (dateProp != null) {
-                mapOf(dateProp.id to CellValue(dateEpochDay = epochDay))
-            } else emptyMap()
-            plannerRepo.createRow(databaseId, title, initialProps)
+            val dateProp = schema.properties.firstOrNull { it.type == PropertyType.DATE } ?: return@launch
+            val finalProps = props.toMutableMap()
+            val existingDateCell = finalProps[dateProp.id]
+            if (existingDateCell?.dateEpochDay == null) {
+                finalProps[dateProp.id] = (existingDateCell ?: CellValue()).copy(dateEpochDay = fallbackEpochDay)
+            }
+            plannerRepo.createRow(databaseId, title, finalProps)
+        }
+    }
+
+    fun addOptionToDatabaseProperty(databaseId: String, propertyId: String, option: PropertyOption) {
+        viewModelScope.launch {
+            val db = plannerRepo.getDatabaseById(databaseId) ?: return@launch
+            val schema = PlannerSerializer.decodeSchema(db.schemaJson)
+            val updatedProps = schema.properties.map { prop ->
+                if (prop.id == propertyId) prop.copy(options = prop.options + option) else prop
+            }
+            plannerRepo.updateSchema(databaseId, DatabaseSchema(updatedProps))
         }
     }
 
@@ -401,5 +574,6 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
 
     companion object {
         const val EVENTS_LAYER_ID = "__events__"
+        const val GCAL_LAYER_PREFIX = "gcal_"
     }
 }

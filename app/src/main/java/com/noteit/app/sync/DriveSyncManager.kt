@@ -99,6 +99,7 @@ class DriveSyncManager(
     private val manualSyncQueued = AtomicBoolean(false)
     private val pendingPdfNotebookIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     @Volatile private var editorActive = false
+    @Volatile private var plannerActive = false
     @Volatile private var pendingSyncAfterEdit = false
 
     private data class PdfSyncResult(
@@ -129,13 +130,37 @@ class DriveSyncManager(
         }
     }
 
+    fun setPlannerActive(active: Boolean) {
+        plannerActive = active
+        if (active) {
+            // Defer Drive sync while actively editing Databases or Calendar, just like the Editor.
+            debouncedSyncJob?.cancel()
+        }
+    }
+
     fun markEditedInEditor() {
         pendingSyncAfterEdit = true
     }
 
+    fun markPlannerDataChanged() {
+        if (editorActive || plannerActive) {
+            pendingSyncAfterEdit = true
+            return
+        }
+        requestDebouncedSync()
+    }
+
     fun requestSyncAfterEditorExit() {
         editorActive = false
-        if (pendingSyncAfterEdit) {
+        if (pendingSyncAfterEdit && !plannerActive) {
+            pendingSyncAfterEdit = false
+            scheduleDeferredSync(1_500L)
+        }
+    }
+
+    fun requestSyncAfterPlannerExit() {
+        plannerActive = false
+        if (pendingSyncAfterEdit && !editorActive) {
             pendingSyncAfterEdit = false
             scheduleDeferredSync(1_500L)
         }
@@ -143,6 +168,7 @@ class DriveSyncManager(
 
     fun requestSyncOnAppBackground(fromSaveFlush: Boolean = false) {
         editorActive = false
+        plannerActive = false
         if (pendingSyncAfterEdit || fromSaveFlush) {
             pendingSyncAfterEdit = false
             scheduleDeferredSync(1_500L)
@@ -150,7 +176,7 @@ class DriveSyncManager(
     }
 
     fun requestDebouncedSync() {
-        if (editorActive) {
+        if (editorActive || plannerActive) {
             pendingSyncAfterEdit = true
             return
         }
@@ -1264,7 +1290,15 @@ class DriveSyncManager(
                     it.name == DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE
                 )
         }
-        val remoteRecords = if (remoteMeta != null) {
+        val lastSyncedAt = prefsRepo.current().calendarEventsLastSyncedAtMs
+        val localMaxUpdated = localRecords.maxOfOrNull { it.updatedAt } ?: 0L
+        val localDirty = localMaxUpdated > lastSyncedAt || (localRecords.isNotEmpty() && remoteMeta == null)
+        val remoteChanged = remoteMeta != null && remoteMeta.modifiedTimeMs > lastSyncedAt + 2000L
+
+        // Skip completely when neither local nor remote calendar events changed.
+        if (!localDirty && !remoteChanged) return
+
+        val remoteRecords = if (remoteMeta != null && (remoteChanged || localDirty)) {
             runCatching {
                 val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
                 PlannerSerializer.json.decodeFromString<CalendarEventsPayload>(raw).events
@@ -1272,25 +1306,34 @@ class DriveSyncManager(
         } else emptyList()
 
         val merged = PlannerEngine.mergeCalendarEvents(localRecords, remoteRecords)
-        if (merged.isEmpty()) return
+        val now = System.currentTimeMillis()
+        if (merged.isNotEmpty() && (remoteChanged || localDirty)) {
+            plannerRepository.upsertSyncedCalendarEvents(merged)
+        }
 
-        plannerRepository.upsertSyncedCalendarEvents(merged)
-        val payload = CalendarEventsPayload(updatedAt = System.currentTimeMillis(), events = merged)
-        val compressed = GzipCodec.compress(
-            PlannerSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8)
-        )
-        runCatching {
-            apiClient.uploadAppDataFile(
-                token = token,
-                existingFileId = remoteMeta?.id,
-                name = DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE,
-                mimeType = MIME_GZIP,
-                bytes = compressed,
-                appProperties = mapOf(
-                    "noteit_id" to "account-calendar-events",
-                    "noteit_kind" to DriveSyncPlanner.KIND_CALENDAR_EVENTS
-                )
+        if (localDirty && merged.isNotEmpty()) {
+            val payload = CalendarEventsPayload(updatedAt = now, events = merged)
+            val compressed = GzipCodec.compress(
+                PlannerSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8)
             )
+            val uploaded = runCatching {
+                apiClient.uploadAppDataFile(
+                    token = token,
+                    existingFileId = remoteMeta?.id,
+                    name = DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE,
+                    mimeType = MIME_GZIP,
+                    bytes = compressed,
+                    appProperties = mapOf(
+                        "noteit_id" to "account-calendar-events",
+                        "noteit_kind" to DriveSyncPlanner.KIND_CALENDAR_EVENTS
+                    )
+                )
+            }.getOrNull()
+            if (uploaded != null) {
+                prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, uploaded.modifiedTimeMs))
+            }
+        } else if (remoteChanged && remoteMeta != null) {
+            prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
         }
     }
 

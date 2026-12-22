@@ -1,6 +1,7 @@
 package com.noteit.app
 
 import com.noteit.app.model.CellValue
+import com.noteit.app.model.ColumnCalculation
 import com.noteit.app.model.DatabaseFilterRule
 import com.noteit.app.model.DatabaseProperty
 import com.noteit.app.model.DatabaseSchema
@@ -193,5 +194,54 @@ class PlannerEngineTest {
         assertTrue(positioned["a"]!!.columnIndex != positioned["b"]!!.columnIndex)
         assertEquals(1, positioned["c"]!!.columnCount)
         assertEquals(0, positioned["c"]!!.columnIndex)
+    }
+
+    @Test
+    fun columnCalculations_computeAllModesAndEmptySafely() {
+        val rowsOdd = listOf(
+            RowModel("1", "db", "A", mapOf("p-num" to CellValue(number = 10.0))),
+            RowModel("2", "db", "B", mapOf("p-num" to CellValue(number = 20.0))),
+            RowModel("3", "db", "C", mapOf("p-num" to CellValue(number = 30.0))),
+            RowModel("4", "db", "D", emptyMap())
+        )
+        assertEquals("60", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.SUM)!!.formattedValue)
+        assertEquals("20", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.AVERAGE)!!.formattedValue)
+        assertEquals("10", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.MIN)!!.formattedValue)
+        assertEquals("30", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.MAX)!!.formattedValue)
+        assertEquals("20", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.MEDIAN)!!.formattedValue)
+        assertEquals("20", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.RANGE)!!.formattedValue)
+        assertEquals("3", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.COUNT_VALUES)!!.formattedValue)
+        assertEquals("1", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.COUNT_EMPTY)!!.formattedValue)
+        assertEquals("4", PlannerEngine.computeColumnCalculation(rowsOdd, numProp, ColumnCalculation.COUNT_ALL)!!.formattedValue)
+
+        // Even count median
+        val rowsEven = listOf(
+            RowModel("1", "db", "A", mapOf("p-num" to CellValue(number = 2.0))),
+            RowModel("2", "db", "B", mapOf("p-num" to CellValue(number = 4.0))),
+            RowModel("3", "db", "C", mapOf("p-num" to CellValue(number = 6.0))),
+            RowModel("4", "db", "D", mapOf("p-num" to CellValue(number = 8.0)))
+        )
+        assertEquals("5", PlannerEngine.computeColumnCalculation(rowsEven, numProp, ColumnCalculation.MEDIAN)!!.formattedValue)
+
+        // Empty list
+        assertEquals("0", PlannerEngine.computeColumnCalculation(emptyList(), numProp, ColumnCalculation.SUM)!!.formattedValue)
+        assertEquals("—", PlannerEngine.computeColumnCalculation(emptyList(), numProp, ColumnCalculation.AVERAGE)!!.formattedValue)
+        assertEquals("—", PlannerEngine.computeColumnCalculation(emptyList(), numProp, ColumnCalculation.MIN)!!.formattedValue)
+        assertEquals("0", PlannerEngine.computeColumnCalculation(emptyList(), numProp, ColumnCalculation.COUNT_ALL)!!.formattedValue)
+    }
+
+    @Test
+    fun convertAllDayUtcRangeToEpochDays_treatsEndAsExclusive() {
+        val dec22Utc = LocalDate.of(2026, 12, 22).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        val dec23Utc = LocalDate.of(2026, 12, 23).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+        val dec25Utc = LocalDate.of(2026, 12, 25).atStartOfDay(java.time.ZoneOffset.UTC).toInstant().toEpochMilli()
+
+        val single = PlannerEngine.convertAllDayUtcRangeToEpochDays(dec22Utc, dec23Utc)
+        assertEquals(LocalDate.of(2026, 12, 22).toEpochDay(), single.first)
+        assertEquals(LocalDate.of(2026, 12, 22).toEpochDay(), single.second)
+
+        val multi = PlannerEngine.convertAllDayUtcRangeToEpochDays(dec22Utc, dec25Utc)
+        assertEquals(LocalDate.of(2026, 12, 22).toEpochDay(), multi.first)
+        assertEquals(LocalDate.of(2026, 12, 24).toEpochDay(), multi.second)
     }
 }

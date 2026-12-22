@@ -42,7 +42,9 @@ data class UserPreferences(
     val lastSyncTimestampMs: Long = 0L,
     val lastSyncMessage: String = "Not synced yet",
     val penPresetsUpdatedAtMs: Long = 0L,
-    val editorTabs: EditorTabsState = EditorTabsState()
+    val editorTabs: EditorTabsState = EditorTabsState(),
+    val googleCalendarSyncEnabled: Boolean = false,
+    val calendarEventsLastSyncedAtMs: Long = 0L
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -66,6 +68,8 @@ class UserPreferencesRepository(private val context: Context) {
         val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
         val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
         val EDITOR_TABS_JSON = stringPreferencesKey("editor_tabs_json")
+        val GOOGLE_CALENDAR_SYNC = booleanPreferencesKey("google_calendar_sync_enabled")
+        val CALENDAR_EVENTS_LAST_SYNCED_AT = longPreferencesKey("calendar_events_last_synced_at")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
@@ -94,7 +98,9 @@ class UserPreferencesRepository(private val context: Context) {
             lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
             lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet",
             penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
-            editorTabs = editorTabs
+            editorTabs = editorTabs,
+            googleCalendarSyncEnabled = p[Keys.GOOGLE_CALENDAR_SYNC] ?: false,
+            calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L
         )
     }
 
@@ -184,6 +190,14 @@ class UserPreferencesRepository(private val context: Context) {
             it[Keys.LAST_SYNC_TS] = timestampMs
             it[Keys.LAST_SYNC_MSG] = message
         }
+    }
+
+    suspend fun setGoogleCalendarSyncEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.GOOGLE_CALENDAR_SYNC] = enabled }
+    }
+
+    suspend fun setCalendarEventsLastSyncedAt(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] = timestampMs }
     }
 
     private inline fun <reified T : Enum<T>> parseEnum(value: String?, fallback: T): T {

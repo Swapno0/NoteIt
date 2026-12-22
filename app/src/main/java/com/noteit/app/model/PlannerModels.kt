@@ -67,6 +67,20 @@ enum class DatabaseViewLayout(val displayName: String) {
 }
 
 @Serializable
+enum class ColumnCalculation(val displayName: String, val shortLabel: String) {
+    NONE("None", ""),
+    SUM("Sum", "Sum"),
+    AVERAGE("Average", "Avg"),
+    MIN("Min", "Min"),
+    MAX("Max", "Max"),
+    MEDIAN("Median", "Med"),
+    RANGE("Range", "Range"),
+    COUNT_VALUES("Count values", "Values"),
+    COUNT_EMPTY("Count empty", "Empty"),
+    COUNT_ALL("Count all", "Count")
+}
+
+@Serializable
 enum class DateGroupGranularity(val displayName: String) {
     DAY("Day"),
     WEEK("Week"),
@@ -131,7 +145,8 @@ data class SavedDatabaseView(
     val dateGroupGranularity: DateGroupGranularity = DateGroupGranularity.MONTH,
     val subGroupByPropertyId: String? = null,
     val hideEmptyGroups: Boolean = false,
-    val calendarDatePropertyId: String? = null
+    val calendarDatePropertyId: String? = null,
+    val columnCalculations: Map<String, ColumnCalculation> = emptyMap()
 )
 
 @Serializable

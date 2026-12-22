@@ -6,6 +6,7 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
 import com.noteit.app.model.CellValue
+import com.noteit.app.model.ColumnCalculation
 import com.noteit.app.model.DatabaseFilterRule
 import com.noteit.app.model.DatabaseProperty
 import com.noteit.app.model.DatabaseSchema
@@ -249,6 +250,14 @@ class DatabaseViewModel(
         }
     }
 
+    fun setColumnCalculation(propertyId: String, calculation: ColumnCalculation) {
+        updateActiveView { view ->
+            val next = view.columnCalculations.toMutableMap()
+            next[propertyId] = calculation
+            view.copy(columnCalculations = next)
+        }
+    }
+
     fun setLayout(layout: DatabaseViewLayout) {
         updateActiveView { view ->
             val groupProp = if (layout == DatabaseViewLayout.BOARD && view.groupByPropertyId == null) {
@@ -385,6 +394,14 @@ class DatabaseViewModel(
     fun setShowInCalendar(show: Boolean) {
         viewModelScope.launch {
             plannerRepo.setDatabaseShowInCalendar(databaseId, show)
+        }
+    }
+
+    fun onScreenActive(active: Boolean) {
+        if (active) {
+            container.driveSyncManager.setPlannerActive(true)
+        } else {
+            container.driveSyncManager.requestSyncAfterPlannerExit()
         }
     }
     // endregion

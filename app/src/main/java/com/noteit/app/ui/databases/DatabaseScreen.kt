@@ -64,6 +64,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -80,6 +81,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.noteit.app.model.CellValue
+import com.noteit.app.model.ColumnCalculation
 import com.noteit.app.model.DatabaseProperty
 import com.noteit.app.model.DatabaseSchema
 import com.noteit.app.model.DatabaseViewLayout
@@ -109,6 +111,11 @@ fun DatabaseScreen(
     val state by viewModel.uiState.collectAsState()
     val db = state.database
     val activeView = state.activeView
+
+    DisposableEffect(viewModel) {
+        viewModel.onScreenActive(true)
+        onDispose { viewModel.onScreenActive(false) }
+    }
 
     var showSearch by remember { mutableStateOf(false) }
     var showPropertyManager by remember { mutableStateOf(false) }
@@ -354,12 +361,15 @@ fun DatabaseScreen(
             when (activeView.layout) {
                 DatabaseViewLayout.TABLE -> DatabaseTableView(
                     groups = state.groups,
+                    allRows = state.allRows,
+                    activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     onRowClick = { editingRow = it },
                     onUpdateCell = viewModel::updateCell,
+                    onSetCalculation = viewModel::setColumnCalculation,
                     onOpenNotebook = { row, prop ->
                         viewModel.openOrCreateRowNotebook(row.id, prop.id, row.title, onOpenNotebook)
                     },
@@ -373,12 +383,14 @@ fun DatabaseScreen(
 
                 DatabaseViewLayout.BOARD -> DatabaseBoardView(
                     groups = state.groups,
+                    activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     groupProperty = state.schema.properties.firstOrNull { it.id == activeView.groupByPropertyId },
                     onRowClick = { editingRow = it },
+                    onSetCalculation = viewModel::setColumnCalculation,
                     onOpenNotebook = { row, prop ->
                         viewModel.openOrCreateRowNotebook(row.id, prop.id, row.title, onOpenNotebook)
                     },
@@ -400,12 +412,14 @@ fun DatabaseScreen(
 
                 DatabaseViewLayout.LIST -> DatabaseListView(
                     groups = state.groups,
+                    activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     onRowClick = { editingRow = it },
                     onUpdateCell = viewModel::updateCell,
+                    onSetCalculation = viewModel::setColumnCalculation,
                     onOpenNotebook = { row, prop ->
                         viewModel.openOrCreateRowNotebook(row.id, prop.id, row.title, onOpenNotebook)
                     }
@@ -568,12 +582,15 @@ private fun columnWidthFor(type: PropertyType): Dp = when (type) {
 @Composable
 private fun DatabaseTableView(
     groups: List<RowGroup>,
+    allRows: List<RowModel>,
+    activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     onRowClick: (RowModel) -> Unit,
     onUpdateCell: (String, DatabaseProperty, CellValue?) -> Unit,
+    onSetCalculation: (String, ColumnCalculation) -> Unit,
     onOpenNotebook: (RowModel, DatabaseProperty) -> Unit,
     onAddRow: () -> Unit,
     onAddProperty: () -> Unit
@@ -581,6 +598,9 @@ private fun DatabaseTableView(
     val hScroll = rememberScrollState()
     var collapsedKeys by remember { mutableStateOf(setOf<String>()) }
     val showGroupHeaders = groups.size > 1 || groups.firstOrNull()?.key != "__all__"
+    val hasAnyCalculation = visibleProps.any {
+        PlannerEngine.effectiveCalculationFor(it, activeView) != ColumnCalculation.NONE
+    }
 
     LazyColumn(
         modifier = Modifier
@@ -625,6 +645,9 @@ private fun DatabaseTableView(
                     GroupHeaderBar(
                         group = group,
                         collapsed = collapsed,
+                        visibleProps = visibleProps,
+                        activeView = activeView,
+                        onSetCalculation = onSetCalculation,
                         onToggle = {
                             collapsedKeys = if (collapsed) collapsedKeys - group.key else collapsedKeys + group.key
                         }
@@ -645,6 +668,18 @@ private fun DatabaseTableView(
                     )
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
                 }
+                if (showGroupHeaders && hasAnyCalculation) {
+                    item(key = "calc-${group.key}") {
+                        CalculationFooterRow(
+                            rows = group.rows,
+                            visibleProps = visibleProps,
+                            activeView = activeView,
+                            labelPrefix = null,
+                            onSetCalculation = onSetCalculation
+                        )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    }
+                }
             }
         }
 
@@ -660,6 +695,117 @@ private fun DatabaseTableView(
                 Text("New item", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodyMedium)
             }
         }
+
+        if (allRows.isNotEmpty() || hasAnyCalculation) {
+            item(key = "__overall_calc__") {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                CalculationFooterRow(
+                    rows = allRows,
+                    visibleProps = visibleProps,
+                    activeView = activeView,
+                    labelPrefix = if (showGroupHeaders) "Total" else null,
+                    onSetCalculation = onSetCalculation
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalculationFooterRow(
+    rows: List<RowModel>,
+    visibleProps: List<DatabaseProperty>,
+    activeView: SavedDatabaseView,
+    labelPrefix: String?,
+    onSetCalculation: (String, ColumnCalculation) -> Unit
+) {
+    Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
+            visibleProps.forEachIndexed { idx, prop ->
+                val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
+                val result = PlannerEngine.computeColumnCalculation(rows, prop, calc)
+                var menuOpen by remember(prop.id, calc) { mutableStateOf(false) }
+                val options = if (prop.type == PropertyType.NUMBER) {
+                    ColumnCalculation.entries
+                } else {
+                    listOf(
+                        ColumnCalculation.NONE,
+                        ColumnCalculation.COUNT_ALL,
+                        ColumnCalculation.COUNT_VALUES,
+                        ColumnCalculation.COUNT_EMPTY
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .width(columnWidthFor(prop.type))
+                        .padding(end = 8.dp)
+                        .clip(MaterialTheme.shapes.small)
+                        .clickable { menuOpen = true }
+                        .padding(vertical = 2.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    when {
+                        result != null -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Text(
+                                    text = result.label.uppercase(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontSize = 10.sp
+                                )
+                                Text(
+                                    text = result.formattedValue,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                        idx == 0 && labelPrefix != null -> {
+                            Text(
+                                text = labelPrefix.uppercase(),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        else -> {
+                            Text(
+                                text = "Calc",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                            )
+                        }
+                    }
+
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        options.forEach { opt ->
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        opt.displayName,
+                                        fontWeight = if (opt == calc) FontWeight.Bold else FontWeight.Normal
+                                    )
+                                },
+                                onClick = {
+                                    onSetCalculation(prop.id, opt)
+                                    menuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -667,6 +813,9 @@ private fun DatabaseTableView(
 private fun GroupHeaderBar(
     group: RowGroup,
     collapsed: Boolean,
+    visibleProps: List<DatabaseProperty>,
+    activeView: SavedDatabaseView,
+    onSetCalculation: (String, ColumnCalculation) -> Unit,
     onToggle: () -> Unit
 ) {
     Row(
@@ -692,6 +841,60 @@ private fun GroupHeaderBar(
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        // Compact inline summaries for Number columns when collapsed or in List view
+        visibleProps.filter { it.type == PropertyType.NUMBER }.forEach { prop ->
+            val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
+            val result = PlannerEngine.computeColumnCalculation(group.rows, prop, calc)
+            if (result != null) {
+                CalculationPill(
+                    propName = prop.name,
+                    result = result,
+                    currentCalc = calc,
+                    onSelectCalc = { onSetCalculation(prop.id, it) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CalculationPill(
+    propName: String,
+    result: com.noteit.app.model.CalculationResult,
+    currentCalc: ColumnCalculation,
+    onSelectCalc: (ColumnCalculation) -> Unit
+) {
+    var open by remember { mutableStateOf(false) }
+    Box {
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = MaterialTheme.shapes.small,
+            modifier = Modifier.clickable { open = true }
+        ) {
+            Text(
+                text = "$propName · ${result.label}: ${result.formattedValue}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+            ColumnCalculation.entries.forEach { opt ->
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            opt.displayName,
+                            fontWeight = if (opt == currentCalc) FontWeight.Bold else FontWeight.Normal
+                        )
+                    },
+                    onClick = {
+                        onSelectCalc(opt)
+                        open = false
+                    }
+                )
+            }
+        }
     }
 }
 
@@ -867,12 +1070,14 @@ private fun DatabaseTableRow(
 @Composable
 private fun DatabaseBoardView(
     groups: List<RowGroup>,
+    activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     groupProperty: DatabaseProperty?,
     onRowClick: (RowModel) -> Unit,
+    onSetCalculation: (String, ColumnCalculation) -> Unit,
     onOpenNotebook: (RowModel, DatabaseProperty) -> Unit,
     onAddRowInGroup: (RowGroup) -> Unit
 ) {
@@ -897,6 +1102,27 @@ private fun DatabaseBoardView(
                             Text(group.label, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                         }
                         Text("${group.rows.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    val numberProps = visibleProps.filter { it.type == PropertyType.NUMBER }
+                    if (numberProps.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(top = 6.dp)
+                        ) {
+                            numberProps.forEach { prop ->
+                                val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
+                                val result = PlannerEngine.computeColumnCalculation(group.rows, prop, calc)
+                                if (result != null) {
+                                    CalculationPill(
+                                        propName = prop.name,
+                                        result = result,
+                                        currentCalc = calc,
+                                        onSelectCalc = { onSetCalculation(prop.id, it) }
+                                    )
+                                }
+                            }
+                        }
                     }
                     Spacer(Modifier.height(8.dp))
 
@@ -1016,12 +1242,14 @@ private fun BoardCard(
 @Composable
 private fun DatabaseListView(
     groups: List<RowGroup>,
+    activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     onRowClick: (RowModel) -> Unit,
     onUpdateCell: (String, DatabaseProperty, CellValue?) -> Unit,
+    onSetCalculation: (String, ColumnCalculation) -> Unit,
     onOpenNotebook: (RowModel, DatabaseProperty) -> Unit
 ) {
     var collapsedKeys by remember { mutableStateOf(setOf<String>()) }
@@ -1038,7 +1266,13 @@ private fun DatabaseListView(
             val collapsed = group.key in collapsedKeys
             if (showGroupHeaders) {
                 item(key = "lg-${group.key}") {
-                    GroupHeaderBar(group, collapsed) {
+                    GroupHeaderBar(
+                        group = group,
+                        collapsed = collapsed,
+                        visibleProps = visibleProps,
+                        activeView = activeView,
+                        onSetCalculation = onSetCalculation
+                    ) {
                         collapsedKeys = if (collapsed) collapsedKeys - group.key else collapsedKeys + group.key
                     }
                 }

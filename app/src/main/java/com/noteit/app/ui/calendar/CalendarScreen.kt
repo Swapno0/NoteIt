@@ -1,5 +1,8 @@
 package com.noteit.app.ui.calendar
 
+import android.Manifest
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -26,18 +29,23 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CalendarToday
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
@@ -54,6 +62,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -65,19 +74,34 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.heightIn
 import com.noteit.app.data.local.CalendarEventEntity
+import com.noteit.app.data.local.UserDatabaseEntity
+import com.noteit.app.data.repository.DeviceCalendarEvent
+import com.noteit.app.data.repository.DeviceCalendarInfo
+import com.noteit.app.model.CellValue
 import com.noteit.app.model.CoverColorPalette
+import com.noteit.app.model.DatabaseSchema
+import com.noteit.app.model.NotionColor
 import com.noteit.app.model.PlannerEngine
+import com.noteit.app.model.PropertyOption
+import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RowModel
+import com.noteit.app.model.StatusGroup
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.planner.DueCountdownPill
 import com.noteit.app.ui.planner.showAndroidDatePicker
 import com.noteit.app.ui.planner.showAndroidTimePicker
+import java.util.UUID
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -98,11 +122,44 @@ fun CalendarScreen(
     val state by viewModel.uiState.collectAsState()
     val monthTitleFmt = remember { DateTimeFormatter.ofPattern("MMMM yyyy", Locale.getDefault()) }
 
+    DisposableEffect(viewModel) {
+        viewModel.onScreenActive(true)
+        onDispose { viewModel.onScreenActive(false) }
+    }
+
     var showEventDialog by remember { mutableStateOf(false) }
     var editingEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
+    var viewingDeviceEvent by remember { mutableStateOf<Pair<DeviceCalendarEvent, Boolean>?>(null) }
     var showAddChooser by remember { mutableStateOf(false) }
+    var showTopDbChooser by remember { mutableStateOf(false) }
+    var showAgendaDbChooser by remember { mutableStateOf(false) }
     var addToDatabaseTargetId by remember { mutableStateOf<String?>(null) }
-    var newDbRowTitle by remember { mutableStateOf("") }
+
+    val openDbEntryPicker: (onMultiple: () -> Unit) -> Unit = { onMultiple ->
+        when {
+            state.datedDatabases.size == 1 -> addToDatabaseTargetId = state.datedDatabases.first().id
+            state.datedDatabases.size > 1 -> onMultiple()
+            else -> Unit
+        }
+    }
+
+    val calendarPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val readGranted = grants[Manifest.permission.READ_CALENDAR] == true
+        viewModel.onGoogleCalendarPermissionResult(readGranted)
+    }
+
+    val handleItemClick: (UnifiedCalendarItem) -> Unit = { item ->
+        when {
+            item.deviceEvent != null -> viewingDeviceEvent = item.deviceEvent to item.deviceCalendarWritable
+            item.eventEntity != null -> {
+                editingEvent = item.eventEntity
+                showEventDialog = true
+            }
+            item.databaseId != null -> onOpenDatabase(item.databaseId)
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -136,7 +193,6 @@ fun CalendarScreen(
                             text = { Text("${db.icon}  Add to ${db.name}") },
                             onClick = {
                                 showAddChooser = false
-                                newDbRowTitle = ""
                                 addToDatabaseTargetId = db.id
                             }
                         )
@@ -194,6 +250,59 @@ fun CalendarScreen(
                                 label = { Text(mode.displayName) }
                             )
                         }
+                        if (state.datedDatabases.isNotEmpty()) {
+                            Box {
+                                FilterChip(
+                                    selected = false,
+                                    onClick = { openDbEntryPicker { showTopDbChooser = true } },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    },
+                                    label = { Text("DB Entry", maxLines = 1) }
+                                )
+                                DropdownMenu(expanded = showTopDbChooser, onDismissRequest = { showTopDbChooser = false }) {
+                                    state.datedDatabases.forEach { db ->
+                                        DropdownMenuItem(
+                                            text = { Text("${db.icon}  ${db.name}") },
+                                            onClick = {
+                                                showTopDbChooser = false
+                                                addToDatabaseTargetId = db.id
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (state.isGoogleCalendarEnabled) {
+                            IconButton(onClick = { viewModel.refreshDeviceCalendars() }) {
+                                Icon(Icons.Default.Refresh, contentDescription = "Refresh Google Calendar")
+                            }
+                        }
+                        FilterChip(
+                            selected = state.isGoogleCalendarEnabled,
+                            onClick = {
+                                if (state.isGoogleCalendarEnabled) {
+                                    viewModel.disconnectGoogleCalendar()
+                                } else {
+                                    calendarPermissionLauncher.launch(
+                                        arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
+                                    )
+                                }
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.Sync,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    if (state.isGoogleCalendarEnabled) "Google Cal" else "Connect Google Cal",
+                                    maxLines = 1
+                                )
+                            }
+                        )
                         Spacer(Modifier.width(8.dp))
                         // Layer toggles
                         state.layers.forEach { layer ->
@@ -220,20 +329,19 @@ fun CalendarScreen(
                     state = state,
                     isWideScreen = isWideScreen,
                     onSelectDate = viewModel::selectDate,
-                    onItemClick = { item ->
-                        when {
-                            item.eventEntity != null -> {
-                                editingEvent = item.eventEntity
-                                showEventDialog = true
-                            }
-                            item.databaseId != null -> onOpenDatabase(item.databaseId)
-                        }
-                    },
+                    onItemClick = handleItemClick,
                     onOpenNotebook = onOpenNotebook,
                     onDailyNote = { viewModel.openOrCreateDailyNote(state.selectedDate) { nbId -> onOpenNotebook(nbId, null) } },
                     onAddEventOnSelectedDate = {
                         editingEvent = null
                         showEventDialog = true
+                    },
+                    showDbEntryDropdown = showAgendaDbChooser,
+                    onDismissDbEntryDropdown = { showAgendaDbChooser = false },
+                    onClickAddDbEntry = { openDbEntryPicker { showAgendaDbChooser = true } },
+                    onSelectDbForEntry = { dbId ->
+                        showAgendaDbChooser = false
+                        addToDatabaseTargetId = dbId
                     }
                 )
 
@@ -241,28 +349,12 @@ fun CalendarScreen(
                     state = state,
                     viewModel = viewModel,
                     onSelectDate = viewModel::selectDate,
-                    onItemClick = { item ->
-                        when {
-                            item.eventEntity != null -> {
-                                editingEvent = item.eventEntity
-                                showEventDialog = true
-                            }
-                            item.databaseId != null -> onOpenDatabase(item.databaseId)
-                        }
-                    }
+                    onItemClick = handleItemClick
                 )
 
                 CalendarViewMode.AGENDA -> AgendaCalendarView(
                     state = state,
-                    onItemClick = { item ->
-                        when {
-                            item.eventEntity != null -> {
-                                editingEvent = item.eventEntity
-                                showEventDialog = true
-                            }
-                            item.databaseId != null -> onOpenDatabase(item.databaseId)
-                        }
-                    },
+                    onItemClick = handleItemClick,
                     onOpenNotebook = onOpenNotebook
                 )
             }
@@ -273,9 +365,14 @@ fun CalendarScreen(
         CalendarEventEditorDialog(
             initial = editingEvent,
             defaultEpochDay = state.selectedDate.toEpochDay(),
+            writableGoogleCalendars = if (editingEvent == null) state.writableGoogleCalendars else emptyList(),
             onDismiss = { showEventDialog = false },
             onSave = { title, desc, loc, color, startDay, endDay, startMin, endMin, isAllDay, recurrence ->
                 viewModel.saveEvent(editingEvent, title, desc, loc, color, startDay, endDay, startMin, endMin, isAllDay, recurrence)
+                showEventDialog = false
+            },
+            onSaveToGoogleCalendar = { calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay ->
+                viewModel.saveEventToGoogleCalendar(calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay)
                 showEventDialog = false
             },
             onDelete = editingEvent?.let { ev ->
@@ -287,35 +384,72 @@ fun CalendarScreen(
         )
     }
 
-    addToDatabaseTargetId?.let { targetDbId ->
-        val db = state.datedDatabases.firstOrNull { it.id == targetDbId }
+    viewingDeviceEvent?.let { (devEvent, writable) ->
         AlertDialog(
-            onDismissRequest = { addToDatabaseTargetId = null },
-            title = { Text("Add to ${db?.name ?: "Database"}") },
+            onDismissRequest = { viewingDeviceEvent = null },
+            title = { Text(devEvent.title) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Date: ${PlannerEngine.formatEpochDay(state.selectedDate.toEpochDay())}",
+                        "🗓️ ${devEvent.calendarName}",
                         style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        color = parseHexColor(devEvent.colorHex),
+                        fontWeight = FontWeight.SemiBold
                     )
-                    OutlinedTextField(
-                        value = newDbRowTitle,
-                        onValueChange = { newDbRowTitle = it },
-                        label = { Text("Title") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    val dateLabel = if (devEvent.startEpochDay == devEvent.endEpochDay) {
+                        PlannerEngine.formatEpochDay(devEvent.startEpochDay)
+                    } else {
+                        "${PlannerEngine.formatEpochDay(devEvent.startEpochDay, false)} – ${PlannerEngine.formatEpochDay(devEvent.endEpochDay)}"
+                    }
+                    val timeLabel = if (devEvent.isAllDay || devEvent.startTimeMinutes == null) {
+                        "All day"
+                    } else {
+                        val endPart = devEvent.endTimeMinutes?.let { " – ${PlannerEngine.formatTimeMinutes(it)}" }.orEmpty()
+                        "${PlannerEngine.formatTimeMinutes(devEvent.startTimeMinutes)}$endPart"
+                    }
+                    Text("$dateLabel · $timeLabel", style = MaterialTheme.typography.bodyMedium)
+                    if (devEvent.location.isNotBlank()) {
+                        Text("Location: ${devEvent.location}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    if (devEvent.description.isNotBlank()) {
+                        Text(devEvent.description, style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             },
             confirmButton = {
-                Button(onClick = {
-                    viewModel.createRowInDatabaseOnDate(targetDbId, newDbRowTitle, state.selectedDate.toEpochDay())
-                    addToDatabaseTargetId = null
-                }) { Text("Add") }
+                TextButton(onClick = { viewingDeviceEvent = null }) { Text("Close") }
             },
-            dismissButton = { TextButton(onClick = { addToDatabaseTargetId = null }) { Text("Cancel") } }
+            dismissButton = if (writable) {
+                {
+                    TextButton(onClick = {
+                        viewModel.deleteDeviceCalendarEvent(devEvent.eventId)
+                        viewingDeviceEvent = null
+                    }) {
+                        Text("Delete", color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            } else null
         )
+    }
+
+    addToDatabaseTargetId?.let { initialDbId ->
+        if (state.datedDatabases.isNotEmpty()) {
+            val activeDb = state.datedDatabases.firstOrNull { it.id == initialDbId } ?: state.datedDatabases.first()
+            NewDatabaseEntryDialog(
+                datedDatabases = state.datedDatabases,
+                selectedDatabase = activeDb,
+                schemaForDatabase = viewModel::schemaForDatabase,
+                defaultEpochDay = state.selectedDate.toEpochDay(),
+                todayEpochDay = state.todayEpochDay,
+                onSelectDatabase = { addToDatabaseTargetId = it },
+                onAddOption = viewModel::addOptionToDatabaseProperty,
+                onDismiss = { addToDatabaseTargetId = null },
+                onSave = { dbId, title, props ->
+                    viewModel.createRowInDatabase(dbId, title, props, state.selectedDate.toEpochDay())
+                    addToDatabaseTargetId = null
+                }
+            )
+        }
     }
 }
 
@@ -327,7 +461,11 @@ private fun MonthCalendarView(
     onItemClick: (UnifiedCalendarItem) -> Unit,
     onOpenNotebook: (String, Int?) -> Unit,
     onDailyNote: () -> Unit,
-    onAddEventOnSelectedDate: () -> Unit
+    onAddEventOnSelectedDate: () -> Unit,
+    showDbEntryDropdown: Boolean,
+    onDismissDbEntryDropdown: () -> Unit,
+    onClickAddDbEntry: () -> Unit,
+    onSelectDbForEntry: (String) -> Unit
 ) {
     val ym = YearMonth.from(state.anchorDate)
     val firstDay = ym.atDay(1)
@@ -432,6 +570,27 @@ private fun MonthCalendarView(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                if (state.datedDatabases.isNotEmpty()) {
+                    Box {
+                        OutlinedButton(
+                            onClick = onClickAddDbEntry,
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("DB Entry", style = MaterialTheme.typography.labelSmall)
+                        }
+                        DropdownMenu(expanded = showDbEntryDropdown, onDismissRequest = onDismissDbEntryDropdown) {
+                            state.datedDatabases.forEach { db ->
+                                DropdownMenuItem(
+                                    text = { Text("${db.icon}  ${db.name}") },
+                                    onClick = { onSelectDbForEntry(db.id) }
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
+                }
                 OutlinedButton(onClick = onDailyNote, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)) {
                     Icon(Icons.Default.MenuBook, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(5.dp))
@@ -440,10 +599,19 @@ private fun MonthCalendarView(
             }
             Spacer(Modifier.height(10.dp))
             if (dayItems.isEmpty()) {
-                TextButton(onClick = onAddEventOnSelectedDate) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Add event on this day")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    TextButton(onClick = onAddEventOnSelectedDate) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Add event on this day")
+                    }
+                    if (state.datedDatabases.isNotEmpty()) {
+                        TextButton(onClick = onClickAddDbEntry) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Add to database")
+                        }
+                    }
                 }
             } else {
                 LazyColumn(verticalArrangement = Arrangement.spacedBy(6.dp), contentPadding = PaddingValues(bottom = 84.dp)) {
@@ -751,6 +919,7 @@ private fun CalendarItemCard(
 fun CalendarEventEditorDialog(
     initial: CalendarEventEntity?,
     defaultEpochDay: Long,
+    writableGoogleCalendars: List<DeviceCalendarInfo> = emptyList(),
     onDismiss: () -> Unit,
     onSave: (
         title: String,
@@ -764,6 +933,17 @@ fun CalendarEventEditorDialog(
         isAllDay: Boolean,
         recurrenceRule: RecurrenceRule
     ) -> Unit,
+    onSaveToGoogleCalendar: ((
+        calendarId: Long,
+        title: String,
+        description: String,
+        location: String,
+        startEpochDay: Long,
+        endEpochDay: Long,
+        startTimeMinutes: Int?,
+        endTimeMinutes: Int?,
+        isAllDay: Boolean
+    ) -> Unit)? = null,
     onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
@@ -776,6 +956,7 @@ fun CalendarEventEditorDialog(
     var isAllDay by remember(initial) { mutableStateOf(initial?.isAllDay ?: true) }
     var startMin by remember(initial) { mutableStateOf(initial?.startTimeMinutes ?: 9 * 60) }
     var endMin by remember(initial) { mutableStateOf(initial?.endTimeMinutes ?: 10 * 60) }
+    var targetGoogleCalendarId by remember(initial) { mutableStateOf<Long?>(null) }
     var recurrence by remember(initial) {
         mutableStateOf(
             initial?.recurrenceRule?.let { runCatching { RecurrenceRule.valueOf(it) }.getOrNull() } ?: RecurrenceRule.NONE
@@ -807,6 +988,23 @@ fun CalendarEventEditorDialog(
                     shape = MaterialTheme.shapes.medium,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (initial == null && writableGoogleCalendars.isNotEmpty() && onSaveToGoogleCalendar != null) {
+                    Text("Save to", style = MaterialTheme.typography.labelMedium)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = targetGoogleCalendarId == null,
+                            onClick = { targetGoogleCalendarId = null },
+                            label = { Text("NoteIt Calendar") }
+                        )
+                        writableGoogleCalendars.forEach { cal ->
+                            FilterChip(
+                                selected = targetGoogleCalendarId == cal.id,
+                                onClick = { targetGoogleCalendarId = cal.id },
+                                label = { Text(cal.displayName, maxLines = 1) }
+                            )
+                        }
+                    }
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Text("All day", modifier = Modifier.weight(1f))
                     Switch(checked = isAllDay, onCheckedChange = { isAllDay = it })
@@ -886,20 +1084,366 @@ fun CalendarEventEditorDialog(
         },
         confirmButton = {
             Button(onClick = {
-                onSave(
-                    title.trim().ifEmpty { "Untitled Event" },
-                    description,
-                    location,
-                    colorHex,
-                    startDay,
-                    endDay,
-                    if (isAllDay) null else startMin,
-                    if (isAllDay) null else endMin,
-                    isAllDay,
-                    recurrence
-                )
+                val gCalId = targetGoogleCalendarId
+                if (gCalId != null && onSaveToGoogleCalendar != null) {
+                    onSaveToGoogleCalendar(
+                        gCalId,
+                        title.trim().ifEmpty { "Untitled Event" },
+                        description,
+                        location,
+                        startDay,
+                        endDay,
+                        if (isAllDay) null else startMin,
+                        if (isAllDay) null else endMin,
+                        isAllDay
+                    )
+                } else {
+                    onSave(
+                        title.trim().ifEmpty { "Untitled Event" },
+                        description,
+                        location,
+                        colorHex,
+                        startDay,
+                        endDay,
+                        if (isAllDay) null else startMin,
+                        if (isAllDay) null else endMin,
+                        isAllDay,
+                        recurrence
+                    )
+                }
             }) { Text("Save") }
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NewDatabaseEntryDialog(
+    datedDatabases: List<UserDatabaseEntity>,
+    selectedDatabase: UserDatabaseEntity,
+    schemaForDatabase: (UserDatabaseEntity) -> DatabaseSchema,
+    defaultEpochDay: Long,
+    todayEpochDay: Long,
+    onSelectDatabase: (String) -> Unit,
+    onAddOption: (databaseId: String, propertyId: String, option: PropertyOption) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: (databaseId: String, title: String, props: Map<String, CellValue>) -> Unit
+) {
+    val context = LocalContext.current
+    val schema = remember(selectedDatabase.id, selectedDatabase.schemaJson) {
+        schemaForDatabase(selectedDatabase)
+    }
+    val primaryDatePropId = remember(schema) {
+        schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
+    }
+
+    var title by remember { mutableStateOf("") }
+    var props by remember(selectedDatabase.id, defaultEpochDay) {
+        mutableStateOf<Map<String, CellValue>>(
+            if (primaryDatePropId != null) {
+                mapOf(primaryDatePropId to CellValue(dateEpochDay = defaultEpochDay))
+            } else emptyMap()
+        )
+    }
+    var newOptionForPropId by remember { mutableStateOf<String?>(null) }
+    var newOptionText by remember { mutableStateOf("") }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 700.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 4.dp
+        ) {
+            Column(modifier = Modifier.padding(20.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "${selectedDatabase.icon}  New ${selectedDatabase.name} Entry",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                if (datedDatabases.size > 1) {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        datedDatabases.forEach { db ->
+                            FilterChip(
+                                selected = db.id == selectedDatabase.id,
+                                onClick = { onSelectDatabase(db.id) },
+                                label = { Text("${db.icon} ${db.name}", maxLines = 1) }
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(10.dp))
+                OutlinedTextField(
+                    value = title,
+                    onValueChange = { title = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(12.dp))
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    schema.properties
+                        .filter { it.type != PropertyType.TITLE && it.type != PropertyType.NOTEBOOK }
+                        .forEach { prop ->
+                            val cell = props[prop.id]
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    prop.name,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                when (prop.type) {
+                                    PropertyType.TEXT -> {
+                                        OutlinedTextField(
+                                            value = cell?.text.orEmpty(),
+                                            onValueChange = { t ->
+                                                props = props + (prop.id to (cell?.copy(text = t) ?: CellValue(text = t)))
+                                            },
+                                            placeholder = { Text("Empty") },
+                                            shape = MaterialTheme.shapes.medium,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+
+                                    PropertyType.NUMBER -> {
+                                        var numStr by remember(selectedDatabase.id, prop.id) {
+                                            mutableStateOf(cell?.number?.let { PlannerEngine.formatNumber(it) }.orEmpty())
+                                        }
+                                        OutlinedTextField(
+                                            value = numStr,
+                                            onValueChange = { raw ->
+                                                numStr = raw
+                                                val parsed = raw.toDoubleOrNull()
+                                                props = if (parsed == null && raw.isBlank()) {
+                                                    props - prop.id
+                                                } else if (parsed != null) {
+                                                    props + (prop.id to CellValue(number = parsed))
+                                                } else props
+                                            },
+                                            placeholder = { Text("0") },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                            shape = MaterialTheme.shapes.medium,
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+
+                                    PropertyType.CHECKBOX -> {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Checkbox(
+                                                checked = cell?.checkbox == true,
+                                                onCheckedChange = { checked ->
+                                                    props = props + (prop.id to CellValue(checkbox = checked))
+                                                }
+                                            )
+                                            Text(if (cell?.checkbox == true) "Checked" else "Unchecked")
+                                        }
+                                    }
+
+                                    PropertyType.SELECT, PropertyType.STATUS -> {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            prop.options.forEach { opt ->
+                                                val selected = cell?.optionId == opt.id
+                                                FilterChip(
+                                                    selected = selected,
+                                                    onClick = {
+                                                        props = if (selected && prop.type == PropertyType.SELECT) {
+                                                            props - prop.id
+                                                        } else {
+                                                            props + (prop.id to CellValue(optionId = opt.id))
+                                                        }
+                                                    },
+                                                    label = { Text(opt.name) }
+                                                )
+                                            }
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = {
+                                                    newOptionForPropId = prop.id
+                                                    newOptionText = ""
+                                                },
+                                                label = { Text("+ Option") }
+                                            )
+                                        }
+                                    }
+
+                                    PropertyType.MULTI_SELECT -> {
+                                        val selectedIds = cell?.optionIds.orEmpty()
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            prop.options.forEach { opt ->
+                                                val selected = opt.id in selectedIds
+                                                FilterChip(
+                                                    selected = selected,
+                                                    onClick = {
+                                                        val next = if (selected) selectedIds - opt.id else selectedIds + opt.id
+                                                        props = props + (prop.id to CellValue(optionIds = next))
+                                                    },
+                                                    label = { Text(opt.name) }
+                                                )
+                                            }
+                                            FilterChip(
+                                                selected = false,
+                                                onClick = {
+                                                    newOptionForPropId = prop.id
+                                                    newOptionText = ""
+                                                },
+                                                label = { Text("+ Tag") }
+                                            )
+                                        }
+                                    }
+
+                                    PropertyType.DATE -> {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            OutlinedButton(onClick = {
+                                                showAndroidDatePicker(context, cell?.dateEpochDay ?: defaultEpochDay) { day ->
+                                                    val prev = cell ?: CellValue()
+                                                    val nextEnd = prev.endDateEpochDay?.takeIf { it >= day }
+                                                    props = props + (prop.id to prev.copy(dateEpochDay = day, endDateEpochDay = nextEnd))
+                                                }
+                                            }) {
+                                                Icon(Icons.Default.CalendarToday, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                Spacer(Modifier.width(5.dp))
+                                                Text(cell?.dateEpochDay?.let { PlannerEngine.formatEpochDay(it) } ?: "Set Date")
+                                            }
+                                            if (cell?.dateEpochDay != null) {
+                                                OutlinedButton(onClick = {
+                                                    showAndroidTimePicker(context, cell.startTimeMinutes) { mins ->
+                                                        props = props + (prop.id to cell.copy(startTimeMinutes = mins))
+                                                    }
+                                                }) {
+                                                    Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text(cell.startTimeMinutes?.let { PlannerEngine.formatTimeMinutes(it) } ?: "Add Time")
+                                                }
+                                                if (cell.startTimeMinutes != null) {
+                                                    OutlinedButton(onClick = {
+                                                        showAndroidTimePicker(context, cell.endTimeMinutes ?: (cell.startTimeMinutes + 60)) { mins ->
+                                                            props = props + (prop.id to cell.copy(endTimeMinutes = mins))
+                                                        }
+                                                    }) {
+                                                        Text(cell.endTimeMinutes?.let { "→ ${PlannerEngine.formatTimeMinutes(it)}" } ?: "End Time")
+                                                    }
+                                                }
+                                                OutlinedButton(onClick = {
+                                                    showAndroidDatePicker(context, cell.endDateEpochDay ?: cell.dateEpochDay) { endDay ->
+                                                        props = props + (prop.id to cell.copy(endDateEpochDay = maxOf(cell.dateEpochDay, endDay)))
+                                                    }
+                                                }) {
+                                                    Text(cell.endDateEpochDay?.let { "Until ${PlannerEngine.formatEpochDay(it, false)}" } ?: "End Date")
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    PropertyType.DUE_COUNTDOWN -> {
+                                        val tempRow = RowModel("temp", selectedDatabase.id, title, props)
+                                        val targetDay = PlannerEngine.resolveTargetDateEpochDay(tempRow, prop, schema)
+                                        DueCountdownPill(PlannerEngine.computeDueCountdown(targetDay, todayEpochDay))
+                                    }
+
+                                    PropertyType.TITLE, PropertyType.NOTEBOOK -> Unit
+                                }
+                            }
+                        }
+                }
+
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    TextButton(onClick = onDismiss) { Text("Cancel") }
+                    Spacer(Modifier.width(8.dp))
+                    Button(onClick = {
+                        onSave(selectedDatabase.id, title.trim().ifEmpty { "Untitled" }, props)
+                    }) {
+                        Text("Add Entry")
+                    }
+                }
+            }
+        }
+    }
+
+    newOptionForPropId?.let { targetPropId ->
+        AlertDialog(
+            onDismissRequest = { newOptionForPropId = null },
+            title = { Text("Add Option") },
+            text = {
+                OutlinedTextField(
+                    value = newOptionText,
+                    onValueChange = { newOptionText = it },
+                    label = { Text("Option name") },
+                    singleLine = true,
+                    shape = MaterialTheme.shapes.medium,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    enabled = newOptionText.isNotBlank(),
+                    onClick = {
+                        val prop = schema.properties.firstOrNull { it.id == targetPropId }
+                        val palette = NotionColor.entries.filter { it != NotionColor.DEFAULT }
+                        val color = palette[(prop?.options?.size ?: 0) % palette.size]
+                        val newOpt = PropertyOption(
+                            id = "opt-${UUID.randomUUID()}",
+                            name = newOptionText.trim(),
+                            color = color,
+                            statusGroup = StatusGroup.TO_DO
+                        )
+                        onAddOption(selectedDatabase.id, targetPropId, newOpt)
+                        if (prop?.type == PropertyType.MULTI_SELECT) {
+                            val cur = props[targetPropId]?.optionIds.orEmpty()
+                            props = props + (targetPropId to CellValue(optionIds = cur + newOpt.id))
+                        } else {
+                            props = props + (targetPropId to CellValue(optionId = newOpt.id))
+                        }
+                        newOptionForPropId = null
+                    }
+                ) { Text("Add") }
+            },
+            dismissButton = { TextButton(onClick = { newOptionForPropId = null }) { Text("Cancel") } }
+        )
+    }
 }

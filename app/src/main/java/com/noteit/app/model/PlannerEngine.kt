@@ -1,11 +1,19 @@
 package com.noteit.app.model
 
 import java.time.DayOfWeek
+import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.time.temporal.TemporalAdjusters
 import java.util.Locale
 import kotlin.math.abs
+
+data class CalculationResult(
+    val calculation: ColumnCalculation,
+    val label: String,
+    val formattedValue: String
+)
 
 enum class DueUrgency {
     NONE,
@@ -780,6 +788,91 @@ object PlannerEngine {
             }
         }
         return merged.values.toList()
+    }
+
+    fun effectiveCalculationFor(
+        property: DatabaseProperty,
+        view: SavedDatabaseView
+    ): ColumnCalculation {
+        return view.columnCalculations[property.id]
+            ?: if (property.type == PropertyType.NUMBER) ColumnCalculation.SUM else ColumnCalculation.NONE
+    }
+
+    fun computeColumnCalculation(
+        rows: List<RowModel>,
+        property: DatabaseProperty,
+        calculation: ColumnCalculation
+    ): CalculationResult? {
+        if (calculation == ColumnCalculation.NONE) return null
+
+        val nonEmptyCount = rows.count { row -> isCellNonEmpty(row, property) }
+        val totalCount = rows.size
+        val emptyCount = totalCount - nonEmptyCount
+
+        val numericValues = if (property.type == PropertyType.NUMBER) {
+            rows.mapNotNull { it.props[property.id]?.number }.sorted()
+        } else {
+            emptyList()
+        }
+
+        val valueText = when (calculation) {
+            ColumnCalculation.NONE -> return null
+            ColumnCalculation.COUNT_ALL -> totalCount.toString()
+            ColumnCalculation.COUNT_VALUES -> nonEmptyCount.toString()
+            ColumnCalculation.COUNT_EMPTY -> emptyCount.toString()
+            ColumnCalculation.SUM -> if (numericValues.isEmpty()) "0" else formatNumber(numericValues.sum())
+            ColumnCalculation.AVERAGE -> if (numericValues.isEmpty()) "—" else formatNumber(numericValues.average())
+            ColumnCalculation.MIN -> numericValues.firstOrNull()?.let { formatNumber(it) } ?: "—"
+            ColumnCalculation.MAX -> numericValues.lastOrNull()?.let { formatNumber(it) } ?: "—"
+            ColumnCalculation.MEDIAN -> {
+                if (numericValues.isEmpty()) {
+                    "—"
+                } else {
+                    val mid = numericValues.size / 2
+                    val median = if (numericValues.size % 2 == 1) {
+                        numericValues[mid]
+                    } else {
+                        (numericValues[mid - 1] + numericValues[mid]) / 2.0
+                    }
+                    formatNumber(median)
+                }
+            }
+            ColumnCalculation.RANGE -> {
+                if (numericValues.isEmpty()) "—"
+                else formatNumber(numericValues.last() - numericValues.first())
+            }
+        }
+        return CalculationResult(
+            calculation = calculation,
+            label = calculation.shortLabel,
+            formattedValue = valueText
+        )
+    }
+
+    private fun isCellNonEmpty(row: RowModel, prop: DatabaseProperty): Boolean {
+        val cell = row.props[prop.id]
+        return when (prop.type) {
+            PropertyType.TITLE -> row.title.isNotBlank()
+            PropertyType.TEXT -> !cell?.text.isNullOrBlank()
+            PropertyType.NUMBER -> cell?.number != null
+            PropertyType.SELECT, PropertyType.STATUS -> !cell?.optionId.isNullOrBlank()
+            PropertyType.MULTI_SELECT -> cell?.optionIds?.isNotEmpty() == true
+            PropertyType.DATE -> cell?.dateEpochDay != null
+            PropertyType.DUE_COUNTDOWN -> cell?.dateEpochDay != null
+            PropertyType.CHECKBOX -> cell?.checkbox == true
+            PropertyType.NOTEBOOK -> !cell?.notebookId.isNullOrBlank()
+        }
+    }
+
+    /**
+     * Converts Android CalendarContract all-day timestamps (stored in UTC with exclusive end)
+     * into inclusive local epoch days.
+     */
+    fun convertAllDayUtcRangeToEpochDays(beginMillisUtc: Long, endMillisUtc: Long): Pair<Long, Long> {
+        val startDay = Instant.ofEpochMilli(beginMillisUtc).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay()
+        val rawEndDay = Instant.ofEpochMilli(endMillisUtc).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay()
+        val inclusiveEnd = (rawEndDay - 1L).coerceAtLeast(startDay)
+        return startDay to inclusiveEnd
     }
 
     fun formatNumber(value: Double): String {
