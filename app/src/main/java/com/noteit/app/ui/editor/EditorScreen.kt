@@ -148,6 +148,7 @@ fun EditorScreen(
     val tabsState by container.tabsManager.state.collectAsState()
     val cachedPageVersion by viewModel.cachedPageVersion.collectAsState()
     val presets by viewModel.penPresets.collectAsState()
+    val preferences by viewModel.preferences.collectAsState()
     val allNotebooks by viewModel.allNotebooks.collectAsState()
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
     val context = LocalContext.current
@@ -233,6 +234,12 @@ fun EditorScreen(
         contract = ActivityResultContracts.GetContent()
     ) { uri ->
         if (uri != null) viewModel.insertImage(uri)
+    }
+
+    val pdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.insertPdfAfterCurrentPage(uri)
     }
 
     LaunchedEffect(state.statusMessage) {
@@ -483,7 +490,8 @@ fun EditorScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 pageAt = rememberPageLookup(
                                     container, state.notebook?.pdfFileName, state.pages,
-                                    state.currentPageIndex, 2000, cachedPageVersion, viewModel::pageContentOrSchedule
+                                    state.currentPageIndex, 2000, cachedPageVersion,
+                                    prefetchRadius = 2, content = viewModel::pageContentOrSchedule
                                 ),
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,
@@ -1095,20 +1103,37 @@ fun EditorScreen(
     }
 
     if (showAddPage) {
-        AddPageDialog(state.notebook, state.currentPageIndex, onDismiss = { showAddPage = false }) { template, color ->
-            showAddPage = false
-            showPageOverview = false
-            viewModel.addPage(template, color)
-        }
+        AddPageDialog(
+            defaultTemplate = preferences.defaultTemplate,
+            defaultPaperColorHex = preferences.defaultPaperColorHex,
+            pageIndex = state.currentPageIndex,
+            onDismiss = { showAddPage = false },
+            onInsertPdf = {
+                showAddPage = false
+                showPageOverview = false
+                pdfPicker.launch(arrayOf("application/pdf"))
+            },
+            onAdd = { template, color ->
+                showAddPage = false
+                showPageOverview = false
+                viewModel.addPage(template, color)
+            }
+        )
     }
 
     if (showPageOverview && !showAddPage) {
         PageOverviewDialog(
+            container = container,
+            notebookPdfFileName = state.notebook?.pdfFileName,
             pages = state.pages,
             currentPageIndex = state.currentPageIndex,
             onDismiss = { showPageOverview = false },
             onSelectPage = viewModel::goToPage,
             onAddPage = { showAddPage = true },
+            onInsertPdf = {
+                showPageOverview = false
+                pdfPicker.launch(arrayOf("application/pdf"))
+            },
             onDuplicatePage = viewModel::duplicateCurrentPage,
             onDeletePage = viewModel::deletePage,
             onMovePage = viewModel::movePage
@@ -1129,6 +1154,10 @@ fun EditorScreen(
             onCustomizeToolbar = {
                 showMoreSheet = false
                 showCustomizeToolbar = true
+            },
+            onInsertPdf = {
+                showMoreSheet = false
+                pdfPicker.launch(arrayOf("application/pdf"))
             },
             onAddToCalendar = {
                 showMoreSheet = false
@@ -1257,15 +1286,15 @@ fun EditorScreen(
 
 @Composable
 internal fun AddPageDialog(
-    notebook: NotebookEntity?,
+    defaultTemplate: PaperTemplate,
+    defaultPaperColorHex: String,
     pageIndex: Int,
     onDismiss: () -> Unit,
+    onInsertPdf: (() -> Unit)? = null,
     onAdd: (PaperTemplate, String) -> Unit
 ) {
-    var template by remember {
-        mutableStateOf(PaperTemplate.entries.find { it.name == notebook?.defaultTemplate } ?: PaperTemplate.RULED)
-    }
-    var color by remember { mutableStateOf(notebook?.defaultPaperColorHex ?: "#FFFFFF") }
+    var template by remember(defaultTemplate) { mutableStateOf(defaultTemplate) }
+    var color by remember(defaultPaperColorHex) { mutableStateOf(defaultPaperColorHex) }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add after page ${pageIndex + 1}") },
@@ -1274,6 +1303,15 @@ internal fun AddPageDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
+                if (onInsertPdf != null) {
+                    OutlinedButton(
+                        onClick = onInsertPdf,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Insert PDF after page ${pageIndex + 1}…")
+                    }
+                    HorizontalDivider()
+                }
                 PaperPicker(template, color) { paper, hex ->
                     template = paper
                     color = hex
@@ -1357,6 +1395,7 @@ private fun PageOptionsDialog(
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
     onCustomizeToolbar: () -> Unit,
+    onInsertPdf: () -> Unit,
     onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
 ) {
@@ -1401,6 +1440,13 @@ private fun PageOptionsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Customize Toolbar…")
+                }
+
+                OutlinedButton(
+                    onClick = onInsertPdf,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Insert PDF After This Page…")
                 }
 
                 OutlinedButton(

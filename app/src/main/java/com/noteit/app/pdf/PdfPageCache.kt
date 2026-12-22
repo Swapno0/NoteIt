@@ -10,42 +10,78 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Thread-safe PDF page renderer with an in-memory LRU bitmap cache and a persistent
- * single open [PdfRenderer] handle to avoid re-parsing large PDFs on every page render.
- * PdfRenderer permits only one open page at a time, so access is guarded by [rendererLock].
+ * Thread-safe PDF page renderer with a byte-budgeted in-memory LRU bitmap cache and a small
+ * LRU pool of open [PdfRenderer] handles (up to 3 distinct PDFs) so notes containing multiple
+ * inserted PDFs scroll smoothly without constantly reopening files.
+ * PdfRenderer permits only one open page at a time per renderer, so access is guarded by [rendererLock].
  */
 class PdfPageCache(
-    private val maxCacheEntries: Int = 10
+    maxCacheBytes: Int = DEFAULT_MAX_CACHE_BYTES
 ) {
     companion object {
         const val EXACT_MEASURE_PAGE_LIMIT = 100
+        const val DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024 // 64 MB
+        private const val MAX_OPEN_HANDLES = 3
+
+        fun computeRecommendedCacheBytes(memoryClassMb: Int): Int {
+            val kb = (memoryClassMb * 1024 / 6).coerceIn(48 * 1024, 112 * 1024)
+            return kb * 1024
+        }
+    }
+
+    private data class OpenPdfHandle(
+        val filePath: String,
+        val lastModified: Long,
+        val pfd: ParcelFileDescriptor,
+        val renderer: PdfRenderer
+    ) {
+        fun close() {
+            runCatching { renderer.close() }
+            runCatching { pfd.close() }
+        }
     }
 
     private val rendererLock = Any()
-    private val cache = LruCache<String, Bitmap>(maxCacheEntries)
+    private var cache = createCache((maxCacheBytes / 1024).coerceAtLeast(16 * 1024))
+    private val openHandles = LinkedHashMap<String, OpenPdfHandle>(4, 0.75f, true)
 
-    private var openFilePath: String? = null
-    private var openFileLastModified: Long = -1L
-    private var openPfd: ParcelFileDescriptor? = null
-    private var openRenderer: PdfRenderer? = null
+    private fun createCache(maxSizeKb: Int): LruCache<String, Bitmap> {
+        return object : LruCache<String, Bitmap>(maxSizeKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
 
-    private fun closeOpenRendererLocked() {
-        runCatching { openRenderer?.close() }
-        runCatching { openPfd?.close() }
-        openRenderer = null
-        openPfd = null
-        openFilePath = null
-        openFileLastModified = -1L
+    fun configureCacheCapacity(maxBytes: Int) {
+        val targetKb = (maxBytes / 1024).coerceAtLeast(16 * 1024)
+        synchronized(rendererLock) {
+            cache.evictAll()
+            cache = createCache(targetKb)
+        }
+    }
+
+    private fun closeAllRenderersLocked() {
+        openHandles.values.forEach { it.close() }
+        openHandles.clear()
     }
 
     private fun getOrOpenRendererLocked(pdfFile: File): PdfRenderer? {
         val path = pdfFile.absolutePath
         val lastMod = pdfFile.lastModified()
-        val existing = openRenderer
-        if (existing != null && openFilePath == path && openFileLastModified == lastMod) {
-            return existing
+        val existing = openHandles[path]
+        if (existing != null && existing.lastModified == lastMod) {
+            return existing.renderer
         }
-        closeOpenRendererLocked()
+        existing?.let {
+            it.close()
+            openHandles.remove(path)
+        }
+        while (openHandles.size >= MAX_OPEN_HANDLES) {
+            val eldest = openHandles.entries.iterator().next()
+            eldest.value.close()
+            openHandles.remove(eldest.key)
+        }
         return runCatching {
             val pfd = ParcelFileDescriptor.open(pdfFile, ParcelFileDescriptor.MODE_READ_ONLY)
             val renderer = try {
@@ -54,10 +90,8 @@ class PdfPageCache(
                 runCatching { pfd.close() }
                 throw t
             }
-            openFilePath = path
-            openFileLastModified = lastMod
-            openPfd = pfd
-            openRenderer = renderer
+            val handle = OpenPdfHandle(path, lastMod, pfd, renderer)
+            openHandles[path] = handle
             renderer
         }.getOrNull()
     }
@@ -87,7 +121,7 @@ class PdfPageCache(
                     bitmap
                 }
             }.onFailure {
-                closeOpenRendererLocked()
+                openHandles.remove(pdfFile.absolutePath)?.close()
             }.getOrNull()
         }
     }
@@ -121,19 +155,20 @@ class PdfPageCache(
     }
 
     fun evictNotebook(pdfFileName: String) {
-        val snapshot = cache.snapshot()
-        snapshot.keys.filter { it.startsWith("$pdfFileName:") }.forEach { cache.remove(it) }
         synchronized(rendererLock) {
-            if (openFilePath?.endsWith("/$pdfFileName") == true) {
-                closeOpenRendererLocked()
+            val snapshot = cache.snapshot()
+            snapshot.keys.filter { it.startsWith("$pdfFileName:") }.forEach { cache.remove(it) }
+            val toClose = openHandles.keys.filter { it.endsWith("/$pdfFileName") }
+            toClose.forEach { key ->
+                openHandles.remove(key)?.close()
             }
         }
     }
 
     fun clear() {
-        cache.evictAll()
         synchronized(rendererLock) {
-            closeOpenRendererLocked()
+            cache.evictAll()
+            closeAllRenderersLocked()
         }
     }
 }

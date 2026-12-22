@@ -1,8 +1,12 @@
 package com.noteit.app.ui.editor
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -10,57 +14,119 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.zIndex
+import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
+import com.noteit.app.data.local.effectivePdfFileName
 import com.noteit.app.ui.components.parseHexColor
+import kotlinx.coroutines.delay
 
 @Composable
 fun PageOverviewDialog(
+    container: AppContainer,
+    notebookPdfFileName: String?,
     pages: List<PageEntity>,
     currentPageIndex: Int,
     onDismiss: () -> Unit,
     onSelectPage: (Int) -> Unit,
     onAddPage: () -> Unit,
+    onInsertPdf: () -> Unit,
     onDuplicatePage: (String) -> Unit,
     onDeletePage: (String) -> Unit,
     onMovePage: (from: Int, to: Int) -> Unit
 ) {
+    val gridState = rememberLazyGridState()
+    val haptics = LocalHapticFeedback.current
+
+    var localPages by remember { mutableStateOf(pages) }
+    var draggingPageId by remember { mutableStateOf<String?>(null) }
+    var dragStartIndex by remember { mutableStateOf<Int?>(null) }
+    var draggingIndex by remember { mutableStateOf<Int?>(null) }
+    var dragOffset by remember { mutableStateOf(Offset.Zero) }
+    var lastPointerY by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(pages, draggingPageId) {
+        if (draggingPageId == null) {
+            localPages = pages
+        }
+    }
+
+    // Auto-scroll smoothly when dragging a card near the top or bottom edges of the grid.
+    LaunchedEffect(draggingPageId) {
+        if (draggingPageId == null) return@LaunchedEffect
+        while (draggingPageId != null) {
+            val info = gridState.layoutInfo
+            val viewH = (info.viewportEndOffset - info.viewportStartOffset).toFloat()
+            val edge = (viewH * 0.14f).coerceIn(56f, 120f)
+            val delta = when {
+                lastPointerY < info.viewportStartOffset + edge -> -18f
+                lastPointerY > info.viewportEndOffset - edge -> 18f
+                else -> 0f
+            }
+            if (delta != 0f) {
+                val scrolled = gridState.scrollBy(delta)
+                if (scrolled != 0f) {
+                    dragOffset = Offset(dragOffset.x, dragOffset.y + scrolled)
+                }
+            }
+            delay(16L)
+        }
+    }
+
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
         Surface(
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .heightIn(max = 640.dp),
+                .fillMaxWidth(0.94f)
+                .heightIn(max = 680.dp),
             shape = MaterialTheme.shapes.extraLarge,
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 4.dp
@@ -70,14 +136,33 @@ fun PageOverviewDialog(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text(
-                        "Pages (${pages.size})",
-                        style = MaterialTheme.typography.headlineSmall,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Button(onClick = onAddPage) {
-                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Text("Add Page", modifier = Modifier.padding(start = 4.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            "Pages (${localPages.size})",
+                            style = MaterialTheme.typography.headlineSmall
+                        )
+                        Text(
+                            "Long-press and drag any page to reorder",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onInsertPdf,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("PDF")
+                    }
+                    Spacer(Modifier.width(6.dp))
+                    Button(
+                        onClick = onAddPage,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(17.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Page")
                     }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Default.Close, contentDescription = "Close")
@@ -87,55 +172,177 @@ fun PageOverviewDialog(
                 Spacer(Modifier.height(12.dp))
 
                 LazyVerticalGrid(
+                    state = gridState,
                     columns = GridCells.Adaptive(minSize = 132.dp),
-                    contentPadding = PaddingValues(4.dp),
+                    contentPadding = PaddingValues(6.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    modifier = Modifier.weight(1f, fill = false)
-                ) {
-                    itemsIndexed(pages, key = { _, p -> p.id }) { idx, page ->
-                        val isCurrent = idx == currentPageIndex
-                        val paperColor = parseHexColor(page.paperColorHex)
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .pointerInput(Unit) {
+                            detectDragGesturesAfterLongPress(
+                                onDragStart = { downOffset ->
+                                    lastPointerY = downOffset.y
+                                    val hit = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        downOffset.x >= item.offset.x &&
+                                            downOffset.x <= item.offset.x + item.size.width &&
+                                            downOffset.y >= item.offset.y &&
+                                            downOffset.y <= item.offset.y + item.size.height
+                                    } ?: return@detectDragGesturesAfterLongPress
+                                    val page = localPages.getOrNull(hit.index) ?: return@detectDragGesturesAfterLongPress
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    draggingPageId = page.id
+                                    dragStartIndex = hit.index
+                                    draggingIndex = hit.index
+                                    dragOffset = Offset.Zero
+                                },
+                                onDrag = { change, dragAmount ->
+                                    if (draggingPageId == null) return@detectDragGesturesAfterLongPress
+                                    change.consume()
+                                    lastPointerY = change.position.y
+                                    dragOffset += dragAmount
 
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    val curIdx = draggingIndex ?: return@detectDragGesturesAfterLongPress
+                                    val curItem = gridState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == curIdx }
+                                        ?: return@detectDragGesturesAfterLongPress
+                                    val centerX = curItem.offset.x + curItem.size.width * 0.5f + dragOffset.x
+                                    val centerY = curItem.offset.y + curItem.size.height * 0.5f + dragOffset.y
+
+                                    val target = gridState.layoutInfo.visibleItemsInfo.firstOrNull { item ->
+                                        item.index != curIdx &&
+                                            centerX >= item.offset.x &&
+                                            centerX <= item.offset.x + item.size.width &&
+                                            centerY >= item.offset.y &&
+                                            centerY <= item.offset.y + item.size.height
+                                    }
+                                    if (target != null && target.index in localPages.indices) {
+                                        val mutable = localPages.toMutableList()
+                                        val moved = mutable.removeAt(curIdx)
+                                        mutable.add(target.index, moved)
+                                        localPages = mutable
+                                        // Keep the dragged card seamlessly under the finger after swapping grid slots.
+                                        dragOffset = Offset(
+                                            dragOffset.x + (curItem.offset.x - target.offset.x),
+                                            dragOffset.y + (curItem.offset.y - target.offset.y)
+                                        )
+                                        draggingIndex = target.index
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    }
+                                },
+                                onDragEnd = {
+                                    val start = dragStartIndex
+                                    val end = draggingIndex
+                                    draggingPageId = null
+                                    dragStartIndex = null
+                                    draggingIndex = null
+                                    dragOffset = Offset.Zero
+                                    if (start != null && end != null && start != end) {
+                                        onMovePage(start, end)
+                                    } else {
+                                        localPages = pages
+                                    }
+                                },
+                                onDragCancel = {
+                                    draggingPageId = null
+                                    dragStartIndex = null
+                                    draggingIndex = null
+                                    dragOffset = Offset.Zero
+                                    localPages = pages
+                                }
+                            )
+                        }
+                ) {
+                    itemsIndexed(localPages, key = { _, p -> p.id }) { idx, page ->
+                        val isDragged = page.id == draggingPageId
+                        val isCurrent = page.id == pages.getOrNull(currentPageIndex)?.id
+                        val paperColor = parseHexColor(page.paperColorHex)
+                        val pdfFileName = page.effectivePdfFileName(notebookPdfFileName)
+                        val pdfPageNum = page.pdfPageIndex
+
+                        var thumbBitmap by remember(pdfFileName, pdfPageNum) { mutableStateOf<Bitmap?>(null) }
+                        if (pdfFileName != null && pdfPageNum != null) {
+                            LaunchedEffect(pdfFileName, pdfPageNum) {
+                                val file = container.noteRepository.pdfFile(pdfFileName)
+                                thumbBitmap = container.pdfPageCache.renderPage(file, pdfPageNum, targetWidthPx = 260)
+                            }
+                        }
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .zIndex(if (isDragged) 10f else 0f)
+                                .graphicsLayer {
+                                    if (isDragged) {
+                                        translationX = dragOffset.x
+                                        translationY = dragOffset.y
+                                        scaleX = 1.05f
+                                        scaleY = 1.05f
+                                        shadowElevation = 14f
+                                    }
+                                }
+                        ) {
                             Box(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .aspectRatio(0.74f)
                                     .clip(MaterialTheme.shapes.small)
-                                    .background(paperColor)
+                                    .background(if (thumbBitmap != null) Color.White else paperColor)
                                     .border(
-                                        width = if (isCurrent) 3.dp else 1.dp,
-                                        color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                                        width = if (isDragged || isCurrent) 3.dp else 1.dp,
+                                        color = if (isDragged || isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
                                         shape = MaterialTheme.shapes.small
                                     )
-                                    .clickable {
+                                    .clickable(enabled = draggingPageId == null) {
                                         onSelectPage(idx)
                                         onDismiss()
                                     }
-                                    .padding(8.dp)
                             ) {
-                                Column(modifier = Modifier.align(Alignment.TopStart)) {
-                                    Text(
-                                        if (page.pdfPageIndex != null) "PDF" else page.template,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                val bmp = thumbBitmap
+                                if (bmp != null && !bmp.isRecycled) {
+                                    Image(
+                                        bitmap = bmp.asImageBitmap(),
+                                        contentDescription = "PDF page ${idx + 1}",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
-                                    if (page.strokeCount > 0) {
+                                }
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.86f),
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    modifier = Modifier
+                                        .align(Alignment.TopStart)
+                                        .padding(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 5.dp, vertical = 2.dp)) {
                                         Text(
-                                            "${page.strokeCount} strokes",
+                                            if (pdfPageNum != null) "PDF" else page.template,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )
+                                        if (page.strokeCount > 0) {
+                                            Text(
+                                                "${page.strokeCount} strokes",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        }
                                     }
                                 }
-                                Text(
-                                    "${idx + 1}",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold,
-                                    color = if (isCurrent) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.align(Alignment.BottomEnd)
-                                )
+                                Surface(
+                                    color = if (isCurrent || isDragged) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+                                    shape = MaterialTheme.shapes.extraSmall,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(6.dp)
+                                ) {
+                                    Text(
+                                        "${idx + 1}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (isCurrent || isDragged) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                    )
+                                }
                             }
 
                             Row(
@@ -143,31 +350,18 @@ fun PageOverviewDialog(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 IconButton(
-                                    enabled = idx > 0,
-                                    onClick = { onMovePage(idx, idx - 1) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Move left", modifier = Modifier.size(16.dp))
-                                }
-                                IconButton(
+                                    enabled = draggingPageId == null,
                                     onClick = { onDuplicatePage(page.id) },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
-                                    Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(16.dp))
                                 }
                                 IconButton(
-                                    enabled = pages.size > 1,
+                                    enabled = draggingPageId == null && localPages.size > 1,
                                     onClick = { onDeletePage(page.id) },
-                                    modifier = Modifier.size(28.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
-                                    Icon(Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(15.dp))
-                                }
-                                IconButton(
-                                    enabled = idx < pages.lastIndex,
-                                    onClick = { onMovePage(idx, idx + 1) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Move right", modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(16.dp))
                                 }
                             }
                         }

@@ -11,11 +11,18 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.Handler
 import android.os.Looper
 import android.text.Layout
 import android.text.StaticLayout
 import android.text.TextPaint
 import android.util.LruCache
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 import androidx.ink.brush.TextureBitmapStore
 import androidx.ink.rendering.android.canvas.CanvasStrokeRenderer
 import androidx.ink.strokes.Stroke
@@ -54,7 +61,14 @@ data class CachedStrokeGeometry(
 
 object StrokeCanvasRenderer {
 
-    private val imageCache = LruCache<String, Bitmap>(24)
+    private const val DEFAULT_IMAGE_CACHE_KB = 32 * 1024 // 32 MB
+    private const val DEFAULT_MAX_IMAGE_DIM_PX = 2560
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val imageDecodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val inFlightImages = ConcurrentHashMap.newKeySet<String>()
+    private val imageLoadedListeners = CopyOnWriteArraySet<() -> Unit>()
+
+    private var imageCache = createImageCache(DEFAULT_IMAGE_CACHE_KB)
     private val strokePathCache = LruCache<String, CachedStrokeGeometry>(600)
     private val identityMatrix = Matrix()
     private val multiplyXfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
@@ -67,6 +81,19 @@ object StrokeCanvasRenderer {
     }
     private val liveSegPath = Path()
 
+    // Main-thread reusable scratch objects to eliminate per-frame allocations during 120Hz previews.
+    private val shapeStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shapeFillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shapeHeadPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val shapeScratchRect = RectF()
+    private val shapeScratchPath = Path()
+    private val imageDrawPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val imagePlaceholderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x1A64748B
+        style = Paint.Style.FILL
+    }
+    private val imageScratchRect = RectF()
+
     // Single reused CanvasStrokeRenderer across all frames (never recreated per frame).
     private val sharedTextureStore = TextureBitmapStore { null }
     private val inkStrokeRenderer: CanvasStrokeRenderer? by lazy {
@@ -77,8 +104,40 @@ object StrokeCanvasRenderer {
         }
     }
 
+    private fun createImageCache(maxSizeKb: Int): LruCache<String, Bitmap> {
+        val safeKb = maxSizeKb.coerceAtLeast(8 * 1024)
+        return object : LruCache<String, Bitmap>(safeKb) {
+            override fun sizeOf(key: String, value: Bitmap): Int {
+                return (value.allocationByteCount / 1024).coerceAtLeast(1)
+            }
+        }
+    }
+
+    fun computeRecommendedImageCacheKb(memoryClassMb: Int): Int {
+        return (memoryClassMb * 1024 / 10).coerceIn(24 * 1024, 64 * 1024)
+    }
+
+    fun configureImageCacheMaxBytes(maxBytes: Int) {
+        val maxKb = (maxBytes / 1024).coerceAtLeast(8 * 1024)
+        imageCache.evictAll()
+        imageCache = createImageCache(maxKb)
+    }
+
+    fun addImageLoadedListener(listener: () -> Unit) {
+        imageLoadedListeners.add(listener)
+    }
+
+    fun removeImageLoadedListener(listener: () -> Unit) {
+        imageLoadedListeners.remove(listener)
+    }
+
     fun clearImageCache() {
         imageCache.evictAll()
+    }
+
+    fun trimStrokePathCache(targetFraction: Float = 0.5f) {
+        val target = (strokePathCache.maxSize() * targetFraction.coerceIn(0f, 1f)).toInt()
+        strokePathCache.trimToSize(target)
     }
 
     fun clearStrokeCache() {
@@ -471,13 +530,22 @@ object StrokeCanvasRenderer {
     }
 
     fun drawShape(canvas: Canvas, shape: CanvasShape) {
+        val isMainThread = Looper.myLooper() == Looper.getMainLooper()
         val left = min(shape.startX, shape.endX)
         val top = min(shape.startY, shape.endY)
         val right = max(shape.startX, shape.endX)
         val bottom = max(shape.startY, shape.endY)
-        val rect = RectF(left, top, right, bottom)
+        val rect = if (isMainThread) {
+            shapeScratchRect.apply { set(left, top, right, bottom) }
+        } else {
+            RectF(left, top, right, bottom)
+        }
 
-        val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val strokePaint = if (isMainThread) {
+            shapeStrokePaint.apply { reset(); isAntiAlias = true }
+        } else {
+            Paint(Paint.ANTI_ALIAS_FLAG)
+        }.apply {
             color = applyOpacity(shape.strokeColorArgb.toInt(), shape.opacity)
             style = Paint.Style.STROKE
             strokeWidth = shape.strokeWidth
@@ -489,10 +557,14 @@ object StrokeCanvasRenderer {
         }
 
         val fillPaint = shape.fillColorArgb?.let { fillArgb ->
-            Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = applyOpacity(fillArgb.toInt(), shape.opacity)
-                style = Paint.Style.FILL
+            val p = if (isMainThread) {
+                shapeFillPaint.apply { reset(); isAntiAlias = true }
+            } else {
+                Paint(Paint.ANTI_ALIAS_FLAG)
             }
+            p.color = applyOpacity(fillArgb.toInt(), shape.opacity)
+            p.style = Paint.Style.FILL
+            p
         }
 
         when (shape.shapeType) {
@@ -509,12 +581,15 @@ object StrokeCanvasRenderer {
                 val y1 = shape.endY - headLen * sin(angle - spread)
                 val x2 = shape.endX - headLen * cos(angle + spread)
                 val y2 = shape.endY - headLen * sin(angle + spread)
-                val head = Path().apply {
-                    moveTo(x1, y1)
-                    lineTo(shape.endX, shape.endY)
-                    lineTo(x2, y2)
+                val head = if (isMainThread) shapeScratchPath.apply { rewind() } else Path()
+                head.moveTo(x1, y1)
+                head.lineTo(shape.endX, shape.endY)
+                head.lineTo(x2, y2)
+                val headPaint = if (isMainThread) {
+                    shapeHeadPaint.apply { set(strokePaint); pathEffect = null }
+                } else {
+                    Paint(strokePaint).apply { pathEffect = null }
                 }
-                val headPaint = Paint(strokePaint).apply { pathEffect = null }
                 canvas.drawPath(head, headPaint)
             }
 
@@ -535,12 +610,11 @@ object StrokeCanvasRenderer {
             }
 
             ShapeType.TRIANGLE -> {
-                val path = Path().apply {
-                    moveTo((left + right) * 0.5f, top)
-                    lineTo(right, bottom)
-                    lineTo(left, bottom)
-                    close()
-                }
+                val path = if (isMainThread) shapeScratchPath.apply { rewind() } else Path()
+                path.moveTo((left + right) * 0.5f, top)
+                path.lineTo(right, bottom)
+                path.lineTo(left, bottom)
+                path.close()
                 fillPaint?.let { canvas.drawPath(path, it) }
                 canvas.drawPath(path, strokePaint)
             }
@@ -588,19 +662,87 @@ object StrokeCanvasRenderer {
         canvas.restore()
     }
 
+    fun decodeSampledBitmap(file: File, maxDimPx: Int = DEFAULT_MAX_IMAGE_DIM_PX): Bitmap? {
+        if (!file.exists()) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            val srcMax = max(bounds.outWidth, bounds.outHeight)
+            if (srcMax <= 0) return@runCatching null
+            var sampleSize = 1
+            while ((srcMax / sampleSize) > maxDimPx) {
+                sampleSize *= 2
+            }
+            val opts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            BitmapFactory.decodeFile(file.absolutePath, opts)
+        }.getOrNull()
+    }
+
+    fun preloadImages(imageDir: File, images: List<CanvasImage>) {
+        if (images.isEmpty()) return
+        for (image in images) {
+            val file = File(imageDir, image.fileName)
+            if (!file.exists()) continue
+            val key = "${file.absolutePath}:${file.lastModified()}"
+            val cached = imageCache.get(key)
+            if (cached != null && !cached.isRecycled) continue
+            preloadImageAsync(file, key)
+        }
+    }
+
+    private fun preloadImageAsync(file: File, key: String) {
+        if (!inFlightImages.add(key)) return
+        imageDecodeScope.launch {
+            try {
+                val decoded = decodeSampledBitmap(file) ?: return@launch
+                imageCache.put(key, decoded)
+                mainHandler.post {
+                    imageLoadedListeners.forEach { it() }
+                }
+            } finally {
+                inFlightImages.remove(key)
+            }
+        }
+    }
+
     fun drawImage(canvas: Canvas, image: CanvasImage, imageDir: File) {
         val file = File(imageDir, image.fileName)
         if (!file.exists()) return
         val key = "${file.absolutePath}:${file.lastModified()}"
-        val bitmap = imageCache.get(key) ?: runCatching {
-            val opts = BitmapFactory.Options().apply { inPreferredConfig = Bitmap.Config.ARGB_8888 }
-            BitmapFactory.decodeFile(file.absolutePath, opts)?.also { imageCache.put(key, it) }
-        }.getOrNull() ?: return
-
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
-            alpha = (image.opacity.coerceIn(0f, 1f) * 255).toInt()
+        val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+        val cached = imageCache.get(key)?.takeIf { !it.isRecycled }
+        val bitmap = if (cached != null) {
+            cached
+        } else if (!isMainThread) {
+            // Keep background PDF export synchronous so exported pages never miss images.
+            decodeSampledBitmap(file)?.also { imageCache.put(key, it) } ?: return
+        } else {
+            val dst = imageScratchRect.apply { set(image.x, image.y, image.x + image.width, image.y + image.height) }
+            canvas.save()
+            if (image.rotationDeg != 0f) {
+                canvas.rotate(image.rotationDeg, dst.centerX(), dst.centerY())
+            }
+            canvas.drawRoundRect(dst, 12f, 12f, imagePlaceholderPaint)
+            canvas.restore()
+            preloadImageAsync(file, key)
+            return
         }
-        val dst = RectF(image.x, image.y, image.x + image.width, image.y + image.height)
+
+        val paint = if (isMainThread) {
+            imageDrawPaint.apply { alpha = (image.opacity.coerceIn(0f, 1f) * 255).toInt() }
+        } else {
+            Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                alpha = (image.opacity.coerceIn(0f, 1f) * 255).toInt()
+            }
+        }
+        val dst = if (isMainThread) {
+            imageScratchRect.apply { set(image.x, image.y, image.x + image.width, image.y + image.height) }
+        } else {
+            RectF(image.x, image.y, image.x + image.width, image.y + image.height)
+        }
         canvas.save()
         if (image.rotationDeg != 0f) {
             canvas.rotate(image.rotationDeg, dst.centerX(), dst.centerY())

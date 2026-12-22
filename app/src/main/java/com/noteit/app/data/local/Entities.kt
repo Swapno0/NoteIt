@@ -73,11 +73,15 @@ data class PageEntity(
     val heightPt: Float = PageSizes.A4_HEIGHT,
     val template: String = PaperTemplate.RULED.name,
     val paperColorHex: String = "#FFFFFF",
+    val pdfFileName: String? = null,
     val pdfPageIndex: Int? = null,
     val contentJson: String = "",
     val strokeCount: Int = 0,
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+fun PageEntity.effectivePdfFileName(notebookPdfFileName: String?): String? =
+    if (pdfPageIndex != null) (pdfFileName ?: notebookPdfFileName) else null
 
 @Entity(tableName = "pen_presets")
 data class PenPresetEntity(

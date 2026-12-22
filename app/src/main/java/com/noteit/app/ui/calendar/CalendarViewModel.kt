@@ -150,8 +150,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         combine(
             plannerRepo.observeCalendarEntriesInWindow(winStart, winEnd),
             plannerRepo.observeDatabases(),
-            combine(_viewMode, _anchorDate, _selectedDate, _hiddenSourceIds) { m, a, s, h ->
-                NavParams(m, a, s, h)
+            combine(_viewMode, _anchorDate, _selectedDate, _hiddenSourceIds, container.todayEpochDay) { m, a, s, h, t ->
+                NavParams(m, a, s, h, t)
             },
             deviceCalendarFlow
         ) { windowBundle, allDbs, params, deviceSnap ->
@@ -161,8 +161,12 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
             val deviceCalMap = deviceCalendars.associateBy { it.id }
             val deviceEvents = deviceSnap.events
 
+            // Decode each database schema ONCE instead of re-decoding per row.
+            val allSchemasById = allDbs.associate { db ->
+                db.id to PlannerSerializer.decodeSchema(db.schemaJson)
+            }
             val datedDbs = allDbs.filter { db ->
-                db.showInCalendar && PlannerSerializer.decodeSchema(db.schemaJson).properties.any { it.type == PropertyType.DATE }
+                db.showInCalendar && allSchemasById[db.id]?.properties?.any { it.type == PropertyType.DATE } == true
             }
             val dbMap = datedDbs.associateBy { it.id }
 
@@ -269,7 +273,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 val db = dbMap[row.databaseId] ?: return@forEach
                 val start = row.primaryDateEpochDay ?: return@forEach
                 val end = maxOf(start, row.primaryEndDateEpochDay ?: start)
-                val schema = PlannerSerializer.decodeSchema(db.schemaJson)
+                val schema = allSchemasById[db.id] ?: return@forEach
                 val props = PlannerSerializer.decodeProps(row.propsJson)
                 val statusProp = schema.properties.firstOrNull { it.type == PropertyType.STATUS }
                 val isCompleted = if (statusProp != null) {
@@ -354,7 +358,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 } else emptyList(),
                 items = items,
                 itemsByDay = sortedByDay,
-                todayEpochDay = LocalDate.now().toEpochDay()
+                todayEpochDay = params.todayEpochDay
             )
         }
     }.flowOn(Dispatchers.Default)
@@ -364,7 +368,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         val mode: CalendarViewMode,
         val anchor: LocalDate,
         val selected: LocalDate,
-        val hiddenIds: Set<String>
+        val hiddenIds: Set<String>,
+        val todayEpochDay: Long
     )
 
     fun setViewMode(mode: CalendarViewMode) {
@@ -533,12 +538,12 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
 
     fun addOptionToDatabaseProperty(databaseId: String, propertyId: String, option: PropertyOption) {
         viewModelScope.launch {
-            val db = plannerRepo.getDatabaseById(databaseId) ?: return@launch
-            val schema = PlannerSerializer.decodeSchema(db.schemaJson)
-            val updatedProps = schema.properties.map { prop ->
-                if (prop.id == propertyId) prop.copy(options = prop.options + option) else prop
+            plannerRepo.mutateSchema(databaseId) { schema ->
+                val updatedProps = schema.properties.map { prop ->
+                    if (prop.id == propertyId) prop.copy(options = prop.options + option) else prop
+                }
+                DatabaseSchema(updatedProps)
             }
-            plannerRepo.updateSchema(databaseId, DatabaseSchema(updatedProps))
         }
     }
 
@@ -551,13 +556,14 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 onOpenNotebook(existing.id)
                 return@launch
             }
+            val prefs = prefsRepo.current()
             val created = noteRepo.createNotebook(
                 title = targetTitle,
                 folderId = null,
                 coverColorHex = "#4F46E5",
                 coverStyle = CoverStyle.MINIMAL,
-                template = PaperTemplate.RULED,
-                paperColorHex = "#FFFFFF"
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex
             )
             onOpenNotebook(created.id)
         }

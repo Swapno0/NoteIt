@@ -4,6 +4,7 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.lifecycle.ViewModel
@@ -61,9 +62,10 @@ class MainActivity : ComponentActivity() {
                             onOpenSettings = { navController.navigate("settings") },
                             databaseContent = { dbId, isWide, onOpenDrawer ->
                                 val dbVm: DatabaseViewModel = viewModel(
-                                    key = "db-$dbId",
-                                    factory = simpleFactory { DatabaseViewModel(container, dbId) }
+                                    key = "database-main",
+                                    factory = simpleFactory { DatabaseViewModel(container) }
                                 )
+                                LaunchedEffect(dbId) { dbVm.selectDatabase(dbId) }
                                 DatabaseScreen(
                                     viewModel = dbVm,
                                     isWideScreen = isWide,
@@ -146,6 +148,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        (application as NoteItApplication).container.refreshTodayDate()
     }
 
     override fun onStop() {

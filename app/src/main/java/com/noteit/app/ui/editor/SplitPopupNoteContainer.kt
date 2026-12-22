@@ -439,14 +439,20 @@ fun SecondaryNotePane(
 
     var showAddPage by remember(notebookId) { mutableStateOf(false) }
     if (showAddPage) {
-        AddPageDialog(notebook, pageIndex, onDismiss = { showAddPage = false }) { template, color ->
-            showAddPage = false
-            scope.launch {
-                val added = repo.addPage(notebookId, pageIndex, template, color)
-                val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
-                switchPage(updated.indexOfFirst { it.id == added.id })
+        AddPageDialog(
+            defaultTemplate = prefs.defaultTemplate,
+            defaultPaperColorHex = prefs.defaultPaperColorHex,
+            pageIndex = pageIndex,
+            onDismiss = { showAddPage = false },
+            onAdd = { template, color ->
+                showAddPage = false
+                scope.launch {
+                    val added = repo.addPage(notebookId, pageIndex, template, color)
+                    val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
+                    switchPage(updated.indexOfFirst { it.id == added.id })
+                }
             }
-        }
+        )
     }
 
     if (isMinimized && !isSplitMode) {
@@ -903,7 +909,8 @@ fun SecondaryNotePane(
                         pageIndex,
                         900,
                         secondaryCacheVersion,
-                        pageContentLookup
+                        prefetchRadius = 1,
+                        content = pageContentLookup
                     ),
                     onFocusPage = { index, content -> switchPage(index, content) },
                     imageDir = repo.imageDir,

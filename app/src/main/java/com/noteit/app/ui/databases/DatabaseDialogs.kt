@@ -226,7 +226,7 @@ fun RowDetailDialog(
     onDismiss: () -> Unit,
     onSave: (title: String, props: Map<String, CellValue>) -> Unit,
     onDelete: () -> Unit,
-    onOpenNotebook: (propertyId: String) -> Unit,
+    onSaveAndOpenNotebook: (title: String, props: Map<String, CellValue>, propertyId: String) -> Unit,
     onUnlinkNotebook: (propertyId: String) -> Unit,
     onAddOption: (propertyId: String, option: PropertyOption) -> Unit
 ) {
@@ -235,10 +235,13 @@ fun RowDetailDialog(
     var props by remember(row.id) { mutableStateOf(row.props) }
     var newOptionForPropId by remember { mutableStateOf<String?>(null) }
     var newOptionText by remember { mutableStateOf("") }
+    var deleted by remember(row.id) { mutableStateOf(false) }
 
     Dialog(
         onDismissRequest = {
-            onSave(title, props)
+            if (!deleted) {
+                onSave(title, props)
+            }
             onDismiss()
         },
         properties = DialogProperties(usePlatformDefaultWidth = false)
@@ -262,6 +265,7 @@ fun RowDetailDialog(
                         modifier = Modifier.weight(1f)
                     )
                     IconButton(onClick = {
+                        deleted = true
                         onDelete()
                         onDismiss()
                     }) {
@@ -311,17 +315,29 @@ fun RowDetailDialog(
                                     var numStr by remember(row.id, prop.id) {
                                         mutableStateOf(cell?.number?.let { PlannerEngine.formatNumber(it) }.orEmpty())
                                     }
+                                    var numError by remember(row.id, prop.id) { mutableStateOf(false) }
                                     OutlinedTextField(
                                         value = numStr,
                                         onValueChange = { raw ->
                                             numStr = raw
-                                            val parsed = raw.toDoubleOrNull()
-                                            props = if (parsed == null && raw.isBlank()) {
-                                                props - prop.id
-                                            } else if (parsed != null) {
-                                                props + (prop.id to CellValue(number = parsed))
-                                            } else props
+                                            val normalized = raw.trim().replace(',', '.')
+                                            if (normalized.isEmpty()) {
+                                                numError = false
+                                                props = props - prop.id
+                                            } else {
+                                                val parsed = normalized.toDoubleOrNull()
+                                                if (parsed != null && parsed.isFinite()) {
+                                                    numError = false
+                                                    props = props + (prop.id to CellValue(number = parsed))
+                                                } else {
+                                                    numError = true
+                                                }
+                                            }
                                         },
+                                        isError = numError,
+                                        supportingText = if (numError) {
+                                            { Text("Enter a valid number") }
+                                        } else null,
                                         placeholder = { Text("0") },
                                         singleLine = true,
                                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
@@ -465,8 +481,7 @@ fun RowDetailDialog(
                                     ) {
                                         Button(
                                             onClick = {
-                                                onSave(title, props)
-                                                onOpenNotebook(prop.id)
+                                                onSaveAndOpenNotebook(title, props, prop.id)
                                             }
                                         ) {
                                             Icon(Icons.Default.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))

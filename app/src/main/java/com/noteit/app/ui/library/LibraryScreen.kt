@@ -1839,8 +1839,8 @@ private fun NewNotebookDialog(
     var title by remember { mutableStateOf("") }
     var coverHex by remember { mutableStateOf(CoverColorPalette.options.first()) }
     var coverStyle by remember { mutableStateOf(CoverStyle.GRADIENT) }
-    var template by remember { mutableStateOf(defaultTemplate) }
-    var paperHex by remember { mutableStateOf(defaultPaperColorHex) }
+    var template by remember(defaultTemplate) { mutableStateOf(defaultTemplate) }
+    var paperHex by remember(defaultPaperColorHex) { mutableStateOf(defaultPaperColorHex) }
     var notionStarter by remember { mutableStateOf<NotionPageTemplate?>(null) }
     var isLandscape by remember { mutableStateOf(false) }
     var pages by remember { mutableIntStateOf(3) }

@@ -300,6 +300,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var liveStrokeIsMultiply = false
     private var liveStrokeIsCenterline = false
     private var cacheDirty = true
+    private var bgImageDirty = false
+    private val imageLoadedListener: () -> Unit = {
+        bgImageDirty = true
+        invalidate()
+    }
     private var hasLiveLayerInk = false
     private var lastLivePoint: StrokePoint? = null
     private var livePointerId = -1
@@ -959,8 +964,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
         renderNodeScaleMatrix.setScale(totalScale, totalScale)
 
         // 1. Background + PDF + images + Notion blocks
+        // Do NOT include general `cacheDirty` here — ordinary pen strokes must never re-record the background layer.
         val bgNode = backgroundLayerNode ?: return
-        val bgInvalid = cacheDirty || !bgNode.hasDisplayList() ||
+        val bgInvalid = bgImageDirty || !bgNode.hasDisplayList() ||
             recordedBgWidth != w || recordedBgHeight != h ||
             recordedBgTemplate != paperTemplate || recordedBgColorHex != paperColorHex ||
             recordedBgPdf !== pdfBackgroundBitmap ||
@@ -986,6 +992,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             } finally {
                 bgNode.endRecording()
             }
+            bgImageDirty = false
             recordedBgWidth = w
             recordedBgHeight = h
             recordedBgTemplate = paperTemplate
@@ -3130,7 +3137,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        StrokeCanvasRenderer.addImageLoadedListener(imageLoadedListener)
+    }
+
     override fun onDetachedFromWindow() {
+        StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
         clearStylusHover()
         snapHandler.removeCallbacks(snapRunnable)
         inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)

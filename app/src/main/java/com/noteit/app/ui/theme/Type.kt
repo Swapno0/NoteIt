@@ -72,6 +72,7 @@ private fun styledType(family: FontFamily, weight: FontWeight) = with(NoteItTypo
     )
 }
 
+internal val NarutoType = styledType(FontFamily.SansSerif, FontWeight.ExtraBold)
 internal val AuroraType = styledType(FontFamily.SansSerif, FontWeight.ExtraBold)
 internal val InkwellType = styledType(FontFamily.Serif, FontWeight.Medium)
 internal val CircuitType = styledType(FontFamily.Monospace, FontWeight.Bold)

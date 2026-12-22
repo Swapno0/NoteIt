@@ -80,6 +80,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.noteit.app.model.CalculationResult
 import com.noteit.app.model.CellValue
 import com.noteit.app.model.ColumnCalculation
 import com.noteit.app.model.DatabaseProperty
@@ -365,6 +366,8 @@ fun DatabaseScreen(
                     activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
+                    groupCalculations = state.groupCalculations,
+                    overallCalculations = state.overallCalculations,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     onRowClick = { editingRow = it },
@@ -386,6 +389,7 @@ fun DatabaseScreen(
                     activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
+                    groupCalculations = state.groupCalculations,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     groupProperty = state.schema.properties.firstOrNull { it.id == activeView.groupByPropertyId },
@@ -415,6 +419,7 @@ fun DatabaseScreen(
                     activeView = activeView,
                     schema = state.schema,
                     visibleProps = state.visibleProperties,
+                    groupCalculations = state.groupCalculations,
                     notebookMap = state.notebookMap,
                     todayEpochDay = state.todayEpochDay,
                     onRowClick = { editingRow = it },
@@ -473,7 +478,7 @@ fun DatabaseScreen(
     }
 
     editingRow?.let { target ->
-        val freshRow = state.allRows.firstOrNull { it.id == target.id } ?: target
+        val freshRow = state.unfilteredRowsById[target.id] ?: target
         RowDetailDialog(
             row = freshRow,
             schema = state.schema,
@@ -482,9 +487,9 @@ fun DatabaseScreen(
             onDismiss = { editingRow = null },
             onSave = { title, props -> viewModel.updateRow(freshRow.id, title, props) },
             onDelete = { viewModel.deleteRow(freshRow.id) },
-            onOpenNotebook = { propId ->
+            onSaveAndOpenNotebook = { title, props, propId ->
                 editingRow = null
-                viewModel.openOrCreateRowNotebook(freshRow.id, propId, freshRow.title, onOpenNotebook)
+                viewModel.saveRowAndOpenNotebook(freshRow.id, title, props, propId, onOpenNotebook)
             },
             onUnlinkNotebook = { propId -> viewModel.unlinkNotebook(freshRow.id, propId) },
             onAddOption = viewModel::addOptionToProperty
@@ -586,6 +591,8 @@ private fun DatabaseTableView(
     activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
+    groupCalculations: Map<String, Map<String, CalculationResult>>,
+    overallCalculations: Map<String, CalculationResult>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     onRowClick: (RowModel) -> Unit,
@@ -647,6 +654,7 @@ private fun DatabaseTableView(
                         collapsed = collapsed,
                         visibleProps = visibleProps,
                         activeView = activeView,
+                        calculations = groupCalculations[group.key].orEmpty(),
                         onSetCalculation = onSetCalculation,
                         onToggle = {
                             collapsedKeys = if (collapsed) collapsedKeys - group.key else collapsedKeys + group.key
@@ -671,9 +679,9 @@ private fun DatabaseTableView(
                 if (showGroupHeaders && hasAnyCalculation) {
                     item(key = "calc-${group.key}") {
                         CalculationFooterRow(
-                            rows = group.rows,
                             visibleProps = visibleProps,
                             activeView = activeView,
+                            calculations = groupCalculations[group.key].orEmpty(),
                             labelPrefix = null,
                             onSetCalculation = onSetCalculation
                         )
@@ -700,9 +708,9 @@ private fun DatabaseTableView(
             item(key = "__overall_calc__") {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 CalculationFooterRow(
-                    rows = allRows,
                     visibleProps = visibleProps,
                     activeView = activeView,
+                    calculations = overallCalculations,
                     labelPrefix = if (showGroupHeaders) "Total" else null,
                     onSetCalculation = onSetCalculation
                 )
@@ -713,9 +721,9 @@ private fun DatabaseTableView(
 
 @Composable
 private fun CalculationFooterRow(
-    rows: List<RowModel>,
     visibleProps: List<DatabaseProperty>,
     activeView: SavedDatabaseView,
+    calculations: Map<String, CalculationResult>,
     labelPrefix: String?,
     onSetCalculation: (String, ColumnCalculation) -> Unit
 ) {
@@ -726,7 +734,7 @@ private fun CalculationFooterRow(
         ) {
             visibleProps.forEachIndexed { idx, prop ->
                 val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
-                val result = PlannerEngine.computeColumnCalculation(rows, prop, calc)
+                val result = calculations[prop.id]
                 var menuOpen by remember(prop.id, calc) { mutableStateOf(false) }
                 val options = if (prop.type == PropertyType.NUMBER) {
                     ColumnCalculation.entries
@@ -815,6 +823,7 @@ private fun GroupHeaderBar(
     collapsed: Boolean,
     visibleProps: List<DatabaseProperty>,
     activeView: SavedDatabaseView,
+    calculations: Map<String, CalculationResult>,
     onSetCalculation: (String, ColumnCalculation) -> Unit,
     onToggle: () -> Unit
 ) {
@@ -844,7 +853,7 @@ private fun GroupHeaderBar(
         // Compact inline summaries for Number columns when collapsed or in List view
         visibleProps.filter { it.type == PropertyType.NUMBER }.forEach { prop ->
             val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
-            val result = PlannerEngine.computeColumnCalculation(group.rows, prop, calc)
+            val result = calculations[prop.id]
             if (result != null) {
                 CalculationPill(
                     propName = prop.name,
@@ -1073,6 +1082,7 @@ private fun DatabaseBoardView(
     activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
+    groupCalculations: Map<String, Map<String, CalculationResult>>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     groupProperty: DatabaseProperty?,
@@ -1104,6 +1114,7 @@ private fun DatabaseBoardView(
                         Text("${group.rows.size}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                     val numberProps = visibleProps.filter { it.type == PropertyType.NUMBER }
+                    val calcs = groupCalculations[group.key].orEmpty()
                     if (numberProps.isNotEmpty()) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
@@ -1112,7 +1123,7 @@ private fun DatabaseBoardView(
                         ) {
                             numberProps.forEach { prop ->
                                 val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
-                                val result = PlannerEngine.computeColumnCalculation(group.rows, prop, calc)
+                                val result = calcs[prop.id]
                                 if (result != null) {
                                     CalculationPill(
                                         propName = prop.name,
@@ -1245,6 +1256,7 @@ private fun DatabaseListView(
     activeView: SavedDatabaseView,
     schema: DatabaseSchema,
     visibleProps: List<DatabaseProperty>,
+    groupCalculations: Map<String, Map<String, CalculationResult>>,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
     onRowClick: (RowModel) -> Unit,
@@ -1271,6 +1283,7 @@ private fun DatabaseListView(
                         collapsed = collapsed,
                         visibleProps = visibleProps,
                         activeView = activeView,
+                        calculations = groupCalculations[group.key].orEmpty(),
                         onSetCalculation = onSetCalculation
                     ) {
                         collapsedKeys = if (collapsed) collapsedKeys - group.key else collapsedKeys + group.key

@@ -24,7 +24,7 @@ import kotlinx.serialization.encodeToString
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "noteit_prefs")
 
 data class UserPreferences(
-    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val themeMode: ThemeMode = ThemeMode.DARK,
     val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
     val motionPredictionEnabled: Boolean = true,
     val autoShapeSnapEnabled: Boolean = true,
@@ -44,7 +44,10 @@ data class UserPreferences(
     val penPresetsUpdatedAtMs: Long = 0L,
     val editorTabs: EditorTabsState = EditorTabsState(),
     val googleCalendarSyncEnabled: Boolean = false,
-    val calendarEventsLastSyncedAtMs: Long = 0L
+    val calendarEventsLastSyncedAtMs: Long = 0L,
+    val syncedBlocksLastSyncedAtMs: Long = 0L,
+    val penPresetsLastSyncedAtMs: Long = 0L,
+    val legacyDriveMigrationDone: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -70,6 +73,9 @@ class UserPreferencesRepository(private val context: Context) {
         val EDITOR_TABS_JSON = stringPreferencesKey("editor_tabs_json")
         val GOOGLE_CALENDAR_SYNC = booleanPreferencesKey("google_calendar_sync_enabled")
         val CALENDAR_EVENTS_LAST_SYNCED_AT = longPreferencesKey("calendar_events_last_synced_at")
+        val SYNCED_BLOCKS_LAST_SYNCED_AT = longPreferencesKey("synced_blocks_last_synced_at")
+        val PEN_PRESETS_LAST_SYNCED_AT = longPreferencesKey("pen_presets_last_synced_at")
+        val LEGACY_DRIVE_MIGRATION_DONE = booleanPreferencesKey("legacy_drive_migration_done")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
@@ -80,7 +86,7 @@ class UserPreferencesRepository(private val context: Context) {
             runCatching { PageContentSerializer.json.decodeFromString<EditorTabsState>(raw) }.getOrNull()
         } ?: EditorTabsState()
         UserPreferences(
-            themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
+            themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.DARK),
             palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
             motionPredictionEnabled = p[Keys.MOTION_PREDICTION] ?: true,
             autoShapeSnapEnabled = p[Keys.AUTO_SHAPE_SNAP] ?: true,
@@ -100,7 +106,10 @@ class UserPreferencesRepository(private val context: Context) {
             penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
             editorTabs = editorTabs,
             googleCalendarSyncEnabled = p[Keys.GOOGLE_CALENDAR_SYNC] ?: false,
-            calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L
+            calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L,
+            syncedBlocksLastSyncedAtMs = p[Keys.SYNCED_BLOCKS_LAST_SYNCED_AT] ?: 0L,
+            penPresetsLastSyncedAtMs = p[Keys.PEN_PRESETS_LAST_SYNCED_AT] ?: 0L,
+            legacyDriveMigrationDone = p[Keys.LEGACY_DRIVE_MIGRATION_DONE] ?: false
         )
     }
 
@@ -198,6 +207,18 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setCalendarEventsLastSyncedAt(timestampMs: Long) {
         context.dataStore.edit { it[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] = timestampMs }
+    }
+
+    suspend fun setSyncedBlocksLastSyncedAt(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.SYNCED_BLOCKS_LAST_SYNCED_AT] = timestampMs }
+    }
+
+    suspend fun setPenPresetsLastSyncedAt(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.PEN_PRESETS_LAST_SYNCED_AT] = timestampMs }
+    }
+
+    suspend fun setLegacyDriveMigrationDone(done: Boolean) {
+        context.dataStore.edit { it[Keys.LEGACY_DRIVE_MIGRATION_DONE] = done }
     }
 
     private inline fun <reified T : Enum<T>> parseEnum(value: String?, fallback: T): T {

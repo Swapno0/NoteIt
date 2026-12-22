@@ -14,6 +14,7 @@ import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.SelectionSet
+import com.noteit.app.ink.StrokeCanvasRenderer
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
 import com.noteit.app.model.AppClipboardItem
@@ -48,9 +49,23 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.security.MessageDigest
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicInteger
+
+internal fun computeContentFingerprint(raw: String): String {
+    if (raw.isEmpty()) return "0:"
+    val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+    val sb = StringBuilder(digest.size * 2 + 12)
+    sb.append(raw.length).append(':')
+    for (b in digest) {
+        val v = b.toInt() and 0xFF
+        sb.append("0123456789abcdef"[v ushr 4])
+        sb.append("0123456789abcdef"[v and 0x0F])
+    }
+    return sb.toString()
+}
 
 data class EditorUiState(
     val notebook: NotebookEntity? = null,
@@ -112,7 +127,7 @@ class EditorViewModel(
         }
     }
     private var latestSyncedBlocks: Map<String, SyncedBlockPayload> = emptyMap()
-    private val lastSavedJsonByPage = LruCache<String, String>(MAX_SAVED_JSON_ENTRIES)
+    private val lastSavedFingerprintByPage = LruCache<String, String>(MAX_SAVED_JSON_ENTRIES)
     private var saveJob: Job? = null
     private var versionCounter = 1L
 
@@ -188,7 +203,8 @@ class EditorViewModel(
                 pages.forEachIndexed { index, page ->
                     val before = cur.pages.getOrNull(index)
                     if (before?.id == page.id && before.contentJson != page.contentJson &&
-                        page.id !in dirtyPageIds && page.contentJson != lastSavedJsonByPage.get(page.id)
+                        page.id !in dirtyPageIds &&
+                        computeContentFingerprint(page.contentJson) != lastSavedFingerprintByPage.get(page.id)
                     ) {
                         pageContentCache.remove(page.id)
                     }
@@ -196,9 +212,10 @@ class EditorViewModel(
                 val safeIdx = cur.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 val page = pages.getOrNull(safeIdx)
                 val isNewPage = page?.id != cur.pages.getOrNull(cur.currentPageIndex)?.id
+                val pageFingerprint = page?.let { computeContentFingerprint(it.contentJson) }
 
                 val needsDecode = page != null &&
-                    (isNewPage || (saveJob?.isActive != true && page.contentJson != lastSavedJsonByPage.get(page.id)))
+                    (isNewPage || (saveJob?.isActive != true && pageFingerprint != lastSavedFingerprintByPage.get(page.id)))
                 val baseContent = if (page == null) {
                     PageContent()
                 } else if (needsDecode) {
@@ -206,7 +223,9 @@ class EditorViewModel(
                     val decoded = withContext(Dispatchers.Default) {
                         PageContentSerializer.decode(page.contentJson)
                     }
-                    lastSavedJsonByPage.put(page.id, page.contentJson)
+                    if (pageFingerprint != null) {
+                        lastSavedFingerprintByPage.put(page.id, pageFingerprint)
+                    }
                     if (page.strokeCount != decoded.strokes.size) {
                         launch(Dispatchers.IO) {
                             repo.updatePageStrokeCount(page.id, decoded.strokes.size)
@@ -221,8 +240,11 @@ class EditorViewModel(
                 val contentChanged = isNewPage || mergedContent != cur.currentContent
                 if (page != null && contentChanged) {
                     pageContentCache.put(page.id, mergedContent)
+                    if (mergedContent.images.isNotEmpty()) {
+                        StrokeCanvasRenderer.preloadImages(imageDir, mergedContent.images)
+                    }
                     // Pre-warm native Jetpack Ink stroke meshes off the Main Thread before the first onDraw()
-                    val isDark = _state.value.notebook?.pdfFileName == null &&
+                    val isDark = page.pdfPageIndex == null &&
                         PaperColorPalette.isDarkPaper(page.paperColorHex)
                     if (mergedContent.strokes.isNotEmpty()) {
                         withContext(Dispatchers.Default) {
@@ -283,14 +305,17 @@ class EditorViewModel(
             return
         }
         if (!inFlightDecodes.add(page.id)) return
-        val isDark = _state.value.notebook?.pdfFileName == null &&
+        val isDark = page.pdfPageIndex == null &&
             PaperColorPalette.isDarkPaper(page.paperColorHex)
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 val decoded = PageContentSerializer.decode(page.contentJson)
                 if (page.id !in dirtyPageIds) {
                     pageContentCache.put(page.id, decoded)
-                    lastSavedJsonByPage.put(page.id, page.contentJson)
+                    lastSavedFingerprintByPage.put(page.id, computeContentFingerprint(page.contentJson))
+                }
+                if (decoded.images.isNotEmpty()) {
+                    StrokeCanvasRenderer.preloadImages(imageDir, decoded.images)
                 }
                 if (page.strokeCount != decoded.strokes.size) {
                     runCatching { repo.updatePageStrokeCount(page.id, decoded.strokes.size) }
@@ -396,12 +421,36 @@ class EditorViewModel(
     fun addPage(template: PaperTemplate? = null, paperColorHex: String? = null) {
         viewModelScope.launch {
             flushSaveSuspending()
+            val prefs = prefsRepo.current()
             val curIdx = _state.value.currentPageIndex
-            val created = repo.addPage(notebookId, afterIndex = curIdx, template = template, paperColorHex = paperColorHex)
+            val created = repo.addPage(
+                notebookId = notebookId,
+                afterIndex = curIdx,
+                template = template ?: prefs.defaultTemplate,
+                paperColorHex = paperColorHex ?: prefs.defaultPaperColorHex
+            )
             container.driveSyncManager.markEditedInEditor()
             openInsertedPage(created, PageContent())
             _state.value = _state.value.copy(
                 statusMessage = "Added page ${created.pageIndex + 1}"
+            )
+        }
+    }
+
+    fun insertPdfAfterCurrentPage(uri: Uri) {
+        viewModelScope.launch {
+            _state.value = _state.value.copy(statusMessage = "Importing PDF…")
+            flushSaveSuspending()
+            val curIdx = _state.value.currentPageIndex
+            val inserted = container.pdfImportManager.insertPdfIntoNotebook(notebookId, uri, curIdx)
+            if (inserted.isEmpty()) {
+                _state.value = _state.value.copy(statusMessage = "Could not import PDF")
+                return@launch
+            }
+            container.driveSyncManager.markEditedInEditor()
+            openInsertedPage(inserted.first(), PageContent())
+            _state.value = _state.value.copy(
+                statusMessage = "Inserted ${inserted.size} PDF page${if (inserted.size == 1) "" else "s"}"
             )
         }
     }
@@ -412,7 +461,10 @@ class EditorViewModel(
             val copy = repo.duplicatePage(notebookId, pageId)
             if (copy != null) {
                 container.driveSyncManager.markEditedInEditor()
-                openInsertedPage(copy, PageContentSerializer.decode(copy.contentJson))
+                val decoded = withContext(Dispatchers.Default) {
+                    PageContentSerializer.decode(copy.contentJson)
+                }
+                openInsertedPage(copy, decoded)
                 _state.value = _state.value.copy(
                     statusMessage = "Page duplicated"
                 )
@@ -1067,36 +1119,60 @@ class EditorViewModel(
         val sourcePage = pages.getOrNull(sourceIndex) ?: return
         val targetPage = pages.getOrNull(targetIndex) ?: return
 
-        val sourceBefore = pageContent(sourcePage)
-        val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
-        if (extracted.isEmpty) return
+        viewModelScope.launch {
+            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
+                pageContentCache.put(sourcePage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
+            if (extracted.isEmpty) return@launch
 
-        val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
-        val targetBefore = pageContent(targetPage)
-        val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
+            val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
+            val targetBefore = pageContentCache.get(targetPage.id)?.let {
+                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+            } ?: withContext(Dispatchers.Default) {
+                val decoded = PageContentSerializer.decode(targetPage.contentJson)
+                pageContentCache.put(targetPage.id, decoded)
+                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+            }
+            val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
 
-        undoManager(sourcePage.id).record(sourceBefore)
-        undoManager(targetPage.id).record(targetBefore)
-        pageContentCache.put(sourcePage.id, sourceAfter)
-        pageContentCache.put(targetPage.id, targetAfter)
-        dirtyPageIds.remove(sourcePage.id)
-        dirtyPageIds.remove(targetPage.id)
+            undoManager(sourcePage.id).record(sourceBefore)
+            undoManager(targetPage.id).record(targetBefore)
+            pageContentCache.put(sourcePage.id, sourceAfter)
+            pageContentCache.put(targetPage.id, targetAfter)
+            dirtyPageIds.remove(sourcePage.id)
+            dirtyPageIds.remove(targetPage.id)
 
-        repo.savePageContentDetached(notebookId, sourcePage.id, sourceAfter)
-        repo.savePageContentDetached(notebookId, targetPage.id, targetAfter)
-        container.driveSyncManager.markEditedInEditor()
+            repo.savePageContentDetached(
+                notebookId,
+                sourcePage.id,
+                sourceAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(sourcePage.id, computeContentFingerprint(stored)) }
+            )
+            repo.savePageContentDetached(
+                notebookId,
+                targetPage.id,
+                targetAfter,
+                onStored = { stored -> lastSavedFingerprintByPage.put(targetPage.id, computeContentFingerprint(stored)) }
+            )
+            container.driveSyncManager.markEditedInEditor()
 
-        val targetUm = undoManager(targetPage.id)
-        _state.value = _state.value.copy(
-            currentPageIndex = targetIndex,
-            currentContent = targetAfter,
-            contentVersion = ++versionCounter,
-            activeSelection = newSel,
-            selectedBlockId = null,
-            canUndo = targetUm.canUndo,
-            canRedo = targetUm.canRedo,
-            statusMessage = "Moved ${selection.totalCount} item(s) to page ${targetIndex + 1}"
-        )
+            val targetUm = undoManager(targetPage.id)
+            _state.value = _state.value.copy(
+                currentPageIndex = targetIndex,
+                currentContent = targetAfter,
+                contentVersion = ++versionCounter,
+                activeSelection = newSel,
+                selectedBlockId = null,
+                canUndo = targetUm.canUndo,
+                canRedo = targetUm.canRedo,
+                statusMessage = "Moved ${selection.totalCount} item(s) to page ${targetIndex + 1}"
+            )
+        }
     }
 
     fun deleteSelection() {
@@ -1276,11 +1352,14 @@ class EditorViewModel(
 
     fun createAndOpenPopupStudyNote() {
         viewModelScope.launch {
+            val prefs = prefsRepo.current()
             val parentTitle = _state.value.notebook?.title ?: "Note"
             val created = repo.createNotebook(
                 title = "$parentTitle — Study Note",
                 folderId = _state.value.notebook?.folderId,
                 coverColorHex = "#0EA5E9",
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex,
                 initialPageCount = 2
             )
             openSecondaryNote(created.id, splitMode = false)
@@ -1342,7 +1421,7 @@ class EditorViewModel(
                 PageContentSerializer.encode(content)
             }
             val stored = repo.savePageContentEncoded(notebookId, pageId, encoded, content.strokes.size)
-            lastSavedJsonByPage.put(pageId, stored)
+            lastSavedFingerprintByPage.put(pageId, computeContentFingerprint(stored))
             dirtyPageIds.remove(pageId)
         }
     }
@@ -1360,7 +1439,7 @@ class EditorViewModel(
                 PageContentSerializer.encode(content)
             }
             val stored = repo.savePageContentEncoded(notebookId, pageId, encoded, content.strokes.size)
-            lastSavedJsonByPage.put(pageId, stored)
+            lastSavedFingerprintByPage.put(pageId, computeContentFingerprint(stored))
         }
     }
 
@@ -1376,11 +1455,17 @@ class EditorViewModel(
         if (toSave.isEmpty()) return false
         val remaining = AtomicInteger(toSave.size)
         toSave.forEach { (id, content) ->
-            repo.savePageContentDetached(notebookId, id, content) {
-                if (remaining.decrementAndGet() == 0) {
-                    onLastComplete?.invoke()
+            repo.savePageContentDetached(
+                notebookId = notebookId,
+                pageId = id,
+                content = content,
+                onStored = { stored -> lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored)) },
+                onComplete = {
+                    if (remaining.decrementAndGet() == 0) {
+                        onLastComplete?.invoke()
+                    }
                 }
-            }
+            )
         }
         return true
     }
@@ -1399,7 +1484,11 @@ class EditorViewModel(
 
     override fun onCleared() {
         saveJob?.cancel()
-        _state.value.notebook?.pdfFileName?.let { container.pdfPageCache.evictNotebook(it) }
+        val pdfNames = buildSet {
+            _state.value.notebook?.pdfFileName?.let { add(it) }
+            _state.value.pages.forEach { p -> p.pdfFileName?.let { add(it) } }
+        }
+        pdfNames.forEach { container.pdfPageCache.evictNotebook(it) }
         val dispatched = flushAllDirtyPagesDetached {
             container.driveSyncManager.requestSyncAfterEditorExit()
         }

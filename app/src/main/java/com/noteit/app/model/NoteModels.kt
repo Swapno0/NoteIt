@@ -144,9 +144,9 @@ enum class SyncStatus {
 
 @Serializable
 enum class ThemeMode(val displayName: String) {
-    SYSTEM("System"),
     LIGHT("Light"),
     DARK("Dark"),
+    NARUTO("Naruto"),
     AURORA("Aurora"),
     INKWELL("Inkwell"),
     CIRCUIT("Circuit")
@@ -480,6 +480,7 @@ data class PageExportBundle(
     val template: String,
     val paperColorHex: String,
     val pdfPageIndex: Int?,
+    val pdfFileName: String? = null,
     val content: PageContent,
     val updatedAt: Long
 )

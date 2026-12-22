@@ -171,6 +171,9 @@ interface PageDao {
     @Query("UPDATE pages SET pageIndex = pageIndex + 1 WHERE notebookId = :notebookId AND pageIndex >= :fromIndex")
     suspend fun shiftPageIndicesUp(notebookId: String, fromIndex: Int)
 
+    @Query("UPDATE pages SET pageIndex = pageIndex + :delta WHERE notebookId = :notebookId AND pageIndex >= :fromIndex")
+    suspend fun shiftPageIndicesUpBy(notebookId: String, fromIndex: Int, delta: Int)
+
     @Query("UPDATE pages SET pageIndex = pageIndex - 1 WHERE notebookId = :notebookId AND pageIndex > :afterIndex")
     suspend fun shiftPageIndicesDown(notebookId: String, afterIndex: Int)
 
@@ -309,6 +312,9 @@ interface DatabaseRowDao {
 
     @Query("DELETE FROM database_rows WHERE id = :id")
     suspend fun hardDelete(id: String)
+
+    @Query("DELETE FROM database_rows WHERE databaseId = :databaseId")
+    suspend fun deleteByDatabaseId(databaseId: String)
 }
 
 @Dao

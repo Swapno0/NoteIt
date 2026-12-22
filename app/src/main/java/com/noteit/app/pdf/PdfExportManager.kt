@@ -6,6 +6,7 @@ import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
+import com.noteit.app.data.local.effectivePdfFileName
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.ink.PageTemplateRenderer
 import com.noteit.app.ink.StrokeCanvasRenderer
@@ -30,7 +31,6 @@ class PdfExportManager(
     ): Boolean = withContext(Dispatchers.IO) {
         val doc = PdfDocument()
         try {
-            val pdfFile = notebook.pdfFileName?.let { repository.pdfFile(it) }?.takeIf { it.exists() }
             pages.sortedBy { it.pageIndex }.forEachIndexed { idx, page ->
                 // Standard PDF points at 72dpi scaled down from logical 1200w canvas for clean print size
                 val pdfW = (page.widthPt * 0.5f).toInt().coerceAtLeast(300)
@@ -41,6 +41,8 @@ class PdfExportManager(
                 canvas.save()
                 canvas.scale(pdfW / page.widthPt, pdfH / page.heightPt)
 
+                val pagePdfName = page.effectivePdfFileName(notebook.pdfFileName)
+                val pdfFile = pagePdfName?.let { repository.pdfFile(it) }?.takeIf { it.exists() }
                 val pdfIdx = page.pdfPageIndex
                 val bgBitmap = if (pdfFile != null && pdfIdx != null) {
                     pdfPageCache.renderPage(pdfFile, pdfIdx, targetWidthPx = 1500)

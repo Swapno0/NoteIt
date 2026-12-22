@@ -2,7 +2,10 @@ package com.noteit.app.data.repository
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.net.Uri
+import android.media.ExifInterface
 import androidx.room.withTransaction
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NoteItDatabase
@@ -117,6 +120,7 @@ class NoteRepository(
             folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
         }
         folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
+        notifyChanged()
     }
 
     suspend fun createNotebook(
@@ -170,6 +174,9 @@ class NoteRepository(
             )
         }
         pageDao.upsertAll(pages)
+        if (!isDatabaseNotebook) {
+            notifyChanged()
+        }
         return notebook
     }
 
@@ -186,6 +193,20 @@ class NoteRepository(
                 targetName
             } else null
         } else null
+
+        val pagePdfMap = mutableMapOf<String, String>()
+        srcPages.mapNotNull { it.pdfFileName }.distinct().forEach { origName ->
+            if (origName == src.pdfFileName && newPdfName != null) {
+                pagePdfMap[origName] = newPdfName
+            } else {
+                val srcFile = File(pdfDir, origName)
+                if (srcFile.exists()) {
+                    val targetName = "${newId}_pdf_${UUID.randomUUID()}.pdf"
+                    srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
+                    pagePdfMap[origName] = targetName
+                }
+            }
+        }
 
         val copy = src.copy(
             id = newId,
@@ -206,11 +227,13 @@ class NoteRepository(
                 p.copy(
                     id = newPageId,
                     notebookId = newId,
+                    pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
                     contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
                     updatedAt = now
                 )
             }
         )
+        notifyChanged()
         return copy
     }
 
@@ -232,6 +255,20 @@ class NoteRepository(
             } else null
         } else null
 
+        val pagePdfMap = mutableMapOf<String, String>()
+        srcPages.mapNotNull { it.pdfFileName }.distinct().forEach { origName ->
+            if (origName == src.pdfFileName && newPdfName != null) {
+                pagePdfMap[origName] = newPdfName
+            } else {
+                val srcFile = File(pdfDir, origName)
+                if (srcFile.exists()) {
+                    val targetName = "${newId}_pdf_${UUID.randomUUID()}.pdf"
+                    srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
+                    pagePdfMap[origName] = targetName
+                }
+            }
+        }
+
         val copy = src.copy(
             id = newId,
             title = conflictTitle.trim().ifEmpty { "${src.title} (Conflict)" },
@@ -252,6 +289,7 @@ class NoteRepository(
                 p.copy(
                     id = newPageId,
                     notebookId = newId,
+                    pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
                     contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
                     updatedAt = now
                 )
@@ -323,18 +361,81 @@ class NoteRepository(
 
     suspend fun deletePermanently(id: String) {
         val nb = notebookDao.getById(id)
-        nb?.pdfFileName?.let { File(pdfDir, it).delete() }
+        val pdfsToDelete = mutableSetOf<String>()
+        nb?.pdfFileName?.let { pdfsToDelete.add(it) }
         nb?.thumbnailPath?.let { File(it).delete() }
+        val candidateImageNames = mutableSetOf<String>()
         runCatching {
-            pageDao.getPages(id).forEach { p -> PageContentStorage.deleteExternalFile(p.contentJson) }
+            pageDao.getPages(id).forEach { p ->
+                p.pdfFileName?.let { pdfsToDelete.add(it) }
+                runCatching {
+                    PageContentSerializer.decode(p.contentJson).images.forEach { img ->
+                        candidateImageNames.add(img.fileName)
+                    }
+                }
+                PageContentStorage.deleteExternalFile(p.contentJson)
+            }
         }
+        pdfsToDelete.forEach { runCatching { File(pdfDir, it).delete() } }
         pageDao.deleteByNotebookId(id)
         notebookDao.hardDelete(id)
+        if (candidateImageNames.isNotEmpty()) {
+            deleteUnreferencedImages(candidateImageNames)
+        }
     }
 
     suspend fun emptyTrash() {
-        val trashed = notebookDao.getAllIncludingDeleted().filter { it.isDeleted && !it.isDatabaseNotebook }
+        val trashed = notebookDao.getAllIncludingDeleted().filter {
+            it.isDeleted && (!it.isDatabaseNotebook || it.driveFileId == null)
+        }
         trashed.forEach { deletePermanently(it.id) }
+    }
+
+    private suspend fun deleteUnreferencedImages(candidates: Set<String>) = withContext(Dispatchers.IO) {
+        if (candidates.isEmpty()) return@withContext
+        val referenced = collectAllReferencedImageFileNames()
+        candidates.forEach { name ->
+            if (name !in referenced) {
+                runCatching { File(imageDir, name).delete() }
+            }
+        }
+    }
+
+    private fun collectAllReferencedImageFileNames(): Set<String> {
+        val referenced = HashSet<String>()
+        runCatching {
+            val sqlDb = db.openHelper.readableDatabase
+            sqlDb.query("SELECT contentJson FROM pages WHERE contentJson != '' AND contentJson != '{}'").use { cursor ->
+                while (cursor.moveToNext()) {
+                    val raw = cursor.getString(0) ?: continue
+                    runCatching {
+                        PageContentSerializer.decode(raw).images.forEach { img ->
+                            referenced.add(img.fileName)
+                        }
+                    }
+                }
+            }
+        }
+        return referenced
+    }
+
+    /**
+     * Deletes image files in [imageDir] not referenced by any page.
+     * Run only on app startup (before any Editor Undo/Clipboard stack exists) and skips files
+     * modified in the last 5 minutes as an extra safety guard.
+     */
+    suspend fun cleanupOrphanedImages(): Int = withContext(Dispatchers.IO) {
+        val files = imageDir.listFiles() ?: return@withContext 0
+        if (files.isEmpty()) return@withContext 0
+        val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
+        val referenced = collectAllReferencedImageFileNames()
+        var deleted = 0
+        for (file in files) {
+            if (file.isFile && file.lastModified() < cutoffMs && file.name !in referenced) {
+                if (file.delete()) deleted++
+            }
+        }
+        deleted
     }
 
     suspend fun touchOpened(notebookId: String) {
@@ -444,10 +545,12 @@ class NoteRepository(
         notebookId: String,
         pageId: String,
         content: PageContent,
+        onStored: ((String) -> Unit)? = null,
         onComplete: (() -> Unit)? = null
     ) {
         persistScope.launch {
-            savePageContent(notebookId, pageId, content)
+            val stored = savePageContent(notebookId, pageId, content)
+            onStored?.invoke(stored)
             onComplete?.invoke()
         }
     }
@@ -518,20 +621,28 @@ class NoteRepository(
 
     suspend fun deletePage(notebookId: String, pageId: String): Boolean {
         var deletedJson: String? = null
+        var orphanPdfToDelete: String? = null
         val deleted = db.withTransaction {
             val count = pageDao.countPages(notebookId)
             if (count <= 1) return@withTransaction false
             val target = pageDao.getById(pageId) ?: return@withTransaction false
             if (target.notebookId != notebookId) return@withTransaction false
+            val nbPdf = notebookDao.getById(notebookId)?.pdfFileName
             deletedJson = target.contentJson
             val now = System.currentTimeMillis()
             pageDao.deleteById(pageId)
             pageDao.shiftPageIndicesDown(notebookId, target.pageIndex)
             notebookDao.updatePageCountAndDirty(notebookId, count - 1, SyncStatus.DIRTY.name, now)
+            val targetPdf = target.pdfFileName
+            if (targetPdf != null && targetPdf != nbPdf) {
+                val stillUsed = pageDao.getPages(notebookId).any { it.pdfFileName == targetPdf }
+                if (!stillUsed) orphanPdfToDelete = targetPdf
+            }
             true
         }
         if (deleted) {
             deletedJson?.let { PageContentStorage.deleteExternalFile(it) }
+            orphanPdfToDelete?.let { runCatching { File(pdfDir, it).delete() } }
         }
         return deleted
     }
@@ -670,16 +781,92 @@ class NoteRepository(
         folderDao.getById("folder-getting-started")?.let { folderDao.hardDelete(it.id) }
     }
 
-    suspend fun importImageFromUri(uri: Uri): String? = withContext(Dispatchers.IO) {
+    suspend fun importImageFromUri(uri: Uri, maxDimensionPx: Int = 2560): String? = withContext(Dispatchers.IO) {
         runCatching {
-            val fileName = "img_${UUID.randomUUID()}.png"
-            val target = File(imageDir, fileName)
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
-                }
+                BitmapFactory.decodeStream(input, null, bounds)
             } ?: return@runCatching null
-            fileName
+
+            val srcW = bounds.outWidth
+            val srcH = bounds.outHeight
+            if (srcW <= 0 || srcH <= 0) return@runCatching null
+
+            val orientation = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    ExifInterface(input).getAttributeInt(
+                        ExifInterface.TAG_ORIENTATION,
+                        ExifInterface.ORIENTATION_NORMAL
+                    )
+                } ?: ExifInterface.ORIENTATION_NORMAL
+            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+            // Small, upright images can be copied verbatim without re-encoding.
+            if (maxOf(srcW, srcH) <= maxDimensionPx && orientation == ExifInterface.ORIENTATION_NORMAL) {
+                val fileName = "img_${UUID.randomUUID()}.png"
+                val target = File(imageDir, fileName)
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { output ->
+                        input.copyTo(output)
+                    }
+                } ?: return@runCatching null
+                return@runCatching fileName
+            }
+
+            var sampleSize = 1
+            val maxSrc = maxOf(srcW, srcH)
+            while ((maxSrc / sampleSize) > maxDimensionPx * 2) {
+                sampleSize *= 2
+            }
+
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
+            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, decodeOpts)
+            } ?: return@runCatching null
+
+            var working: Bitmap = rawBitmap
+            var finalBitmap: Bitmap = rawBitmap
+            try {
+                val matrix = Matrix()
+                when (orientation) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+                }
+                val longest = maxOf(working.width, working.height)
+                if (longest > maxDimensionPx) {
+                    val scale = maxDimensionPx.toFloat() / longest.toFloat()
+                    matrix.postScale(scale, scale)
+                }
+                if (!matrix.isIdentity) {
+                    finalBitmap = Bitmap.createBitmap(working, 0, 0, working.width, working.height, matrix, true)
+                }
+                val hasAlpha = finalBitmap.hasAlpha()
+                val ext = if (hasAlpha) "png" else "jpg"
+                val fileName = "img_${UUID.randomUUID()}.$ext"
+                val target = File(imageDir, fileName)
+                target.outputStream().use { out ->
+                    val ok = if (hasAlpha) {
+                        finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    } else {
+                        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                    }
+                    if (!ok) return@runCatching null
+                }
+                fileName
+            } finally {
+                if (finalBitmap !== rawBitmap && !finalBitmap.isRecycled) {
+                    finalBitmap.recycle()
+                }
+                if (!rawBitmap.isRecycled) {
+                    rawBitmap.recycle()
+                }
+            }
         }.getOrNull()
     }
 

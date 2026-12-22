@@ -16,21 +16,35 @@ import com.noteit.app.sync.GoogleDriveAuthManager
 import com.noteit.app.ui.editor.EditorTabsManager
 import com.noteit.app.update.AppUpdateManager
 import kotlinx.coroutines.flow.MutableStateFlow
+import java.time.LocalDate
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
 
     val clipboard: MutableStateFlow<AppClipboardItem?> = MutableStateFlow(null)
+    val todayEpochDay: MutableStateFlow<Long> = MutableStateFlow(LocalDate.now().toEpochDay())
+    val memoryTrimGeneration: MutableStateFlow<Int> = MutableStateFlow(0)
+
+    fun refreshTodayDate() {
+        val now = LocalDate.now().toEpochDay()
+        if (todayEpochDay.value != now) {
+            todayEpochDay.value = now
+        }
+    }
+
+    fun notifyMemoryTrimmed() {
+        memoryTrimGeneration.value = memoryTrimGeneration.value + 1
+    }
 
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
-    val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository) }
+    val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository, preferencesRepository) }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pdfImportManager: PdfImportManager by lazy {
-        PdfImportManager(appContext, database, noteRepository, pdfPageCache)
+        PdfImportManager(appContext, database, noteRepository, pdfPageCache, preferencesRepository)
     }
     val pdfExportManager: PdfExportManager by lazy {
         PdfExportManager(appContext, noteRepository, pdfPageCache)
