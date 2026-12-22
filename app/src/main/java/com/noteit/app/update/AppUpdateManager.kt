@@ -69,6 +69,78 @@ class AppUpdateManager(
         const val GITHUB_REPO = "NoteIt"
         const val RELEASES_PAGE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases"
         private const val LATEST_RELEASE_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+        private const val LATEST_WEB_RELEASE_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
+        private val APK_HREF_REGEX = Regex("""href="([^"]+\.apk)"""", RegexOption.IGNORE_CASE)
+
+        private fun expandedAssetsUrl(tag: String): String =
+            "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/expanded_assets/$tag"
+
+        internal fun parseTagFromReleaseUrl(url: String?): String? {
+            if (url.isNullOrBlank()) return null
+            val marker = "/releases/tag/"
+            val idx = url.indexOf(marker)
+            if (idx < 0) return null
+            val raw = url.substring(idx + marker.length)
+                .substringBefore('?')
+                .substringBefore('#')
+                .trimEnd('/')
+                .trim()
+            return raw.takeIf { it.isNotEmpty() }
+        }
+
+        internal fun parseApkDownloadUrlFromExpandedAssets(
+            html: String,
+            baseHost: String = "https://github.com"
+        ): String? {
+            val hrefs = APK_HREF_REGEX.findAll(html)
+                .map { it.groupValues[1].trim() }
+                .filter { it.isNotEmpty() }
+                .toList()
+            if (hrefs.isEmpty()) return null
+            val preferred = hrefs.firstOrNull { it.endsWith("/app-debug.apk", ignoreCase = true) }
+                ?: hrefs.first()
+            return if (preferred.startsWith("/")) "${baseHost.trimEnd('/')}$preferred" else preferred
+        }
+    }
+
+    private fun fetchLatestReleaseViaWebFallback(): AvailableRelease? {
+        return runCatching {
+            val noRedirectClient = httpClient.newBuilder()
+                .followRedirects(false)
+                .followSslRedirects(false)
+                .build()
+            val headReq = Request.Builder()
+                .url(LATEST_WEB_RELEASE_URL)
+                .header("User-Agent", "NoteIt-Android/${BuildConfig.VERSION_NAME}")
+                .head()
+                .build()
+            val tag = noRedirectClient.newCall(headReq).execute().use { res ->
+                parseTagFromReleaseUrl(res.header("Location"))
+                    ?: parseTagFromReleaseUrl(res.request.url.toString())
+            } ?: return@runCatching null
+
+            val assetsReq = Request.Builder()
+                .url(expandedAssetsUrl(tag))
+                .header("User-Agent", "NoteIt-Android/${BuildConfig.VERSION_NAME}")
+                .get()
+                .build()
+            val apkUrl = runCatching {
+                httpClient.newCall(assetsReq).execute().use { res ->
+                    if (!res.isSuccessful) null
+                    else parseApkDownloadUrlFromExpandedAssets(res.body?.string().orEmpty())
+                }
+            }.getOrNull()
+                ?: "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/download/$tag/NoteIt-$tag.apk"
+
+            AvailableRelease(
+                versionTag = tag,
+                title = "NoteIt $tag",
+                releaseNotes = "",
+                htmlUrl = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO/releases/tag/$tag",
+                apkDownloadUrl = apkUrl,
+                apkSizeBytes = 0L
+            )
+        }.getOrNull()
     }
 
     suspend fun checkForUpdates(silentIfNoRelease: Boolean = false) = withContext(Dispatchers.IO) {
@@ -97,8 +169,23 @@ class AppUpdateManager(
                     return@withContext
                 }
                 if (!res.isSuccessful) {
+                    val fallback = fetchLatestReleaseViaWebFallback()
+                    if (fallback != null) {
+                        val isNewer = AppVersionComparator.isNewer(fallback.versionTag, BuildConfig.VERSION_NAME)
+                        _state.value = when {
+                            isNewer -> UpdateCheckState.UpdateAvailable(fallback)
+                            silentIfNoRelease -> UpdateCheckState.Idle
+                            else -> UpdateCheckState.UpToDate(BuildConfig.VERSION_NAME, fallback.versionTag)
+                        }
+                        return@withContext
+                    }
                     if (!silentIfNoRelease) {
-                        _state.value = UpdateCheckState.Error("Could not check GitHub Releases (HTTP ${res.code}).")
+                        val msg = if (res.code == 403 || res.code == 429) {
+                            "Could not check GitHub Releases (HTTP ${res.code}). GitHub API rate limit reached — try again shortly or open Releases in browser."
+                        } else {
+                            "Could not check GitHub Releases (HTTP ${res.code})."
+                        }
+                        _state.value = UpdateCheckState.Error(msg)
                     }
                     return@withContext
                 }

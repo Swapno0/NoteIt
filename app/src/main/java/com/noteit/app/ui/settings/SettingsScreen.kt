@@ -75,6 +75,7 @@ import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.theme.DriveBlue
 import com.noteit.app.ui.theme.SuccessGreen
+import com.noteit.app.update.AppUpdateManager
 import com.noteit.app.update.UpdateCheckState
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -491,6 +492,15 @@ fun SettingsScreen(
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
+                        TextButton(onClick = {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Intent.ACTION_VIEW, Uri.parse(AppUpdateManager.RELEASES_PAGE_URL))
+                                )
+                            }
+                        }) {
+                            Text("Open Releases on GitHub")
+                        }
                     }
                 }
 

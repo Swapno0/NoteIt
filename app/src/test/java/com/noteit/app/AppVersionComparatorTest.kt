@@ -1,8 +1,10 @@
 package com.noteit.app
 
+import com.noteit.app.update.AppUpdateManager
 import com.noteit.app.update.AppVersionComparator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -35,5 +37,43 @@ class AppVersionComparatorTest {
     fun toleratesDotAfterVersionPrefix() {
         assertEquals("1.0.3", AppVersionComparator.normalize("v.1.0.3"))
         assertTrue(AppVersionComparator.isNewer("v.1.0.4", "1.0.3"))
+    }
+
+    @Test
+    fun parsesTagFromGitHubReleaseRedirectUrl() {
+        assertEquals(
+            "v1.0.20",
+            AppUpdateManager.parseTagFromReleaseUrl("https://github.com/Swapno0/NoteIt/releases/tag/v1.0.20")
+        )
+        assertEquals(
+            "v1.0.20",
+            AppUpdateManager.parseTagFromReleaseUrl("https://github.com/Swapno0/NoteIt/releases/tag/v1.0.20/?ref=latest")
+        )
+        assertNull(AppUpdateManager.parseTagFromReleaseUrl("https://github.com/Swapno0/NoteIt/releases"))
+        assertNull(AppUpdateManager.parseTagFromReleaseUrl(null))
+    }
+
+    @Test
+    fun parsesApkUrlFromExpandedAssetsHtml() {
+        val singleAssetHtml = """
+            <ul>
+              <li><a href="/Swapno0/NoteIt/releases/download/v1.0.20/NoteIt-v1.0.20.apk">NoteIt-v1.0.20.apk</a></li>
+            </ul>
+        """.trimIndent()
+        assertEquals(
+            "https://github.com/Swapno0/NoteIt/releases/download/v1.0.20/NoteIt-v1.0.20.apk",
+            AppUpdateManager.parseApkDownloadUrlFromExpandedAssets(singleAssetHtml)
+        )
+
+        val multiAssetHtml = """
+            <a href="/Swapno0/NoteIt/releases/download/v1.0.20/other.apk">other</a>
+            <a href="/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk">debug</a>
+        """.trimIndent()
+        assertEquals(
+            "https://github.com/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk",
+            AppUpdateManager.parseApkDownloadUrlFromExpandedAssets(multiAssetHtml)
+        )
+
+        assertNull(AppUpdateManager.parseApkDownloadUrlFromExpandedAssets("<html>no apk</html>"))
     }
 }
