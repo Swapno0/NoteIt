@@ -185,10 +185,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var eraseJobInFlight = false
     private var eraseFinishPending = false
 
-    // S Pen hover cursor state (driven by onHoverEvent / AXIS_DISTANCE)
+    // S Pen hover cursor state (driven by onHoverEvent / AXIS_DISTANCE, rendered in screen coords)
     private var isStylusHovering = false
-    private var hoverPageX = 0f
-    private var hoverPageY = 0f
+    private var hoverScreenX = 0f
+    private var hoverScreenY = 0f
+    private var lastDrawnHoverX = Float.NaN
+    private var lastDrawnHoverY = Float.NaN
     private var hoverDistance = 0f
     private var hoverIsEraser = false
 
@@ -943,35 +945,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.drawCircle(ex, ey, toolConfig.eraserRadius, eraserCursorPaint)
         }
 
-        // Lightweight S Pen hover cursor ring (scales to active brush width / eraser radius and fades with AXIS_DISTANCE)
-        if (isStylusHovering && livePointerId == -1) {
-            val distanceAlpha = (1f - (hoverDistance / 20f)).coerceIn(0.32f, 1f)
-            val hoverRadius = if (hoverIsEraser) {
-                toolConfig.eraserRadius
-            } else {
-                max(2.5f / viewScale.coerceIn(0.6f, 4f), toolConfig.strokeWidth * 0.5f)
-            }
-            val outerStroke = 2.6f / viewScale.coerceIn(0.6f, 4f)
-            val innerStroke = 1.4f / viewScale.coerceIn(0.6f, 4f)
-            hoverOuterPaint.strokeWidth = outerStroke
-            hoverInnerPaint.strokeWidth = innerStroke
-            hoverOuterPaint.color = if (isDarkPaper) {
-                Color.argb((distanceAlpha * 120).toInt(), 0, 0, 0)
-            } else {
-                Color.argb((distanceAlpha * 185).toInt(), 255, 255, 255)
-            }
-            hoverInnerPaint.color = if (hoverIsEraser) {
-                Color.argb((distanceAlpha * 210).toInt(), 239, 68, 68)
-            } else if (toolConfig.toolType.isDrawingTool) {
-                val baseRgb = toolConfig.colorArgb.toInt() and 0x00FFFFFF
-                Color.argb((distanceAlpha * 220).toInt(), (baseRgb shr 16) and 0xFF, (baseRgb shr 8) and 0xFF, baseRgb and 0xFF)
-            } else {
-                Color.argb((distanceAlpha * 190).toInt(), 79, 70, 229)
-            }
-            canvas.drawCircle(hoverPageX, hoverPageY, hoverRadius, hoverOuterPaint)
-            canvas.drawCircle(hoverPageX, hoverPageY, hoverRadius, hoverInnerPaint)
-        }
-
         // Active Lasso polygon
         if (activeLassoPath.size >= 2) {
             val path = Path().apply {
@@ -1067,6 +1040,36 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         canvas.restore()
+
+        // Lightweight S Pen hover cursor ring in screen space (follows across all pages, fades with AXIS_DISTANCE)
+        if (isStylusHovering && livePointerId == -1) {
+            val density = resources.displayMetrics.density
+            val distanceAlpha = (1f - (hoverDistance / 20f)).coerceIn(0.32f, 1f)
+            val hoverRadiusPx = if (hoverIsEraser) {
+                max(4f * density, toolConfig.eraserRadius * totalScale)
+            } else {
+                max(3f * density, toolConfig.strokeWidth * 0.5f * totalScale)
+            }
+            hoverOuterPaint.strokeWidth = 2.2f * density
+            hoverInnerPaint.strokeWidth = 1.25f * density
+            hoverOuterPaint.color = if (isDarkPaper) {
+                Color.argb((distanceAlpha * 120).toInt(), 0, 0, 0)
+            } else {
+                Color.argb((distanceAlpha * 185).toInt(), 255, 255, 255)
+            }
+            hoverInnerPaint.color = if (hoverIsEraser) {
+                Color.argb((distanceAlpha * 210).toInt(), 239, 68, 68)
+            } else if (toolConfig.toolType.isDrawingTool) {
+                val baseRgb = toolConfig.colorArgb.toInt() and 0x00FFFFFF
+                Color.argb((distanceAlpha * 220).toInt(), (baseRgb shr 16) and 0xFF, (baseRgb shr 8) and 0xFF, baseRgb and 0xFF)
+            } else {
+                Color.argb((distanceAlpha * 190).toInt(), 79, 70, 229)
+            }
+            canvas.drawCircle(hoverScreenX, hoverScreenY, hoverRadiusPx, hoverOuterPaint)
+            canvas.drawCircle(hoverScreenX, hoverScreenY, hoverRadiusPx, hoverInnerPaint)
+            lastDrawnHoverX = hoverScreenX
+            lastDrawnHoverY = hoverScreenY
+        }
 
         if (overscroll > 4f) {
             val armed = overscroll >= pullAddThresholdPx
@@ -1164,34 +1167,50 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return -1
     }
 
+    private fun clearStylusHover() {
+        if (isStylusHovering) {
+            isStylusHovering = false
+            lastDrawnHoverX = Float.NaN
+            lastDrawnHoverY = Float.NaN
+            invalidate()
+        }
+    }
+
     override fun onHoverEvent(event: MotionEvent): Boolean {
         val tt = event.getToolType(0)
         if (tt != MotionEvent.TOOL_TYPE_STYLUS && tt != MotionEvent.TOOL_TYPE_ERASER) {
+            if (event.actionMasked == MotionEvent.ACTION_HOVER_EXIT) {
+                clearStylusHover()
+            }
             return super.onHoverEvent(event)
         }
         when (event.actionMasked) {
             MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
-                val (px, py) = screenToPage(event.x, event.y)
+                val sx = event.x
+                val sy = event.y
                 val nextIsEraser = tt == MotionEvent.TOOL_TYPE_ERASER ||
                     (event.buttonState and MotionEvent.BUTTON_STYLUS_PRIMARY) != 0 ||
                     toolConfig.toolType == ToolType.ERASER
-                val movedEnough = !isStylusHovering ||
-                    nextIsEraser != hoverIsEraser ||
-                    hypot(px - hoverPageX, py - hoverPageY) >= 2.0f
-                hoverPageX = px
-                hoverPageY = py
+                val wasHovering = isStylusHovering
+                val movedFromLastDraw = lastDrawnHoverX.isNaN() ||
+                    lastDrawnHoverY.isNaN() ||
+                    hypot(sx - lastDrawnHoverX, sy - lastDrawnHoverY) >= 0.75f
+                val toolChanged = nextIsEraser != hoverIsEraser
+                hoverScreenX = sx
+                hoverScreenY = sy
                 hoverDistance = event.getAxisValue(MotionEvent.AXIS_DISTANCE)
                     .takeIf { it.isFinite() }?.coerceAtLeast(0f) ?: 0f
                 hoverIsEraser = nextIsEraser
                 isStylusHovering = true
-                if (movedEnough) {
+                if (!wasHovering) {
                     invalidate()
+                } else if (toolChanged || movedFromLastDraw) {
+                    postInvalidateOnAnimation()
                 }
                 return true
             }
             MotionEvent.ACTION_HOVER_EXIT -> {
-                isStylusHovering = false
-                invalidate()
+                clearStylusHover()
                 return true
             }
         }
@@ -1217,7 +1236,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val stylusPointerId = event.getPointerId(stylusIndex)
 
             if (stylusAction == MotionEvent.ACTION_DOWN) {
-                isStylusHovering = false
+                clearStylusHover()
                 // Cancel any accidental palm/finger swipe or block drag when S-Pen touches down
                 isFingerSwipingPage = false
                 val onPage = focusAt(event.getX(stylusIndex), event.getY(stylusIndex))
@@ -1284,6 +1303,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             (isMouse && toolConfig.palmRejectionMode != PalmRejectionMode.STYLUS_ONLY)
         val navigate = !allowNonStylusDrawing || toolConfig.toolType == ToolType.HAND
         if (action == MotionEvent.ACTION_DOWN) {
+            clearStylusHover()
             val onPage = focusAt(event.x, event.y)
             if (!navigate && !onPage) return true
         }
@@ -1357,6 +1377,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun handleMultiTouch(event: MotionEvent) {
         if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !isMultiTouchGesture) {
+            clearStylusHover()
             cancelActiveStroke()
             panFlingScroller.forceFinished(true)
             velocityTracker?.recycle()
@@ -2428,7 +2449,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return a or (argb and 0x00FFFFFFL)
     }
 
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) {
+            clearStylusHover()
+        }
+    }
+
     override fun onDetachedFromWindow() {
+        clearStylusHover()
         snapHandler.removeCallbacks(snapRunnable)
         inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
         activeInkMeta.clear()
@@ -2466,6 +2495,10 @@ class HandwritingCanvasContainer(context: Context) : FrameLayout(context) {
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
         )
         canvasView.attachInProgressStrokesView(inProgressStrokesView)
+    }
+
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        return canvasView.onHoverEvent(event) || super.dispatchHoverEvent(event)
     }
 
     override fun onAttachedToWindow() {
