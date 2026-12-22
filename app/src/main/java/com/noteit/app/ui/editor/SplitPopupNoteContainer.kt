@@ -1,6 +1,7 @@
 package com.noteit.app.ui.editor
 
 import android.util.LruCache
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -27,7 +29,10 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.OpenInFull
@@ -38,9 +43,11 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -52,8 +59,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -63,11 +75,15 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
+import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
@@ -80,6 +96,7 @@ import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Collections
+import java.util.UUID
 import kotlin.math.roundToInt
 
 /**
@@ -103,11 +120,23 @@ fun SecondaryNotePane(
     onToggleMode: () -> Unit,
     onToggleMinimize: () -> Unit,
     onClose: () -> Unit,
+    workspaceWidthPx: Float = 0f,
+    workspaceHeightPx: Float = 0f,
+    isDropTargetHighlighted: Boolean = false,
+    clearCaptureToken: Int = 0,
+    onBoundsInWindowChanged: (Rect) -> Unit = {},
+    onCopyCapturedRegion: (CapturedRegion) -> Unit = {},
+    onSendCapturedToPrimary: (CapturedRegion) -> Unit = {},
+    onCaptureDragStart: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
+    onCaptureDragMove: (Float, Float) -> Unit = { _, _ -> },
+    onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
+    onCaptureDragCancel: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val repo = container.noteRepository
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
+    val clipboardItem by container.clipboard.collectAsState()
 
     var notebook by remember(notebookId) { mutableStateOf<NotebookEntity?>(null) }
     var pages by remember(notebookId) { mutableStateOf<List<PageEntity>>(emptyList()) }
@@ -125,6 +154,13 @@ fun SecondaryNotePane(
     val secondaryLastJson = remember(notebookId) { LruCache<String, String>(16) }
     val secondaryInFlight = remember(notebookId) { Collections.synchronizedSet(mutableSetOf<String>()) }
     var secondaryCacheVersion by remember(notebookId) { mutableLongStateOf(0L) }
+    var secondaryCapturedRegion by remember(notebookId) { mutableStateOf<CapturedRegion?>(null) }
+    var localClearCaptureToken by remember(notebookId) { mutableIntStateOf(0) }
+    val effectiveClearCaptureToken = clearCaptureToken + localClearCaptureToken
+
+    LaunchedEffect(clearCaptureToken) {
+        secondaryCapturedRegion = null
+    }
 
     var toolConfig by remember {
         mutableStateOf(
@@ -280,18 +316,41 @@ fun SecondaryNotePane(
         return
     }
 
-    val widthDp = with(density) { popupWidthPx.toDp() }.coerceIn(270.dp, 640.dp)
-    val heightDp = with(density) { popupHeightPx.toDp() }.coerceIn(310.dp, 780.dp)
+    val minWidthPx = with(density) { 260.dp.toPx() }
+    val maxWidthPx = if (workspaceWidthPx > 0f) (workspaceWidthPx * 0.92f).coerceAtLeast(minWidthPx) else with(density) { 960.dp.toPx() }
+    val minHeightPx = with(density) { 280.dp.toPx() }
+    val maxHeightPx = if (workspaceHeightPx > 0f) (workspaceHeightPx * 0.92f).coerceAtLeast(minHeightPx) else with(density) { 900.dp.toPx() }
+
+    val clampedWidthPx = popupWidthPx.coerceIn(minWidthPx, maxWidthPx)
+    val clampedHeightPx = popupHeightPx.coerceIn(minHeightPx, maxHeightPx)
+    val maxOffsetX = if (workspaceWidthPx > 0f) (workspaceWidthPx - clampedWidthPx).coerceAtLeast(0f) else Float.MAX_VALUE
+    val maxOffsetY = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedHeightPx).coerceAtLeast(0f) else Float.MAX_VALUE
+    val clampedOffsetX = if (workspaceWidthPx > 0f) offsetX.coerceIn(0f, maxOffsetX) else offsetX
+    val clampedOffsetY = if (workspaceHeightPx > 0f) offsetY.coerceIn(0f, maxOffsetY) else offsetY
+
+    val widthDp = with(density) { clampedWidthPx.toDp() }
+    val heightDp = with(density) { clampedHeightPx.toDp() }
 
     val containerMod = if (isSplitMode) {
         modifier
             .fillMaxSize()
-            .border(1.dp, MaterialTheme.colorScheme.outlineVariant)
+            .onGloballyPositioned { coords -> onBoundsInWindowChanged(coords.boundsInWindow()) }
+            .border(
+                width = if (isDropTargetHighlighted) 3.dp else 1.dp,
+                color = if (isDropTargetHighlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+            )
     } else {
         modifier
-            .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
+            .offset { IntOffset(clampedOffsetX.roundToInt(), clampedOffsetY.roundToInt()) }
             .width(widthDp)
             .height(heightDp)
+            .onGloballyPositioned { coords -> onBoundsInWindowChanged(coords.boundsInWindow()) }
+    }
+
+    val outlineBorder = when {
+        isSplitMode -> null
+        isDropTargetHighlighted -> androidx.compose.foundation.BorderStroke(3.dp, MaterialTheme.colorScheme.primary)
+        else -> androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
     }
 
     Surface(
@@ -299,28 +358,31 @@ fun SecondaryNotePane(
         shape = if (isSplitMode) RoundedCornerShape(0.dp) else MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface,
         shadowElevation = if (isSplitMode) 0.dp else 14.dp,
-        border = if (isSplitMode) null else androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+        border = outlineBorder
     ) {
-        Column(modifier = Modifier.fillMaxSize()) {
-            // Header bar (draggable in popup mode)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .then(
-                        if (!isSplitMode) {
-                            Modifier.pointerInput(Unit) {
-                                detectDragGestures { change, drag ->
-                                    change.consume()
-                                    offsetX += drag.x
-                                    offsetY += drag.y
+        Box(modifier = Modifier.fillMaxSize()) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                // Header bar (draggable in popup mode)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .then(
+                            if (!isSplitMode) {
+                                Modifier.pointerInput(workspaceWidthPx, workspaceHeightPx) {
+                                    detectDragGestures { change, drag ->
+                                        change.consume()
+                                        val curMaxX = if (workspaceWidthPx > 0f) (workspaceWidthPx - popupWidthPx.coerceIn(minWidthPx, maxWidthPx)).coerceAtLeast(0f) else Float.MAX_VALUE
+                                        val curMaxY = if (workspaceHeightPx > 0f) (workspaceHeightPx - popupHeightPx.coerceIn(minHeightPx, maxHeightPx)).coerceAtLeast(0f) else Float.MAX_VALUE
+                                        offsetX = if (workspaceWidthPx > 0f) (offsetX + drag.x).coerceIn(0f, curMaxX) else offsetX + drag.x
+                                        offsetY = if (workspaceHeightPx > 0f) (offsetY + drag.y).coerceIn(0f, curMaxY) else offsetY + drag.y
+                                    }
                                 }
-                            }
-                        } else Modifier
-                    )
-                    .padding(horizontal = 10.dp, vertical = 4.dp)
-            ) {
+                            } else Modifier
+                        )
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
                 Text(
                     notebook?.title ?: "Study Note",
                     style = MaterialTheme.typography.labelMedium,
@@ -359,6 +421,7 @@ fun SecondaryNotePane(
                     ToolType.FOUNTAIN to Icons.Default.Create,
                     ToolType.HIGHLIGHTER to Icons.Default.AutoFixHigh,
                     ToolType.ERASER to Icons.Default.CleaningServices,
+                    ToolType.CAPTURE to Icons.Default.Crop,
                     ToolType.BLOCK to Icons.Default.DashboardCustomize
                 )
                 miniTools.forEach { (t, icon) ->
@@ -396,6 +459,60 @@ fun SecondaryNotePane(
                         Icon(
                             Icons.Default.SyncAlt,
                             contentDescription = "Mirror block to primary pane",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+
+                if (clipboardItem != null) {
+                    IconButton(
+                        onClick = {
+                            val page = pages.getOrNull(pageIndex) ?: return@IconButton
+                            when (val clip = clipboardItem) {
+                                is AppClipboardItem.CapturedImage -> {
+                                    scope.launch {
+                                        val clonedName = repo.cloneImageFile(clip.fileName) ?: return@launch
+                                        val bounds = LassoGeometry.fitCapturedImageBounds(
+                                            srcWidthPt = clip.widthPt,
+                                            srcHeightPt = clip.heightPt,
+                                            pageWidthPt = page.widthPt,
+                                            pageHeightPt = page.heightPt
+                                        )
+                                        val img = CanvasImage(
+                                            id = UUID.randomUUID().toString(),
+                                            fileName = clonedName,
+                                            x = bounds.left,
+                                            y = bounds.top,
+                                            width = bounds.width,
+                                            height = bounds.height
+                                        )
+                                        val prev = currentContent
+                                        val updated = prev.copy(images = prev.images + img)
+                                        undoManager.record(prev)
+                                        canUndo = undoManager.canUndo
+                                        currentContent = updated
+                                        contentVersion++
+                                        saveAndPropagate(updated)
+                                    }
+                                }
+                                is AppClipboardItem.Selection -> {
+                                    val prev = currentContent
+                                    val (updated, _) = LassoGeometry.pasteClipboard(prev, clip.content)
+                                    undoManager.record(prev)
+                                    canUndo = undoManager.canUndo
+                                    currentContent = updated
+                                    contentVersion++
+                                    saveAndPropagate(updated)
+                                }
+                                null -> Unit
+                            }
+                        },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ContentPaste,
+                            contentDescription = "Paste copied item",
                             tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(16.dp)
                         )
@@ -554,36 +671,193 @@ fun SecondaryNotePane(
                             val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
                             switchPage(updated.indexOfFirst { it.id == added.id })
                         }
-                    }
+                    },
+                    clearCaptureToken = effectiveClearCaptureToken,
+                    onCapturedRegionChanged = { secondaryCapturedRegion = it },
+                    onCaptureDragStart = onCaptureDragStart,
+                    onCaptureDragMove = onCaptureDragMove,
+                    onCaptureDragEnd = onCaptureDragEnd,
+                    onCaptureDragCancel = onCaptureDragCancel
                 )
 
-                // Bottom-right resize grip in floating popup mode
-                if (!isSplitMode) {
-                    Box(
+                // Compact action pill when a region is captured inside the secondary pane
+                secondaryCapturedRegion?.let { cap ->
+                    Surface(
+                        shape = MaterialTheme.shapes.extraLarge,
+                        color = MaterialTheme.colorScheme.surface,
+                        shadowElevation = 6.dp,
                         modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .size(24.dp)
-                            .pointerInput(Unit) {
-                                detectDragGestures { change, drag ->
-                                    change.consume()
-                                    popupWidthPx = (popupWidthPx + drag.x).coerceIn(
-                                        with(density) { 270.dp.toPx() },
-                                        with(density) { 640.dp.toPx() }
-                                    )
-                                    popupHeightPx = (popupHeightPx + drag.y).coerceIn(
-                                        with(density) { 310.dp.toPx() },
-                                        with(density) { 780.dp.toPx() }
-                                    )
-                                }
-                            },
-                        contentAlignment = Alignment.Center
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(10.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.6f))
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    onCopyCapturedRegion(cap)
+                                    secondaryCapturedRegion = null
+                                    localClearCaptureToken++
+                                },
+                                modifier = Modifier.size(30.dp)
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy image", modifier = Modifier.size(16.dp))
+                            }
+                            TextButton(
+                                onClick = {
+                                    onSendCapturedToPrimary(cap)
+                                    secondaryCapturedRegion = null
+                                    localClearCaptureToken++
+                                }
+                            ) {
+                                Text("To Main", style = MaterialTheme.typography.labelSmall)
+                            }
+                            TextButton(
+                                onClick = {
+                                    val targetPage = pages.getOrNull(pageIndex) ?: return@TextButton
+                                    scope.launch {
+                                        val fileName = repo.saveBitmapAsImage(cap.bitmap) ?: return@launch
+                                        val bounds = LassoGeometry.fitCapturedImageBounds(
+                                            srcWidthPt = cap.widthPt,
+                                            srcHeightPt = cap.heightPt,
+                                            pageWidthPt = targetPage.widthPt,
+                                            pageHeightPt = targetPage.heightPt
+                                        )
+                                        val img = CanvasImage(
+                                            id = UUID.randomUUID().toString(),
+                                            fileName = fileName,
+                                            x = bounds.left,
+                                            y = bounds.top,
+                                            width = bounds.width,
+                                            height = bounds.height
+                                        )
+                                        val prev = currentContent
+                                        val updated = prev.copy(images = prev.images + img)
+                                        undoManager.record(prev)
+                                        canUndo = undoManager.canUndo
+                                        currentContent = updated
+                                        contentVersion++
+                                        saveAndPropagate(updated)
+                                    }
+                                    secondaryCapturedRegion = null
+                                    localClearCaptureToken++
+                                }
+                            ) {
+                                Text("Here", style = MaterialTheme.typography.labelSmall)
+                            }
+                            IconButton(
+                                onClick = {
+                                    secondaryCapturedRegion = null
+                                    localClearCaptureToken++
+                                },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(Icons.Default.Close, contentDescription = "Cancel capture", modifier = Modifier.size(15.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+            // Floating popup resize handles (edges + bottom corners)
+            if (!isSplitMode) {
+                val handleColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
+                // Right edge resize strip
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .padding(top = 44.dp, bottom = 36.dp)
+                        .width(12.dp)
+                        .fillMaxHeight()
+                        .pointerInput(minWidthPx, maxWidthPx, workspaceWidthPx) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                val limit = if (workspaceWidthPx > 0f) (workspaceWidthPx - clampedOffsetX).coerceAtLeast(minWidthPx) else maxWidthPx
+                                popupWidthPx = (popupWidthPx + drag.x).coerceIn(minWidthPx, minOf(maxWidthPx, limit))
+                            }
+                        }
+                )
+                // Left edge resize strip
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterStart)
+                        .padding(top = 44.dp, bottom = 36.dp)
+                        .width(12.dp)
+                        .fillMaxHeight()
+                        .pointerInput(minWidthPx, maxWidthPx, workspaceWidthPx) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                val proposedW = (popupWidthPx - drag.x).coerceIn(minWidthPx, maxWidthPx)
+                                val deltaW = popupWidthPx - proposedW
+                                val nextX = if (workspaceWidthPx > 0f) (offsetX + deltaW).coerceAtLeast(0f) else offsetX + deltaW
+                                val appliedDelta = nextX - offsetX
+                                offsetX = nextX
+                                popupWidthPx = (popupWidthPx - appliedDelta).coerceIn(minWidthPx, maxWidthPx)
+                            }
+                        }
+                )
+                // Bottom edge resize strip
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 36.dp)
+                        .height(12.dp)
+                        .fillMaxWidth()
+                        .pointerInput(minHeightPx, maxHeightPx, workspaceHeightPx) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                val limit = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limit))
+                            }
+                        }
+                )
+                // Bottom-left corner grip
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .size(36.dp)
+                        .pointerInput(minWidthPx, maxWidthPx, minHeightPx, maxHeightPx, workspaceWidthPx, workspaceHeightPx) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                val proposedW = (popupWidthPx - drag.x).coerceIn(minWidthPx, maxWidthPx)
+                                val deltaW = popupWidthPx - proposedW
+                                val nextX = if (workspaceWidthPx > 0f) (offsetX + deltaW).coerceAtLeast(0f) else offsetX + deltaW
+                                val appliedDelta = nextX - offsetX
+                                offsetX = nextX
+                                popupWidthPx = (popupWidthPx - appliedDelta).coerceIn(minWidthPx, maxWidthPx)
+                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limitH))
+                            }
+                        },
+                    contentAlignment = Alignment.BottomStart
+                ) {
+                    Canvas(modifier = Modifier.size(18.dp).padding(start = 4.dp, bottom = 4.dp)) {
+                        drawLine(handleColor, Offset(0f, size.height * 0.45f), Offset(size.width * 0.55f, size.height), strokeWidth = 3f, cap = StrokeCap.Round)
+                        drawLine(handleColor, Offset(0f, 0f), Offset(size.width, size.height), strokeWidth = 3f, cap = StrokeCap.Round)
+                    }
+                }
+                // Bottom-right corner grip
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .size(36.dp)
+                        .pointerInput(minWidthPx, maxWidthPx, minHeightPx, maxHeightPx, workspaceWidthPx, workspaceHeightPx) {
+                            detectDragGestures { change, drag ->
+                                change.consume()
+                                val limitW = if (workspaceWidthPx > 0f) (workspaceWidthPx - clampedOffsetX).coerceAtLeast(minWidthPx) else maxWidthPx
+                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                popupWidthPx = (popupWidthPx + drag.x).coerceIn(minWidthPx, minOf(maxWidthPx, limitW))
+                                popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limitH))
+                            }
+                        },
+                    contentAlignment = Alignment.BottomEnd
+                ) {
+                    Canvas(modifier = Modifier.size(18.dp).padding(end = 4.dp, bottom = 4.dp)) {
+                        drawLine(handleColor, Offset(size.width, size.height * 0.45f), Offset(size.width * 0.45f, size.height), strokeWidth = 3f, cap = StrokeCap.Round)
+                        drawLine(handleColor, Offset(size.width, 0f), Offset(0f, size.height), strokeWidth = 3f, cap = StrokeCap.Round)
                     }
                 }
             }

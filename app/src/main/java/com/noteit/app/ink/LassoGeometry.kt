@@ -47,6 +47,34 @@ object LassoGeometry {
     /**
      * Standard ray-casting point-in-polygon check.
      */
+    fun fitCapturedImageBounds(
+        srcWidthPt: Float,
+        srcHeightPt: Float,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+        centerNormX: Float = 0.5f,
+        centerNormY: Float = 0.42f
+    ): BoundingBox {
+        val safeSrcW = srcWidthPt.coerceAtLeast(24f)
+        val safeSrcH = srcHeightPt.coerceAtLeast(24f)
+        val maxW = (pageWidthPt * 0.75f).coerceAtLeast(40f)
+        val maxH = (pageHeightPt * 0.75f).coerceAtLeast(40f)
+        var scale = 1f
+        if (safeSrcW > maxW || safeSrcH > maxH) {
+            scale = min(maxW / safeSrcW, maxH / safeSrcH)
+        } else if (safeSrcW < 120f && safeSrcH < 120f) {
+            val targetMin = 120f
+            scale = min(max(targetMin / safeSrcW, targetMin / safeSrcH), min(maxW / safeSrcW, maxH / safeSrcH))
+        }
+        val w = (safeSrcW * scale).coerceAtMost(maxW)
+        val h = (safeSrcH * scale).coerceAtMost(maxH)
+        val cx = centerNormX.coerceIn(0.05f, 0.95f) * pageWidthPt
+        val cy = centerNormY.coerceIn(0.05f, 0.95f) * pageHeightPt
+        val left = (cx - w * 0.5f).coerceIn(24f, (pageWidthPt - w - 24f).coerceAtLeast(24f))
+        val top = (cy - h * 0.5f).coerceIn(24f, (pageHeightPt - h - 24f).coerceAtLeast(24f))
+        return BoundingBox(left, top, left + w, top + h)
+    }
+
     fun isPointInPolygon(x: Float, y: Float, polygon: List<Pair<Float, Float>>): Boolean {
         if (polygon.size < 3) return false
         var inside = false

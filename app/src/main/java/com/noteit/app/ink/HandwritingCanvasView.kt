@@ -89,6 +89,15 @@ data class PagePreviewData(
     val pdfBitmap: Bitmap? = null
 )
 
+data class CapturedRegion(
+    val bitmap: Bitmap,
+    val rectLeft: Float,
+    val rectTop: Float,
+    val widthPt: Float,
+    val heightPt: Float,
+    val sourcePageIndex: Int
+)
+
 private data class LaserPoint(val x: Float, val y: Float, val createdAtMs: Long)
 
 private data class ActiveInkMeta(
@@ -228,6 +237,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var blockGestureDownTarget: CanvasBlock? = null
     private var blockWasSelectedOnDown = false
     private var fingerControllingBlock = false
+
+    // Region Capture (crop-to-image) state
+    private var captureStart: Pair<Float, Float>? = null
+    private var captureEnd: Pair<Float, Float>? = null
+    private var capturedRegion: CapturedRegion? = null
+    private var isDraggingCapturedRegion = false
+    private var fingerDraggingCapturedRegion = false
+    private var lastClearCaptureToken = 0
+    private val viewLocationInWindow = IntArray(2)
 
     // Pure-vector GPU rendering layers — razor sharp at ANY zoom level (up to 500%+) and silky 120Hz:
     // - Chunked RenderNodes on API 29+ keep pen-up re-recording strictly O(<= STROKE_CHUNK_SIZE)
@@ -378,6 +396,28 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
     var onPullAddPage: ((template: PaperTemplate, paperColorHex: String) -> Unit)? = null
     var onMoveSelectionToPage: ((sourcePageIndex: Int, targetPageIndex: Int, selection: SelectionSet, dx: Float, dy: Float) -> Unit)? = null
+    var onCapturedRegionChanged: ((CapturedRegion?) -> Unit)? = null
+    var onCaptureDragStart: ((region: CapturedRegion, windowX: Float, windowY: Float) -> Unit)? = null
+    var onCaptureDragMove: ((windowX: Float, windowY: Float) -> Unit)? = null
+    var onCaptureDragEnd: ((region: CapturedRegion, windowX: Float, windowY: Float) -> Unit)? = null
+    var onCaptureDragCancel: (() -> Unit)? = null
+
+    private val captureScrimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(72, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val captureBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(14, 165, 233)
+        style = Paint.Style.STROKE
+        strokeWidth = 3f
+        pathEffect = DashPathEffect(floatArrayOf(12f, 8f), 0f)
+    }
+    private val captureBracketPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.rgb(14, 165, 233)
+        style = Paint.Style.STROKE
+        strokeWidth = 6f
+        strokeCap = Paint.Cap.ROUND
+    }
 
     private val pullAddBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -555,13 +595,45 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     fun setToolConfig(config: CanvasToolConfig) {
         val clearSel = config.toolType != ToolType.LASSO && toolConfig.toolType == ToolType.LASSO
+        val clearCap = config.toolType != ToolType.CAPTURE && toolConfig.toolType == ToolType.CAPTURE
         if (toolConfig.pageScrollDirection != config.pageScrollDirection) resetZoom()
         toolConfig = config
         if (clearSel && !activeSelection.isEmpty) {
             activeSelection = SelectionSet()
             onSelectionChanged?.invoke(activeSelection)
         }
+        if (clearCap && (capturedRegion != null || captureStart != null)) {
+            resetCaptureState()
+            onCapturedRegionChanged?.invoke(null)
+        }
         invalidate()
+    }
+
+    fun clearCapturedRegion(token: Int) {
+        if (token == lastClearCaptureToken) return
+        lastClearCaptureToken = token
+        if (capturedRegion != null || captureStart != null || isDraggingCapturedRegion) {
+            resetCaptureState()
+            onCapturedRegionChanged?.invoke(null)
+            invalidate()
+        }
+    }
+
+    private fun resetCaptureState() {
+        captureStart = null
+        captureEnd = null
+        capturedRegion = null
+        isDraggingCapturedRegion = false
+        fingerDraggingCapturedRegion = false
+    }
+
+    private fun isPointInCapturedRegion(px: Float, py: Float): Boolean {
+        val reg = capturedRegion ?: return false
+        val pad = 18f / viewScale.coerceIn(0.6f, 3f)
+        return px >= reg.rectLeft - pad &&
+            px <= reg.rectLeft + reg.widthPt + pad &&
+            py >= reg.rectTop - pad &&
+            py <= reg.rectTop + reg.heightPt + pad
     }
 
     fun setSelection(selection: SelectionSet) {
@@ -583,6 +655,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (jumped) {
             flushWetStrokesBeforeTransform()
             pendingFinishedStrokes.clear()
+            if (capturedRegion != null || captureStart != null) {
+                resetCaptureState()
+                onCapturedRegionChanged?.invoke(null)
+            }
         }
         currentPageIndex = index
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
@@ -1137,6 +1213,45 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.drawPath(path, lassoStrokePaint)
         }
 
+        // Active Region Capture crop overlay (outer scrim + dashed border + L-shaped corner brackets)
+        val capRect = when {
+            captureStart != null && captureEnd != null -> {
+                val s = captureStart!!
+                val e = captureEnd!!
+                RectF(min(s.first, e.first), min(s.second, e.second), max(s.first, e.first), max(s.second, e.second))
+            }
+            capturedRegion != null && !isDraggingCapturedRegion -> {
+                val r = capturedRegion!!
+                RectF(r.rectLeft, r.rectTop, r.rectLeft + r.widthPt, r.rectTop + r.heightPt)
+            }
+            else -> null
+        }
+        if (capRect != null && capRect.width() >= 2f && capRect.height() >= 2f) {
+            canvas.drawRect(0f, 0f, pageWidth, capRect.top, captureScrimPaint)
+            canvas.drawRect(0f, capRect.bottom, pageWidth, pageHeight, captureScrimPaint)
+            canvas.drawRect(0f, capRect.top, capRect.left, capRect.bottom, captureScrimPaint)
+            canvas.drawRect(capRect.right, capRect.top, pageWidth, capRect.bottom, captureScrimPaint)
+
+            val scaleNorm = viewScale.coerceIn(0.6f, 3.5f)
+            captureBorderPaint.strokeWidth = 2.6f / scaleNorm
+            captureBracketPaint.strokeWidth = 5.5f / scaleNorm
+            canvas.drawRect(capRect, captureBorderPaint)
+
+            val arm = min(28f / scaleNorm, min(capRect.width(), capRect.height()) * 0.35f)
+            // Top-left
+            canvas.drawLine(capRect.left, capRect.top, capRect.left + arm, capRect.top, captureBracketPaint)
+            canvas.drawLine(capRect.left, capRect.top, capRect.left, capRect.top + arm, captureBracketPaint)
+            // Top-right
+            canvas.drawLine(capRect.right, capRect.top, capRect.right - arm, capRect.top, captureBracketPaint)
+            canvas.drawLine(capRect.right, capRect.top, capRect.right, capRect.top + arm, captureBracketPaint)
+            // Bottom-left
+            canvas.drawLine(capRect.left, capRect.bottom, capRect.left + arm, capRect.bottom, captureBracketPaint)
+            canvas.drawLine(capRect.left, capRect.bottom, capRect.left, capRect.bottom - arm, captureBracketPaint)
+            // Bottom-right
+            canvas.drawLine(capRect.right, capRect.bottom, capRect.right - arm, capRect.bottom, captureBracketPaint)
+            canvas.drawLine(capRect.right, capRect.bottom, capRect.right, capRect.bottom - arm, captureBracketPaint)
+        }
+
         // Selection bounding box & scale handle (hidden here while GPU-dragging/scaling so it floats unclipped on top)
         if (!activeSelection.isEmpty && !isDraggingSelection && !isScalingSelection) {
             LassoGeometry.computeSelectionBounds(pageContent, activeSelection)?.let { box ->
@@ -1429,6 +1544,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     blockGestureDownTarget = null
                     pendingEraseSnapshot = null
                 }
+                if (fingerDraggingCapturedRegion) {
+                    fingerDraggingCapturedRegion = false
+                    if (isDraggingCapturedRegion) {
+                        isDraggingCapturedRegion = false
+                        parent?.requestDisallowInterceptTouchEvent(false)
+                        onCaptureDragCancel?.invoke()
+                    }
+                }
                 isMultiTouchGesture = false
                 livePointerId = stylusPointerId
                 val stylusToolType = event.getToolType(stylusIndex)
@@ -1492,12 +1615,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val (px, py) = screenToPage(event.x, event.y)
             if (action == MotionEvent.ACTION_DOWN) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
+                fingerDraggingCapturedRegion = !fingerControllingBlock && isPointInCapturedRegion(px, py)
             }
             if (fingerControllingBlock) {
                 // Allow moving, resizing, and tapping Notion blocks with finger even in STYLUS_ONLY mode!
                 handleBlockTool(action, px, py)
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
                     fingerControllingBlock = false
+                }
+                return true
+            }
+            if (fingerDraggingCapturedRegion) {
+                handleCaptureTool(event, 0, action, px, py)
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    fingerDraggingCapturedRegion = false
                 }
                 return true
             }
@@ -1549,6 +1680,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 handleInkTool(event, pointerIndex, action, px, py, effectiveTool)
             ToolType.ERASER -> handleEraserTool(event, pointerIndex, action, px, py)
             ToolType.LASSO -> handleLassoTool(action, px, py)
+            ToolType.CAPTURE -> handleCaptureTool(event, pointerIndex, action, px, py)
             ToolType.SHAPE -> handleShapeTool(action, px, py)
             ToolType.TEXT -> handleTextTool(action, px, py)
             ToolType.BLOCK -> handleBlockTool(action, px, py)
@@ -2447,6 +2579,130 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun handleCaptureTool(
+        event: MotionEvent,
+        pointerIndex: Int,
+        action: Int,
+        px: Float,
+        py: Float
+    ) {
+        when (action) {
+            MotionEvent.ACTION_DOWN -> {
+                val existing = capturedRegion
+                if (existing != null && isPointInCapturedRegion(px, py)) {
+                    isDraggingCapturedRegion = true
+                    parent?.requestDisallowInterceptTouchEvent(true)
+                    getLocationInWindow(viewLocationInWindow)
+                    val wx = viewLocationInWindow[0] + event.getX(pointerIndex)
+                    val wy = viewLocationInWindow[1] + event.getY(pointerIndex)
+                    onCaptureDragStart?.invoke(existing, wx, wy)
+                    invalidate()
+                    return
+                }
+                if (existing != null) {
+                    capturedRegion = null
+                    onCapturedRegionChanged?.invoke(null)
+                }
+                val cx = px.coerceIn(0f, pageWidth)
+                val cy = py.coerceIn(0f, pageHeight)
+                captureStart = cx to cy
+                captureEnd = cx to cy
+                invalidate()
+            }
+            MotionEvent.ACTION_MOVE -> {
+                if (isDraggingCapturedRegion) {
+                    getLocationInWindow(viewLocationInWindow)
+                    val wx = viewLocationInWindow[0] + event.getX(pointerIndex)
+                    val wy = viewLocationInWindow[1] + event.getY(pointerIndex)
+                    onCaptureDragMove?.invoke(wx, wy)
+                } else if (captureStart != null) {
+                    captureEnd = px.coerceIn(0f, pageWidth) to py.coerceIn(0f, pageHeight)
+                    invalidate()
+                }
+            }
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                if (isDraggingCapturedRegion) {
+                    val region = capturedRegion
+                    isDraggingCapturedRegion = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    if (action == MotionEvent.ACTION_CANCEL || region == null) {
+                        onCaptureDragCancel?.invoke()
+                    } else {
+                        getLocationInWindow(viewLocationInWindow)
+                        val wx = viewLocationInWindow[0] + event.getX(pointerIndex)
+                        val wy = viewLocationInWindow[1] + event.getY(pointerIndex)
+                        onCaptureDragEnd?.invoke(region, wx, wy)
+                    }
+                    invalidate()
+                    return
+                }
+                val s = captureStart
+                val e = captureEnd
+                captureStart = null
+                captureEnd = null
+                if (action != MotionEvent.ACTION_CANCEL && s != null && e != null) {
+                    val rect = RectF(
+                        min(s.first, e.first).coerceIn(0f, pageWidth),
+                        min(s.second, e.second).coerceIn(0f, pageHeight),
+                        max(s.first, e.first).coerceIn(0f, pageWidth),
+                        max(s.second, e.second).coerceIn(0f, pageHeight)
+                    )
+                    if (rect.width() >= 24f && rect.height() >= 24f) {
+                        val bmp = renderRegionToBitmap(rect)
+                        if (bmp != null) {
+                            capturedRegion = CapturedRegion(
+                                bitmap = bmp,
+                                rectLeft = rect.left,
+                                rectTop = rect.top,
+                                widthPt = rect.width(),
+                                heightPt = rect.height(),
+                                sourcePageIndex = currentPageIndex
+                            )
+                            onCapturedRegionChanged?.invoke(capturedRegion)
+                        }
+                    }
+                }
+                invalidate()
+            }
+        }
+    }
+
+    private fun renderRegionToBitmap(rect: RectF): Bitmap? {
+        val wPt = rect.width().coerceAtLeast(1f)
+        val hPt = rect.height().coerceAtLeast(1f)
+        val desiredScale = 2.0f
+        val maxSidePx = 1800f
+        val capScale = min(desiredScale, maxSidePx / max(wPt, hPt))
+        val outW = ceil(wPt * capScale).toInt().coerceIn(32, 1800)
+        val outH = ceil(hPt * capScale).toInt().coerceIn(32, 1800)
+        val sx = outW / wPt
+        val sy = outH / hPt
+        return runCatching {
+            val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bitmap)
+            canvas.save()
+            canvas.scale(sx, sy)
+            canvas.translate(-rect.left, -rect.top)
+            val pdf = pdfBackgroundBitmap
+            if (pdf != null && !pdf.isRecycled) {
+                canvas.drawColor(Color.WHITE)
+                canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
+            } else {
+                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
+            }
+            val isDarkPaper = pdf == null && PaperColorPalette.isDarkPaper(paperColorHex)
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = canvas,
+                content = pageContent,
+                imageDir = imageDir,
+                isDarkPaper = isDarkPaper,
+                useInkRenderer = false
+            )
+            canvas.restore()
+            bitmap
+        }.getOrNull()
+    }
+
     private fun handleShapeTool(action: Int, px: Float, py: Float) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -2722,6 +2978,12 @@ fun HandwritingCanvas(
     onReferenceLinkClicked: (notebookId: String, pageIndex: Int) -> Unit = { _, _ -> },
     onPullAddPage: (PaperTemplate, String) -> Unit = { _, _ -> },
     onMoveSelectionToPage: (Int, Int, SelectionSet, Float, Float) -> Unit = { _, _, _, _, _ -> },
+    clearCaptureToken: Int = 0,
+    onCapturedRegionChanged: (CapturedRegion?) -> Unit = {},
+    onCaptureDragStart: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
+    onCaptureDragMove: (Float, Float) -> Unit = { _, _ -> },
+    onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
+    onCaptureDragCancel: () -> Unit = {},
 ) {
     AndroidView(
         modifier = modifier,
@@ -2751,6 +3013,12 @@ fun HandwritingCanvas(
             view.onReferenceLinkClicked = onReferenceLinkClicked
             view.onPullAddPage = onPullAddPage
             view.onMoveSelectionToPage = onMoveSelectionToPage
+            view.onCapturedRegionChanged = onCapturedRegionChanged
+            view.onCaptureDragStart = onCaptureDragStart
+            view.onCaptureDragMove = onCaptureDragMove
+            view.onCaptureDragEnd = onCaptureDragEnd
+            view.onCaptureDragCancel = onCaptureDragCancel
+            view.clearCapturedRegion(clearCaptureToken)
             if (view.tag != resetZoomTrigger) {
                 view.tag = resetZoomTrigger
                 view.resetZoom()

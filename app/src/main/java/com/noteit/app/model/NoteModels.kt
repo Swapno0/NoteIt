@@ -14,6 +14,7 @@ enum class ToolType(val displayName: String) {
     HIGHLIGHTER("Highlighter"),
     ERASER("Eraser"),
     LASSO("Lasso"),
+    CAPTURE("Capture"),
     SHAPE("Shape"),
     TEXT("Text"),
     BLOCK("Blocks"),
@@ -85,6 +86,7 @@ data class ToolbarConfig(
             ToolType.HIGHLIGHTER,
             ToolType.ERASER,
             ToolType.LASSO,
+            ToolType.CAPTURE,
             ToolType.SHAPE,
             ToolType.TEXT,
             ToolType.BLOCK,
@@ -368,6 +370,15 @@ data class FoldersIndexPayload(
     val updatedAt: Long,
     val folders: List<FolderSyncRecord>
 )
+
+sealed interface AppClipboardItem {
+    data class Selection(val content: PageContent) : AppClipboardItem
+    data class CapturedImage(
+        val fileName: String,
+        val widthPt: Float,
+        val heightPt: Float
+    ) : AppClipboardItem
+}
 
 @Serializable
 data class PageContent(

@@ -4,9 +4,12 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -35,6 +38,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Edit
@@ -68,17 +72,28 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -89,6 +104,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
 import com.noteit.app.ink.PageTemplateRenderer
 import com.noteit.app.model.CanvasBlock
@@ -101,9 +117,20 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.ui.components.parseHexColor
+import kotlin.math.hypot
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 private data class TextEditRequest(val x: Float, val y: Float, val existing: CanvasTextBox?)
+
+private data class ActiveCaptureDrag(
+    val region: CapturedRegion,
+    val fromPrimary: Boolean,
+    val startWindowX: Float,
+    val startWindowY: Float,
+    val currentWindowX: Float,
+    val currentWindowY: Float
+)
 
 @Composable
 fun EditorScreen(
@@ -143,6 +170,53 @@ fun EditorScreen(
     // Floating toolbar drag offset
     var floatingToolbarX by remember { mutableFloatStateOf(24f) }
     var floatingToolbarY by remember { mutableFloatStateOf(24f) }
+
+    // Split resize & Region Capture cross-pane drag state
+    val density = LocalDensity.current
+    var splitRatio by remember { mutableFloatStateOf(0.54f) }
+    var isDraggingSplit by remember { mutableStateOf(false) }
+    var primaryCapturedRegion by remember { mutableStateOf<CapturedRegion?>(null) }
+    var primaryClearCaptureToken by remember { mutableIntStateOf(0) }
+    var secondaryClearCaptureToken by remember { mutableIntStateOf(0) }
+    var workspaceOriginInWindow by remember { mutableStateOf(Offset.Zero) }
+    var primaryBoundsInWindow by remember { mutableStateOf(Rect.Zero) }
+    var secondaryBoundsInWindow by remember { mutableStateOf(Rect.Zero) }
+    var activeCaptureDrag by remember { mutableStateOf<ActiveCaptureDrag?>(null) }
+
+    fun handleCaptureDrop(drag: ActiveCaptureDrag, endWindowX: Float, endWindowY: Float) {
+        activeCaptureDrag = null
+        val dragDistPx = hypot(endWindowX - drag.startWindowX, endWindowY - drag.startWindowY)
+        val tapThresholdPx = with(density) { 24.dp.toPx() }
+        if (dragDistPx < tapThresholdPx) {
+            return
+        }
+        val dropOffset = Offset(endWindowX, endWindowY)
+        val secondaryVisible = state.secondaryNotebookId != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
+        when {
+            secondaryVisible && secondaryBoundsInWindow.contains(dropOffset) -> {
+                val normX = ((endWindowX - secondaryBoundsInWindow.left) / secondaryBoundsInWindow.width.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
+                val normY = ((endWindowY - secondaryBoundsInWindow.top) / secondaryBoundsInWindow.height.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
+                viewModel.sendCapturedImageToSecondary(drag.region, normX, normY)
+            }
+            primaryBoundsInWindow.contains(dropOffset) -> {
+                val normX = ((endWindowX - primaryBoundsInWindow.left) / primaryBoundsInWindow.width.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
+                val normY = ((endWindowY - primaryBoundsInWindow.top) / primaryBoundsInWindow.height.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
+                viewModel.insertCapturedImageOnPrimary(
+                    region = drag.region,
+                    centerNormX = normX,
+                    centerNormY = normY,
+                    statusLabel = if (!drag.fromPrimary) "Dropped captured image onto main note" else "Placed captured image on page"
+                )
+            }
+            else -> return
+        }
+        if (drag.fromPrimary) {
+            primaryCapturedRegion = null
+            primaryClearCaptureToken++
+        } else {
+            secondaryClearCaptureToken++
+        }
+    }
 
     val imagePicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
@@ -343,9 +417,33 @@ fun EditorScreen(
                 }
 
                 // Primary canvas (+ optional Split view sibling)
-                BoxWithConstraints(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .onGloballyPositioned { coords ->
+                            workspaceOriginInWindow = coords.positionInWindow()
+                        }
+                ) {
+                    val workspaceWidthPx = constraints.maxWidth.toFloat()
+                    val workspaceHeightPx = constraints.maxHeight.toFloat()
+                    val secondaryVisibleNow = state.secondaryNotebookId != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
+                    val dragPointer = activeCaptureDrag?.let { Offset(it.currentWindowX, it.currentWindowY) }
+                    val highlightSecondary = activeCaptureDrag != null && dragPointer != null &&
+                        secondaryVisibleNow && secondaryBoundsInWindow.contains(dragPointer)
+                    val highlightPrimary = activeCaptureDrag != null && dragPointer != null &&
+                        !highlightSecondary && primaryBoundsInWindow.contains(dragPointer) &&
+                        !(activeCaptureDrag?.fromPrimary == true)
+
                     val primaryContent: @Composable (Modifier) -> Unit = { mod ->
-                        Box(modifier = mod) {
+                        Box(
+                            modifier = mod
+                                .onGloballyPositioned { coords -> primaryBoundsInWindow = coords.boundsInWindow() }
+                                .then(
+                                    if (highlightPrimary) Modifier.border(3.dp, MaterialTheme.colorScheme.primary)
+                                    else Modifier
+                                )
+                        ) {
                             HandwritingCanvas(
                                 modifier = Modifier.fillMaxSize(),
                                 pageAt = rememberPageLookup(
@@ -375,7 +473,21 @@ fun EditorScreen(
                                 onToggleBlockExpand = viewModel::toggleBlockExpanded,
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onPullAddPage = { template, colorHex -> viewModel.addPage(template, colorHex) },
-                                onMoveSelectionToPage = viewModel::moveSelectionToPage
+                                onMoveSelectionToPage = viewModel::moveSelectionToPage,
+                                clearCaptureToken = primaryClearCaptureToken,
+                                onCapturedRegionChanged = { primaryCapturedRegion = it },
+                                onCaptureDragStart = { region, wx, wy ->
+                                    activeCaptureDrag = ActiveCaptureDrag(region, fromPrimary = true, wx, wy, wx, wy)
+                                },
+                                onCaptureDragMove = { wx, wy ->
+                                    activeCaptureDrag = activeCaptureDrag?.copy(currentWindowX = wx, currentWindowY = wy)
+                                },
+                                onCaptureDragEnd = { _, wx, wy ->
+                                    activeCaptureDrag?.let { handleCaptureDrop(it, wx, wy) }
+                                },
+                                onCaptureDragCancel = {
+                                    activeCaptureDrag = null
+                                }
                             )
 
                             // Exit Fullscreen floating pill
@@ -580,6 +692,66 @@ fun EditorScreen(
                                 }
                             }
 
+                            // Captured region action pill (Copy / To Split / Paste Here / Cancel)
+                            val capRegion = primaryCapturedRegion
+                            if (capRegion != null && activeCaptureDrag == null) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.extraLarge,
+                                    color = MaterialTheme.colorScheme.surface,
+                                    shadowElevation = 8.dp,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 70.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.copyCapturedRegion(capRegion)
+                                                primaryCapturedRegion = null
+                                                primaryClearCaptureToken++
+                                            }
+                                        ) {
+                                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Copy")
+                                        }
+                                        if (state.secondaryNotebookId != null) {
+                                            TextButton(
+                                                onClick = {
+                                                    viewModel.sendCapturedImageToSecondary(capRegion)
+                                                    primaryCapturedRegion = null
+                                                    primaryClearCaptureToken++
+                                                }
+                                            ) {
+                                                Text("To Split")
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                viewModel.insertCapturedImageOnPrimary(capRegion)
+                                                primaryCapturedRegion = null
+                                                primaryClearCaptureToken++
+                                            }
+                                        ) {
+                                            Text("Paste Here")
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                primaryCapturedRegion = null
+                                                primaryClearCaptureToken++
+                                            },
+                                            modifier = Modifier.size(32.dp)
+                                        ) {
+                                            Icon(Icons.Default.Close, contentDescription = "Cancel capture", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                }
+                            }
+
                             // Bottom floating Page Navigation & Zoom Pill
                             Row(
                                 modifier = Modifier
@@ -647,7 +819,44 @@ fun EditorScreen(
                     val secId = state.secondaryNotebookId
                     if (secId != null && state.isSecondarySplitMode) {
                         Row(modifier = Modifier.fillMaxSize()) {
-                            primaryContent(Modifier.weight(1f).fillMaxHeight())
+                            primaryContent(Modifier.weight(splitRatio).fillMaxHeight())
+                            // Resizable split divider (drag horizontally, double-tap to reset to 50/50)
+                            Box(
+                                modifier = Modifier
+                                    .width(16.dp)
+                                    .fillMaxHeight()
+                                    .background(
+                                        if (isDraggingSplit) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
+                                    )
+                                    .pointerInput(Unit) {
+                                        detectTapGestures(onDoubleTap = { splitRatio = 0.5f })
+                                    }
+                                    .pointerInput(workspaceWidthPx) {
+                                        detectHorizontalDragGestures(
+                                            onDragStart = { isDraggingSplit = true },
+                                            onDragEnd = { isDraggingSplit = false },
+                                            onDragCancel = { isDraggingSplit = false },
+                                            onHorizontalDrag = { change, dragAmount ->
+                                                change.consume()
+                                                val totalW = workspaceWidthPx.coerceAtLeast(1f)
+                                                splitRatio = (splitRatio + dragAmount / totalW).coerceIn(0.25f, 0.75f)
+                                            }
+                                        )
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(4.dp)
+                                        .height(48.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (isDraggingSplit) MaterialTheme.colorScheme.primary
+                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
+                                        )
+                                )
+                            }
                             SecondaryNotePane(
                                 container = container,
                                 notebookId = secId,
@@ -662,7 +871,31 @@ fun EditorScreen(
                                 onToggleMode = viewModel::toggleSecondaryMode,
                                 onToggleMinimize = viewModel::toggleSecondaryMinimized,
                                 onClose = viewModel::closeSecondaryNote,
-                                modifier = Modifier.weight(0.85f).fillMaxHeight()
+                                workspaceWidthPx = workspaceWidthPx,
+                                workspaceHeightPx = workspaceHeightPx,
+                                isDropTargetHighlighted = highlightSecondary,
+                                clearCaptureToken = secondaryClearCaptureToken,
+                                onBoundsInWindowChanged = { secondaryBoundsInWindow = it },
+                                onCopyCapturedRegion = viewModel::copyCapturedRegion,
+                                onSendCapturedToPrimary = { region ->
+                                    viewModel.insertCapturedImageOnPrimary(
+                                        region = region,
+                                        statusLabel = "Sent captured image to main note"
+                                    )
+                                },
+                                onCaptureDragStart = { region, wx, wy ->
+                                    activeCaptureDrag = ActiveCaptureDrag(region, fromPrimary = false, wx, wy, wx, wy)
+                                },
+                                onCaptureDragMove = { wx, wy ->
+                                    activeCaptureDrag = activeCaptureDrag?.copy(currentWindowX = wx, currentWindowY = wy)
+                                },
+                                onCaptureDragEnd = { _, wx, wy ->
+                                    activeCaptureDrag?.let { handleCaptureDrop(it, wx, wy) }
+                                },
+                                onCaptureDragCancel = {
+                                    activeCaptureDrag = null
+                                },
+                                modifier = Modifier.weight(1f - splitRatio).fillMaxHeight()
                             )
                         }
                     } else {
@@ -681,8 +914,87 @@ fun EditorScreen(
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
                                 onToggleMode = viewModel::toggleSecondaryMode,
                                 onToggleMinimize = viewModel::toggleSecondaryMinimized,
-                                onClose = viewModel::closeSecondaryNote
+                                onClose = viewModel::closeSecondaryNote,
+                                workspaceWidthPx = workspaceWidthPx,
+                                workspaceHeightPx = workspaceHeightPx,
+                                isDropTargetHighlighted = highlightSecondary,
+                                clearCaptureToken = secondaryClearCaptureToken,
+                                onBoundsInWindowChanged = { secondaryBoundsInWindow = it },
+                                onCopyCapturedRegion = viewModel::copyCapturedRegion,
+                                onSendCapturedToPrimary = { region ->
+                                    viewModel.insertCapturedImageOnPrimary(
+                                        region = region,
+                                        statusLabel = "Sent captured image to main note"
+                                    )
+                                },
+                                onCaptureDragStart = { region, wx, wy ->
+                                    activeCaptureDrag = ActiveCaptureDrag(region, fromPrimary = false, wx, wy, wx, wy)
+                                },
+                                onCaptureDragMove = { wx, wy ->
+                                    activeCaptureDrag = activeCaptureDrag?.copy(currentWindowX = wx, currentWindowY = wy)
+                                },
+                                onCaptureDragEnd = { _, wx, wy ->
+                                    activeCaptureDrag?.let { handleCaptureDrop(it, wx, wy) }
+                                },
+                                onCaptureDragCancel = {
+                                    activeCaptureDrag = null
+                                }
                             )
+                        }
+                    }
+
+                    // Floating drag ghost preview when dragging a captured region across panes
+                    activeCaptureDrag?.let { drag ->
+                        val bmp = drag.region.bitmap
+                        val maxSideDp = 156f
+                        val aspect = bmp.width.coerceAtLeast(1).toFloat() / bmp.height.coerceAtLeast(1).toFloat()
+                        val (previewW, previewH) = if (aspect >= 1f) {
+                            maxSideDp to max(48f, maxSideDp / aspect)
+                        } else {
+                            max(48f, maxSideDp * aspect) to maxSideDp
+                        }
+                        val previewWPx = with(density) { previewW.dp.toPx() }
+                        val previewHPx = with(density) { previewH.dp.toPx() }
+                        val localX = drag.currentWindowX - workspaceOriginInWindow.x - previewWPx * 0.5f
+                        val localY = drag.currentWindowY - workspaceOriginInWindow.y - previewHPx * 0.5f
+                        val overTarget = highlightPrimary || highlightSecondary
+
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .zIndex(50f)
+                                .offset { IntOffset(localX.roundToInt(), localY.roundToInt()) }
+                        ) {
+                            Surface(
+                                shape = MaterialTheme.shapes.medium,
+                                shadowElevation = 14.dp,
+                                border = androidx.compose.foundation.BorderStroke(
+                                    width = if (overTarget) 3.dp else 1.5.dp,
+                                    color = if (overTarget) MaterialTheme.colorScheme.primary else Color(0xFF0EA5E9)
+                                )
+                            ) {
+                                Image(
+                                    bitmap = bmp.asImageBitmap(),
+                                    contentDescription = "Dragging captured image",
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.size(previewW.dp, previewH.dp)
+                                )
+                            }
+                            if (overTarget) {
+                                Spacer(Modifier.height(4.dp))
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    shadowElevation = 6.dp
+                                ) {
+                                    Text(
+                                        "Drop to insert",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onPrimary,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

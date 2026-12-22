@@ -4,6 +4,7 @@ import android.content.Context
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.data.preferences.UserPreferencesRepository
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.pdf.PdfImportManager
 import com.noteit.app.pdf.PdfPageCache
@@ -11,9 +12,12 @@ import com.noteit.app.sync.DriveSyncManager
 import com.noteit.app.sync.GoogleDriveApiClient
 import com.noteit.app.sync.GoogleDriveAuthManager
 import com.noteit.app.update.AppUpdateManager
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    val clipboard: MutableStateFlow<AppClipboardItem?> = MutableStateFlow(null)
 
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }

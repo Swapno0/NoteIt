@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Create
+import androidx.compose.material.icons.filled.Crop
 import androidx.compose.material.icons.filled.DashboardCustomize
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragIndicator
@@ -96,6 +97,7 @@ internal fun toolIconFor(tool: ToolType): ImageVector = when (tool) {
     ToolType.HIGHLIGHTER -> Icons.Default.AutoFixHigh
     ToolType.ERASER -> Icons.Default.CleaningServices
     ToolType.LASSO -> Icons.Default.Gesture
+    ToolType.CAPTURE -> Icons.Default.Crop
     ToolType.SHAPE -> Icons.Default.Category
     ToolType.TEXT -> Icons.Default.TextFields
     ToolType.BLOCK -> Icons.Default.DashboardCustomize

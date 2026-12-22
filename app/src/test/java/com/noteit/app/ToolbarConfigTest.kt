@@ -30,6 +30,8 @@ class ToolbarConfigTest {
         val visible = cfg.visibleTools()
         assertTrue(visible.contains(ToolType.FOUNTAIN))
         assertTrue(visible.contains(ToolType.FOUNTAIN_SOFT))
+        assertTrue(visible.contains(ToolType.CAPTURE))
+        assertTrue(cfg.normalizedOrder().contains(ToolType.CAPTURE))
         assertFalse(visible.contains(ToolType.PENCIL))
     }
 

@@ -10,11 +10,13 @@ import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
+import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.BlockType
 import com.noteit.app.model.CanvasBlock
@@ -110,7 +112,6 @@ class EditorViewModel(
     }
     private var latestSyncedBlocks: Map<String, SyncedBlockPayload> = emptyMap()
     private val lastSavedJsonByPage = LruCache<String, String>(MAX_SAVED_JSON_ENTRIES)
-    private var clipboard: PageContent? = null
     private var saveJob: Job? = null
     private var versionCounter = 1L
 
@@ -156,6 +157,12 @@ class EditorViewModel(
                         toolbarConfig = updated.toolbarConfig
                     )
                 }
+            }
+        }
+
+        viewModelScope.launch {
+            container.clipboard.collect { item ->
+                _state.value = _state.value.copy(hasClipboard = item != null)
             }
         }
 
@@ -882,16 +889,153 @@ class EditorViewModel(
     fun copySelection() {
         val sel = _state.value.activeSelection
         if (sel.isEmpty) return
-        clipboard = LassoGeometry.extractClipboard(_state.value.currentContent, sel)
-        _state.value = _state.value.copy(hasClipboard = true, statusMessage = "Copied ${sel.totalCount} item(s)")
+        container.clipboard.value = AppClipboardItem.Selection(
+            LassoGeometry.extractClipboard(_state.value.currentContent, sel)
+        )
+        _state.value = _state.value.copy(hasClipboard = true, statusMessage = "Copied ${sel.totalCount} item(s) — paste in any notebook")
+    }
+
+    fun copyCapturedRegion(region: CapturedRegion) {
+        viewModelScope.launch {
+            val fileName = repo.saveBitmapAsImage(region.bitmap)
+            if (fileName == null) {
+                _state.value = _state.value.copy(statusMessage = "Could not copy captured image")
+                return@launch
+            }
+            container.clipboard.value = AppClipboardItem.CapturedImage(
+                fileName = fileName,
+                widthPt = region.widthPt,
+                heightPt = region.heightPt
+            )
+            _state.value = _state.value.copy(
+                hasClipboard = true,
+                statusMessage = "Copied image — paste in any notebook"
+            )
+        }
     }
 
     fun pasteClipboard() {
-        val clip = clipboard ?: return
-        val prev = _state.value.currentContent
-        val (updated, newSel) = LassoGeometry.pasteClipboard(prev, clip)
-        _state.value = _state.value.copy(activeSelection = newSel)
-        onContentMutated(prev, updated)
+        when (val clip = container.clipboard.value ?: return) {
+            is AppClipboardItem.Selection -> {
+                val prev = _state.value.currentContent
+                val (updated, newSel) = LassoGeometry.pasteClipboard(prev, clip.content)
+                _state.value = _state.value.copy(
+                    activeSelection = newSel,
+                    toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO)
+                )
+                onContentMutated(prev, updated)
+            }
+            is AppClipboardItem.CapturedImage -> {
+                val page = currentPage() ?: return
+                viewModelScope.launch {
+                    val clonedName = repo.cloneImageFile(clip.fileName)
+                    if (clonedName == null) {
+                        _state.value = _state.value.copy(statusMessage = "Could not paste image")
+                        return@launch
+                    }
+                    val bounds = LassoGeometry.fitCapturedImageBounds(
+                        srcWidthPt = clip.widthPt,
+                        srcHeightPt = clip.heightPt,
+                        pageWidthPt = page.widthPt,
+                        pageHeightPt = page.heightPt
+                    )
+                    val img = CanvasImage(
+                        id = UUID.randomUUID().toString(),
+                        fileName = clonedName,
+                        x = bounds.left,
+                        y = bounds.top,
+                        width = bounds.width,
+                        height = bounds.height
+                    )
+                    val prev = _state.value.currentContent
+                    _state.value = _state.value.copy(
+                        activeSelection = SelectionSet(imageIds = setOf(img.id)),
+                        toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO),
+                        statusMessage = "Pasted captured image"
+                    )
+                    onContentMutated(prev, prev.copy(images = prev.images + img))
+                }
+            }
+        }
+    }
+
+    fun insertCapturedImageOnPrimary(
+        region: CapturedRegion,
+        centerNormX: Float = 0.5f,
+        centerNormY: Float = 0.42f,
+        statusLabel: String = "Inserted captured image"
+    ) {
+        val page = currentPage() ?: return
+        viewModelScope.launch {
+            val fileName = repo.saveBitmapAsImage(region.bitmap)
+            if (fileName == null) {
+                _state.value = _state.value.copy(statusMessage = "Could not insert captured image")
+                return@launch
+            }
+            val bounds = LassoGeometry.fitCapturedImageBounds(
+                srcWidthPt = region.widthPt,
+                srcHeightPt = region.heightPt,
+                pageWidthPt = page.widthPt,
+                pageHeightPt = page.heightPt,
+                centerNormX = centerNormX,
+                centerNormY = centerNormY
+            )
+            val img = CanvasImage(
+                id = UUID.randomUUID().toString(),
+                fileName = fileName,
+                x = bounds.left,
+                y = bounds.top,
+                width = bounds.width,
+                height = bounds.height
+            )
+            val prev = _state.value.currentContent
+            _state.value = _state.value.copy(
+                activeSelection = SelectionSet(imageIds = setOf(img.id)),
+                toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO),
+                statusMessage = statusLabel
+            )
+            onContentMutated(prev, prev.copy(images = prev.images + img))
+        }
+    }
+
+    fun sendCapturedImageToSecondary(
+        region: CapturedRegion,
+        centerNormX: Float = 0.5f,
+        centerNormY: Float = 0.42f
+    ) {
+        val secId = _state.value.secondaryNotebookId ?: return
+        viewModelScope.launch {
+            val fileName = repo.saveBitmapAsImage(region.bitmap)
+            if (fileName == null) {
+                _state.value = _state.value.copy(statusMessage = "Could not send captured image")
+                return@launch
+            }
+            val secPages = repo.getPages(secId)
+            if (secPages.isEmpty()) return@launch
+            val targetIdx = _state.value.secondaryCurrentPageIndex.coerceIn(0, secPages.lastIndex)
+            val targetPage = secPages[targetIdx]
+            val bounds = LassoGeometry.fitCapturedImageBounds(
+                srcWidthPt = region.widthPt,
+                srcHeightPt = region.heightPt,
+                pageWidthPt = targetPage.widthPt,
+                pageHeightPt = targetPage.heightPt,
+                centerNormX = centerNormX,
+                centerNormY = centerNormY
+            )
+            val img = CanvasImage(
+                id = UUID.randomUUID().toString(),
+                fileName = fileName,
+                x = bounds.left,
+                y = bounds.top,
+                width = bounds.width,
+                height = bounds.height
+            )
+            val ok = repo.appendImageToPage(secId, targetIdx, img)
+            if (ok) {
+                container.driveSyncManager.markEditedInEditor()
+                _state.value = _state.value.copy(statusMessage = "Dropped captured image onto second pane")
+            }
+        }
     }
 
     /**

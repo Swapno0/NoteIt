@@ -1,6 +1,7 @@
 package com.noteit.app.data.repository
 
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
 import androidx.room.withTransaction
 import com.noteit.app.data.local.FolderEntity
@@ -10,6 +11,7 @@ import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.data.local.SyncedBlockEntity
 import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.NotionTemplates
@@ -675,6 +677,38 @@ class NoteRepository(
             } ?: return@runCatching null
             fileName
         }.getOrNull()
+    }
+
+    suspend fun saveBitmapAsImage(bitmap: Bitmap): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val fileName = "capture_${UUID.randomUUID()}.png"
+            val target = File(imageDir, fileName)
+            target.outputStream().use { out ->
+                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return@runCatching null
+            }
+            fileName
+        }.getOrNull()
+    }
+
+    suspend fun cloneImageFile(sourceFileName: String): String? = withContext(Dispatchers.IO) {
+        runCatching {
+            val source = File(imageDir, sourceFileName)
+            if (!source.exists()) return@runCatching null
+            val fileName = "img_${UUID.randomUUID()}.png"
+            val target = File(imageDir, fileName)
+            source.copyTo(target, overwrite = true)
+            fileName
+        }.getOrNull()
+    }
+
+    suspend fun appendImageToPage(notebookId: String, pageIndex: Int, image: CanvasImage): Boolean {
+        val pages = pageDao.getPages(notebookId)
+        if (pages.isEmpty()) return false
+        val target = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return false
+        val current = PageContentSerializer.decode(target.contentJson)
+        val updated = current.copy(images = current.images + image)
+        savePageContent(notebookId, target.id, updated)
+        return true
     }
 
     fun imageFile(fileName: String): File = File(imageDir, fileName)
