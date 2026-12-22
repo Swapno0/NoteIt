@@ -115,7 +115,9 @@ class EditorViewModel(
     private var saveJob: Job? = null
     private var versionCounter = 1L
 
-    private val _state = MutableStateFlow(EditorUiState())
+    private val _state = MutableStateFlow(
+        EditorUiState(currentPageIndex = container.tabsManager.pageIndexFor(notebookId))
+    )
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
     private val _cachedPageVersion = MutableStateFlow(0L)
@@ -133,6 +135,7 @@ class EditorViewModel(
     val imageDir: File get() = repo.imageDir
 
     init {
+        container.tabsManager.openTab(notebookId)
         container.driveSyncManager.setEditorActive(true)
         viewModelScope.launch {
             repo.touchOpened(notebookId)
@@ -365,6 +368,7 @@ class EditorViewModel(
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
+        container.tabsManager.updatePageIndex(notebookId, index)
         prefetchNeighbors(pages, index)
     }
 
@@ -1189,6 +1193,19 @@ class EditorViewModel(
                 targetPageIndex = targetPageIndex
             )
             _state.value = _state.value.copy(statusMessage = "Opened linked source at page ${targetPageIndex + 1}")
+        }
+    }
+
+    fun createNotebookInNewTab(onCreated: (String) -> Unit) {
+        viewModelScope.launch {
+            val prefs = prefsRepo.current()
+            val created = repo.createNotebook(
+                title = "Untitled Note",
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex
+            )
+            container.tabsManager.openTab(created.id)
+            onCreated(created.id)
         }
     }
 

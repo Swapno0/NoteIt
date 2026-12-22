@@ -136,12 +136,16 @@ private data class ActiveCaptureDrag(
 fun EditorScreen(
     container: AppContainer,
     viewModel: EditorViewModel,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onSwitchTab: (String) -> Unit = {},
+    onCloseTab: (String) -> Unit = {}
 ) {
     val state by viewModel.state.collectAsState()
+    val tabsState by container.tabsManager.state.collectAsState()
     val cachedPageVersion by viewModel.cachedPageVersion.collectAsState()
     val presets by viewModel.penPresets.collectAsState()
     val allNotebooks by viewModel.allNotebooks.collectAsState()
+    val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -163,6 +167,7 @@ fun EditorScreen(
     var showMoreSheet by remember { mutableStateOf(false) }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
+    var showOpenTabPicker by remember { mutableStateOf(false) }
     var showInsertBlockDialog by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
     var textEditRequest by remember { mutableStateOf<TextEditRequest?>(null) }
@@ -255,8 +260,27 @@ fun EditorScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            // Top bar (hidden in distraction-free fullscreen mode)
+            // Browser-style document tab strip & top bar (both hidden in distraction-free fullscreen mode)
             if (!state.isFullscreen) {
+                val activeTabId = state.notebook?.id ?: tabsState.activeNotebookId.orEmpty()
+                if (tabsState.tabs.isNotEmpty()) {
+                    EditorTabBar(
+                        tabs = tabsState.tabs,
+                        activeNotebookId = activeTabId,
+                        notebooksById = notebooksById,
+                        onSelectTab = { targetId ->
+                            viewModel.flushSaveImmediately()
+                            onSwitchTab(targetId)
+                        },
+                        onCloseTab = { closedId ->
+                            if (closedId == state.notebook?.id) {
+                                viewModel.flushSaveImmediately()
+                            }
+                            onCloseTab(closedId)
+                        },
+                        onOpenTabPicker = { showOpenTabPicker = true }
+                    )
+                }
                 Surface(
                     color = MaterialTheme.colorScheme.surface,
                     shadowElevation = 2.dp
@@ -1076,6 +1100,26 @@ fun EditorScreen(
             onReorderPresets = viewModel::reorderPresets,
             onDeletePreset = viewModel::deletePreset,
             onDismiss = { showCustomizeToolbar = false }
+        )
+    }
+
+    if (showOpenTabPicker) {
+        OpenTabPickerDialog(
+            notebooks = allNotebooks,
+            openTabIds = tabsState.tabs.mapTo(HashSet()) { it.notebookId },
+            onDismiss = { showOpenTabPicker = false },
+            onCreateNewNote = {
+                showOpenTabPicker = false
+                viewModel.flushSaveImmediately()
+                viewModel.createNotebookInNewTab { newId -> onSwitchTab(newId) }
+            },
+            onSelectNotebook = { id ->
+                showOpenTabPicker = false
+                if (id != state.notebook?.id) {
+                    viewModel.flushSaveImmediately()
+                    onSwitchTab(id)
+                }
+            }
         )
     }
 

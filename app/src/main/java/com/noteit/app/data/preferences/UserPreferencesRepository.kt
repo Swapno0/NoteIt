@@ -8,6 +8,7 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.noteit.app.model.EditorTabsState
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
@@ -40,7 +41,8 @@ data class UserPreferences(
     val exportPdfOnSync: Boolean = true,
     val lastSyncTimestampMs: Long = 0L,
     val lastSyncMessage: String = "Not synced yet",
-    val penPresetsUpdatedAtMs: Long = 0L
+    val penPresetsUpdatedAtMs: Long = 0L,
+    val editorTabs: EditorTabsState = EditorTabsState()
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -63,12 +65,16 @@ class UserPreferencesRepository(private val context: Context) {
         val LAST_SYNC_TS = longPreferencesKey("last_sync_ts")
         val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
         val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
+        val EDITOR_TABS_JSON = stringPreferencesKey("editor_tabs_json")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
         val toolbarConfig = p[Keys.TOOLBAR_CONFIG_JSON]?.let { raw ->
             runCatching { PageContentSerializer.json.decodeFromString<ToolbarConfig>(raw) }.getOrNull()
         } ?: ToolbarConfig()
+        val editorTabs = p[Keys.EDITOR_TABS_JSON]?.let { raw ->
+            runCatching { PageContentSerializer.json.decodeFromString<EditorTabsState>(raw) }.getOrNull()
+        } ?: EditorTabsState()
         UserPreferences(
             themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
             palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
@@ -87,7 +93,8 @@ class UserPreferencesRepository(private val context: Context) {
             exportPdfOnSync = p[Keys.EXPORT_PDF_ON_SYNC] ?: true,
             lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
             lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet",
-            penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L
+            penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
+            editorTabs = editorTabs
         )
     }
 
@@ -128,6 +135,11 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setPenPresetsUpdatedAt(timestampMs: Long) {
         context.dataStore.edit { it[Keys.PEN_PRESETS_UPDATED_AT] = timestampMs }
+    }
+
+    suspend fun setEditorTabs(state: EditorTabsState) {
+        val encoded = PageContentSerializer.json.encodeToString(state)
+        context.dataStore.edit { it[Keys.EDITOR_TABS_JSON] = encoded }
     }
 
     suspend fun setPageScrollDirection(direction: PageScrollDirection) {

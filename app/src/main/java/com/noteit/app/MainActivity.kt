@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
 
             NoteItTheme(themeMode = prefs.themeMode) {
                 val navController = rememberNavController()
+                val tabsState by container.tabsManager.state.collectAsState()
 
                 NavHost(navController = navController, startDestination = "library") {
                     composable("library") {
@@ -43,7 +44,16 @@ class MainActivity : ComponentActivity() {
                         )
                         LibraryScreen(
                             viewModel = vm,
-                            onOpenNotebook = { id -> navController.navigate("editor/$id") },
+                            openTabCount = tabsState.tabs.size,
+                            onResumeTabs = {
+                                container.tabsManager.resumeNotebookId()?.let { id ->
+                                    navController.navigate("editor/$id")
+                                }
+                            },
+                            onOpenNotebook = { id ->
+                                container.tabsManager.openTab(id)
+                                navController.navigate("editor/$id")
+                            },
                             onOpenSettings = { navController.navigate("settings") }
                         )
                     }
@@ -60,7 +70,29 @@ class MainActivity : ComponentActivity() {
                         EditorScreen(
                             container = container,
                             viewModel = vm,
-                            onBack = { navController.popBackStack() }
+                            onBack = { navController.popBackStack() },
+                            onSwitchTab = { targetId ->
+                                if (targetId != notebookId) {
+                                    container.tabsManager.openTab(targetId)
+                                    navController.navigate("editor/$targetId") {
+                                        popUpTo("editor/{notebookId}") { inclusive = true }
+                                        launchSingleTop = true
+                                    }
+                                }
+                            },
+                            onCloseTab = { closedId ->
+                                val nextId = container.tabsManager.closeTab(closedId)
+                                if (closedId == notebookId) {
+                                    if (nextId != null) {
+                                        navController.navigate("editor/$nextId") {
+                                            popUpTo("editor/{notebookId}") { inclusive = true }
+                                            launchSingleTop = true
+                                        }
+                                    } else {
+                                        navController.popBackStack()
+                                    }
+                                }
+                            }
                         )
                     }
 

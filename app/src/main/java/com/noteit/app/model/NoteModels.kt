@@ -371,6 +371,69 @@ data class FoldersIndexPayload(
     val folders: List<FolderSyncRecord>
 )
 
+@Serializable
+data class EditorTab(
+    val notebookId: String,
+    val lastPageIndex: Int = 0
+)
+
+@Serializable
+data class EditorTabsState(
+    val tabs: List<EditorTab> = emptyList(),
+    val activeNotebookId: String? = null
+) {
+    fun openTab(notebookId: String): EditorTabsState {
+        val existing = tabs.any { it.notebookId == notebookId }
+        val nextTabs = if (existing) tabs else tabs + EditorTab(notebookId = notebookId)
+        return EditorTabsState(tabs = nextTabs, activeNotebookId = notebookId)
+    }
+
+    fun selectTab(notebookId: String): EditorTabsState {
+        if (tabs.none { it.notebookId == notebookId }) return openTab(notebookId)
+        return copy(activeNotebookId = notebookId)
+    }
+
+    fun updatePageIndex(notebookId: String, pageIndex: Int): EditorTabsState {
+        val safePage = pageIndex.coerceAtLeast(0)
+        var changed = false
+        val nextTabs = tabs.map { tab ->
+            if (tab.notebookId == notebookId && tab.lastPageIndex != safePage) {
+                changed = true
+                tab.copy(lastPageIndex = safePage)
+            } else {
+                tab
+            }
+        }
+        return if (changed) copy(tabs = nextTabs) else this
+    }
+
+    fun closeTab(notebookId: String): EditorTabsState {
+        val idx = tabs.indexOfFirst { it.notebookId == notebookId }
+        if (idx < 0) return this
+        val remaining = tabs.filterNot { it.notebookId == notebookId }
+        val nextActive = when {
+            remaining.isEmpty() -> null
+            activeNotebookId == notebookId -> remaining[idx.coerceAtMost(remaining.lastIndex)].notebookId
+            else -> activeNotebookId
+        }
+        return EditorTabsState(tabs = remaining, activeNotebookId = nextActive)
+    }
+
+    fun pruneMissing(validNotebookIds: Set<String>): EditorTabsState {
+        val remaining = tabs.filter { it.notebookId in validNotebookIds }
+        if (remaining.size == tabs.size && (activeNotebookId == null || remaining.any { it.notebookId == activeNotebookId })) {
+            return this
+        }
+        val nextActive = activeNotebookId?.takeIf { id -> remaining.any { it.notebookId == id } }
+            ?: remaining.lastOrNull()?.notebookId
+        return EditorTabsState(tabs = remaining, activeNotebookId = nextActive)
+    }
+
+    fun pageIndexFor(notebookId: String): Int {
+        return tabs.firstOrNull { it.notebookId == notebookId }?.lastPageIndex ?: 0
+    }
+}
+
 sealed interface AppClipboardItem {
     data class Selection(val content: PageContent) : AppClipboardItem
     data class CapturedImage(

@@ -11,6 +11,7 @@ import com.noteit.app.pdf.PdfPageCache
 import com.noteit.app.sync.DriveSyncManager
 import com.noteit.app.sync.GoogleDriveApiClient
 import com.noteit.app.sync.GoogleDriveAuthManager
+import com.noteit.app.ui.editor.EditorTabsManager
 import com.noteit.app.update.AppUpdateManager
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -22,6 +23,7 @@ class AppContainer(context: Context) {
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
+    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pdfImportManager: PdfImportManager by lazy {
         PdfImportManager(appContext, database, noteRepository, pdfPageCache)
