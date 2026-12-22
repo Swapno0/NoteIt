@@ -7,6 +7,7 @@ import kotlinx.serialization.json.Json
 @Serializable
 enum class ToolType(val displayName: String) {
     FOUNTAIN("Fountain"),
+    FOUNTAIN_SOFT("Fountain 2"),
     BALLPOINT("Ballpoint"),
     BRUSH("Brush"),
     PENCIL("Pencil"),
@@ -21,10 +22,79 @@ enum class ToolType(val displayName: String) {
     HAND("Pan / Zoom");
 
     val isInkPen: Boolean
-        get() = this == FOUNTAIN || this == BALLPOINT || this == BRUSH || this == PENCIL
+        get() = this == FOUNTAIN || this == FOUNTAIN_SOFT || this == BALLPOINT || this == BRUSH || this == PENCIL
 
     val isDrawingTool: Boolean
         get() = isInkPen || this == HIGHLIGHTER
+}
+
+@Serializable
+data class ToolbarConfig(
+    val toolOrder: List<ToolType> = DEFAULT_TOOL_ORDER,
+    val hiddenTools: Set<ToolType> = DEFAULT_HIDDEN_TOOLS,
+    val showQuickColors: Boolean = true,
+    val showQuickThicknesses: Boolean = true,
+    val showSavedPresets: Boolean = true
+) {
+    fun normalizedOrder(): List<ToolType> {
+        val ordered = LinkedHashSet<ToolType>()
+        toolOrder.forEach { ordered.add(it) }
+        DEFAULT_TOOL_ORDER.forEach { ordered.add(it) }
+        ToolType.entries.forEach { ordered.add(it) }
+        return ordered.toList()
+    }
+
+    fun visibleTools(): List<ToolType> {
+        return normalizedOrder()
+            .filterNot { it in hiddenTools }
+            .ifEmpty { listOf(ToolType.FOUNTAIN) }
+    }
+
+    fun moveTool(tool: ToolType, delta: Int): ToolbarConfig {
+        val list = normalizedOrder().toMutableList()
+        val idx = list.indexOf(tool)
+        if (idx == -1 || delta == 0) return this
+        val target = (idx + delta).coerceIn(0, list.lastIndex)
+        if (target == idx) return this
+        val item = list.removeAt(idx)
+        list.add(target, item)
+        return copy(toolOrder = list)
+    }
+
+    fun setToolVisible(tool: ToolType, visible: Boolean): ToolbarConfig {
+        val nextHidden = hiddenTools.toMutableSet()
+        if (visible) {
+            nextHidden.remove(tool)
+        } else {
+            val currentlyVisible = normalizedOrder().filterNot { it in hiddenTools }
+            if (currentlyVisible.size <= 1 && tool in currentlyVisible) {
+                return this
+            }
+            nextHidden.add(tool)
+        }
+        return copy(toolOrder = normalizedOrder(), hiddenTools = nextHidden)
+    }
+
+    companion object {
+        val DEFAULT_TOOL_ORDER: List<ToolType> = listOf(
+            ToolType.FOUNTAIN,
+            ToolType.FOUNTAIN_SOFT,
+            ToolType.BALLPOINT,
+            ToolType.BRUSH,
+            ToolType.PENCIL,
+            ToolType.HIGHLIGHTER,
+            ToolType.ERASER,
+            ToolType.LASSO,
+            ToolType.SHAPE,
+            ToolType.TEXT,
+            ToolType.BLOCK,
+            ToolType.IMAGE,
+            ToolType.LASER,
+            ToolType.HAND
+        )
+
+        val DEFAULT_HIDDEN_TOOLS: Set<ToolType> = setOf(ToolType.PENCIL)
+    }
 }
 
 @Serializable

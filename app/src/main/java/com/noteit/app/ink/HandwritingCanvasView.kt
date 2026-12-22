@@ -1545,7 +1545,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         currentPointerScreenY = event.getY(pointerIndex)
         when (effectiveTool) {
             ToolType.HAND, ToolType.IMAGE -> handleFingerNavigation(event, px, py)
-            ToolType.FOUNTAIN, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL, ToolType.HIGHLIGHTER ->
+            ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL, ToolType.HIGHLIGHTER ->
                 handleInkTool(event, pointerIndex, action, px, py, effectiveTool)
             ToolType.ERASER -> handleEraserTool(event, pointerIndex, action, px, py)
             ToolType.LASSO -> handleLassoTool(action, px, py)

@@ -1,102 +1,270 @@
 package com.noteit.app.ui.editor
 
-import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.DashboardCustomize
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DragIndicator
+import androidx.compose.material.icons.filled.Draw
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Gesture
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.PanTool
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.TextFields
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.ToolType
+import com.noteit.app.model.ToolbarConfig
+import kotlin.math.abs
 
-@OptIn(ExperimentalFoundationApi::class)
+internal fun toolIconFor(tool: ToolType): ImageVector = when (tool) {
+    ToolType.FOUNTAIN -> Icons.Default.Create
+    ToolType.FOUNTAIN_SOFT -> Icons.Default.Draw
+    ToolType.BALLPOINT -> Icons.Default.Edit
+    ToolType.BRUSH -> Icons.Default.Brush
+    ToolType.PENCIL -> Icons.Default.BorderColor
+    ToolType.HIGHLIGHTER -> Icons.Default.AutoFixHigh
+    ToolType.ERASER -> Icons.Default.CleaningServices
+    ToolType.LASSO -> Icons.Default.Gesture
+    ToolType.SHAPE -> Icons.Default.Category
+    ToolType.TEXT -> Icons.Default.TextFields
+    ToolType.BLOCK -> Icons.Default.DashboardCustomize
+    ToolType.IMAGE -> Icons.Default.Image
+    ToolType.LASER -> Icons.Default.RadioButtonChecked
+    ToolType.HAND -> Icons.Default.PanTool
+}
+
+private val FountainNibShape: Shape = GenericShape { size, _ ->
+    val w = size.width
+    val h = size.height
+    moveTo(w * 0.50f, h * 0.03f)
+    cubicTo(w * 0.72f, h * 0.24f, w * 0.96f, h * 0.48f, w * 0.94f, h * 0.70f)
+    cubicTo(w * 0.92f, h * 0.90f, w * 0.74f, h * 0.98f, w * 0.50f, h * 0.98f)
+    cubicTo(w * 0.26f, h * 0.98f, w * 0.08f, h * 0.90f, w * 0.06f, h * 0.70f)
+    cubicTo(w * 0.04f, h * 0.48f, w * 0.28f, h * 0.24f, w * 0.50f, h * 0.03f)
+    close()
+}
+
+private val FountainSoftDomeShape: Shape = RoundedCornerShape(
+    topStart = 15.dp,
+    topEnd = 15.dp,
+    bottomStart = 6.dp,
+    bottomEnd = 6.dp
+)
+
+private val BrushLeafShape: Shape = RoundedCornerShape(
+    topStart = 15.dp,
+    topEnd = 3.dp,
+    bottomStart = 3.dp,
+    bottomEnd = 15.dp
+)
+
+private val PencilHexShape: Shape = GenericShape { size, _ ->
+    val w = size.width
+    val h = size.height
+    moveTo(w * 0.50f, h * 0.03f)
+    lineTo(w * 0.94f, h * 0.27f)
+    lineTo(w * 0.94f, h * 0.73f)
+    lineTo(w * 0.50f, h * 0.97f)
+    lineTo(w * 0.06f, h * 0.73f)
+    lineTo(w * 0.06f, h * 0.27f)
+    close()
+}
+
+private val HighlighterChiselShape: Shape = RoundedCornerShape(6.dp)
+
 @Composable
 fun FloatingPenToolbar(
     modifier: Modifier = Modifier,
     isVertical: Boolean,
     isFloating: Boolean,
     toolConfig: CanvasToolConfig,
+    toolbarConfig: ToolbarConfig,
     presets: List<PenPresetEntity>,
     onSelectTool: (ToolType) -> Unit,
     onApplyPreset: (PenPresetEntity) -> Unit,
     onSavePreset: () -> Unit,
     onDeletePreset: (String) -> Unit,
+    onReorderPresets: (List<String>) -> Unit,
+    onCustomizeToolbar: () -> Unit,
     onSelectColor: (Long) -> Unit,
     onSelectThickness: (Float) -> Unit,
     onPickImage: () -> Unit,
     onDragDelta: (dx: Float, dy: Float) -> Unit = { _, _ -> }
 ) {
+    var livePresets by remember { mutableStateOf(presets) }
+    var draggingPresetId by remember { mutableStateOf<String?>(null) }
+    var dragOffsetPx by remember { mutableFloatStateOf(0f) }
+    var dragMovedSlots by remember { mutableStateOf(false) }
+    var totalDragDistancePx by remember { mutableFloatStateOf(0f) }
+    var actionDialogPreset by remember { mutableStateOf<PenPresetEntity?>(null) }
+
+    LaunchedEffect(presets, draggingPresetId) {
+        if (draggingPresetId == null) {
+            livePresets = presets
+        }
+    }
+
+    val latestPresets by rememberUpdatedState(presets)
+    val latestOnReorder by rememberUpdatedState(onReorderPresets)
+    val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val presetStepPx = with(density) { 35.dp.toPx() } // 30.dp badge + ~5.dp spacing
+
     Surface(
         modifier = modifier,
         shape = MaterialTheme.shapes.large,
         color = MaterialTheme.colorScheme.surface.copy(alpha = 0.96f),
         shadowElevation = if (isFloating) 8.dp else 2.dp,
         tonalElevation = 2.dp,
-        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        val toolItems = listOf(
-            ToolType.FOUNTAIN to Icons.Default.Create,
-            ToolType.BALLPOINT to Icons.Default.Edit,
-            ToolType.BRUSH to Icons.Default.Brush,
-            ToolType.HIGHLIGHTER to Icons.Default.AutoFixHigh,
-            ToolType.ERASER to Icons.Default.CleaningServices,
-            ToolType.LASSO to Icons.Default.Gesture,
-            ToolType.SHAPE to Icons.Default.Category,
-            ToolType.TEXT to Icons.Default.TextFields,
-            ToolType.BLOCK to Icons.Default.DashboardCustomize,
-            ToolType.IMAGE to Icons.Default.Image,
-            ToolType.LASER to Icons.Default.RadioButtonChecked,
-            ToolType.HAND to Icons.Default.PanTool
-        )
-
+        val visibleTools = toolbarConfig.visibleTools()
         val quickThicknesses = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
             listOf(18f, 28f, 42f)
         } else {
             listOf(2.5f, 5f, 9.5f)
+        }
+
+        val isPresetActive: (PenPresetEntity) -> Boolean = { preset ->
+            preset.toolType == toolConfig.toolType.name &&
+                preset.colorArgb == toolConfig.colorArgb &&
+                abs(preset.strokeWidth - toolConfig.strokeWidth) < 0.4f
+        }
+
+        val onPresetDragModifier: (PenPresetEntity) -> Modifier = { preset ->
+            Modifier.pointerInput(preset.id, isVertical, presetStepPx) {
+                detectDragGesturesAfterLongPress(
+                    onDragStart = {
+                        draggingPresetId = preset.id
+                        dragOffsetPx = 0f
+                        dragMovedSlots = false
+                        totalDragDistancePx = 0f
+                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                    },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        val axisDelta = if (isVertical) dragAmount.y else dragAmount.x
+                        dragOffsetPx += axisDelta
+                        totalDragDistancePx += abs(axisDelta)
+
+                        val currentIndex = livePresets.indexOfFirst { it.id == preset.id }
+                        if (currentIndex != -1) {
+                            if (dragOffsetPx > presetStepPx * 0.6f && currentIndex < livePresets.lastIndex) {
+                                val nextList = livePresets.toMutableList()
+                                val item = nextList.removeAt(currentIndex)
+                                nextList.add(currentIndex + 1, item)
+                                livePresets = nextList
+                                dragOffsetPx -= presetStepPx
+                                dragMovedSlots = true
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            } else if (dragOffsetPx < -presetStepPx * 0.6f && currentIndex > 0) {
+                                val nextList = livePresets.toMutableList()
+                                val item = nextList.removeAt(currentIndex)
+                                nextList.add(currentIndex - 1, item)
+                                livePresets = nextList
+                                dragOffsetPx += presetStepPx
+                                dragMovedSlots = true
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            }
+                        }
+                    },
+                    onDragEnd = {
+                        val finishedId = draggingPresetId
+                        val moved = dragMovedSlots
+                        val totalDist = totalDragDistancePx
+                        val finalOrder = livePresets.map { it.id }
+
+                        draggingPresetId = null
+                        dragOffsetPx = 0f
+                        dragMovedSlots = false
+                        totalDragDistancePx = 0f
+
+                        if (moved) {
+                            latestOnReorder(finalOrder)
+                        } else if (finishedId == preset.id && totalDist < presetStepPx * 0.45f) {
+                            actionDialogPreset = latestPresets.firstOrNull { it.id == preset.id } ?: preset
+                        }
+                    },
+                    onDragCancel = {
+                        draggingPresetId = null
+                        dragOffsetPx = 0f
+                        dragMovedSlots = false
+                        totalDragDistancePx = 0f
+                        livePresets = latestPresets
+                    }
+                )
+            }
         }
 
         if (isVertical) {
@@ -110,9 +278,9 @@ fun FloatingPenToolbar(
                 if (isFloating) {
                     DragHandle(onDragDelta)
                 }
-                toolItems.forEach { (tool, icon) ->
+                visibleTools.forEach { tool ->
                     ToolbarIconButton(
-                        icon = icon,
+                        icon = toolIconFor(tool),
                         label = tool.displayName,
                         selected = toolConfig.toolType == tool,
                         tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
@@ -121,20 +289,42 @@ fun FloatingPenToolbar(
                         onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
                     )
                 }
+                if (toolbarConfig.showSavedPresets) {
+                    HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
+                    livePresets.forEach { preset ->
+                        key(preset.id) {
+                            val isDragging = draggingPresetId == preset.id
+                            PresetBadge(
+                                preset = preset,
+                                isActive = isPresetActive(preset),
+                                isDragging = isDragging,
+                                modifier = Modifier
+                                    .zIndex(if (isDragging) 10f else 0f)
+                                    .graphicsLayer {
+                                        if (isDragging) {
+                                            scaleX = 1.18f
+                                            scaleY = 1.18f
+                                            translationY = dragOffsetPx
+                                        }
+                                    }
+                                    .then(onPresetDragModifier(preset))
+                                    .clickable(enabled = draggingPresetId == null) { onApplyPreset(preset) }
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { onSavePreset() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Save preset", modifier = Modifier.size(16.dp))
+                    }
+                }
                 HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
-                presets.forEach { preset ->
-                    PresetDot(preset = preset, onClick = { onApplyPreset(preset) }, onLongClick = { onDeletePreset(preset.id) })
-                }
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable { onSavePreset() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "Save preset", modifier = Modifier.size(16.dp))
-                }
+                CustomizeToolbarButton(onCustomizeToolbar)
             }
         } else {
             Row(
@@ -149,9 +339,9 @@ fun FloatingPenToolbar(
                 }
 
                 // Core tools
-                toolItems.forEach { (tool, icon) ->
+                visibleTools.forEach { tool ->
                     ToolbarIconButton(
-                        icon = icon,
+                        icon = toolIconFor(tool),
                         label = tool.displayName,
                         selected = toolConfig.toolType == tool,
                         tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
@@ -161,80 +351,204 @@ fun FloatingPenToolbar(
                     )
                 }
 
-                VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
+                if (toolbarConfig.showQuickColors) {
+                    VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
 
-                // Quick ink colors
-                val colors = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
-                    InkColorPalette.highlighterColors.take(4)
-                } else {
-                    InkColorPalette.quickColors
-                }
-                colors.forEach { argb ->
-                    val selected = toolConfig.colorArgb == argb
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(Color(argb.toInt()))
-                            .border(
-                                width = if (selected) 2.5.dp else 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.16f),
-                                shape = CircleShape
-                            )
-                            .clickable { onSelectColor(argb) }
-                    )
-                }
-
-                VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
-
-                // Quick thickness dots
-                quickThicknesses.forEachIndexed { idx, w ->
-                    val dotDp = (6 + idx * 4).dp
-                    val selected = kotlin.math.abs(toolConfig.strokeWidth - w) < 1.2f
-                    Box(
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable { onSelectThickness(w) },
-                        contentAlignment = Alignment.Center
-                    ) {
+                    val colors = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
+                        InkColorPalette.highlighterColors.take(4)
+                    } else {
+                        InkColorPalette.quickColors
+                    }
+                    colors.forEach { argb ->
+                        val selected = toolConfig.colorArgb == argb
                         Box(
                             modifier = Modifier
-                                .size(dotDp)
+                                .size(24.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    if (selected) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface
+                                .background(Color(argb.toInt()))
+                                .border(
+                                    width = if (selected) 2.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.16f),
+                                    shape = CircleShape
                                 )
+                                .clickable { onSelectColor(argb) }
                         )
                     }
                 }
 
+                if (toolbarConfig.showQuickThicknesses) {
+                    VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
+
+                    quickThicknesses.forEachIndexed { idx, w ->
+                        val dotDp = (6 + idx * 4).dp
+                        val selected = abs(toolConfig.strokeWidth - w) < 1.2f
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                                .clickable { onSelectThickness(w) },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(dotDp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (selected) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                            )
+                        }
+                    }
+                }
+
+                if (toolbarConfig.showSavedPresets) {
+                    VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
+
+                    livePresets.forEach { preset ->
+                        key(preset.id) {
+                            val isDragging = draggingPresetId == preset.id
+                            PresetBadge(
+                                preset = preset,
+                                isActive = isPresetActive(preset),
+                                isDragging = isDragging,
+                                modifier = Modifier
+                                    .zIndex(if (isDragging) 10f else 0f)
+                                    .graphicsLayer {
+                                        if (isDragging) {
+                                            scaleX = 1.18f
+                                            scaleY = 1.18f
+                                            translationX = dragOffsetPx
+                                        }
+                                    }
+                                    .then(onPresetDragModifier(preset))
+                                    .clickable(enabled = draggingPresetId == null) { onApplyPreset(preset) }
+                            )
+                        }
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .clickable { onSavePreset() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = "Save favorite pen", modifier = Modifier.size(16.dp))
+                    }
+                }
+
                 VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
-
-                // Saved favorite pen presets
-                presets.forEach { preset ->
-                    PresetDot(
-                        preset = preset,
-                        onClick = { onApplyPreset(preset) },
-                        onLongClick = { onDeletePreset(preset.id) }
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.surfaceVariant)
-                        .clickable { onSavePreset() },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = "Save favorite pen", modifier = Modifier.size(16.dp))
-                }
+                CustomizeToolbarButton(onCustomizeToolbar)
                 Spacer(Modifier.width(2.dp))
             }
         }
+    }
+
+    actionDialogPreset?.let { target ->
+        val ordered = presets
+        val idx = ordered.indexOfFirst { it.id == target.id }
+        val toolLabel = runCatching { ToolType.valueOf(target.toolType).displayName }.getOrDefault(target.label)
+        AlertDialog(
+            onDismissRequest = { actionDialogPreset = null },
+            title = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    PresetBadge(preset = target, isActive = true)
+                    Column {
+                        Text(target.label.ifBlank { toolLabel }, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "$toolLabel • ${"%.1f".format(target.strokeWidth)} pt",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Tip: Press, hold, and drag a saved pen directly on the toolbar to reorder it.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(
+                            enabled = idx > 0,
+                            onClick = {
+                                if (idx > 0) {
+                                    val ids = ordered.map { it.id }.toMutableList()
+                                    val moved = ids.removeAt(idx)
+                                    ids.add(idx - 1, moved)
+                                    onReorderPresets(ids)
+                                }
+                                actionDialogPreset = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Earlier")
+                        }
+                        OutlinedButton(
+                            enabled = idx in 0 until ordered.lastIndex,
+                            onClick = {
+                                if (idx in 0 until ordered.lastIndex) {
+                                    val ids = ordered.map { it.id }.toMutableList()
+                                    val moved = ids.removeAt(idx)
+                                    ids.add(idx + 1, moved)
+                                    onReorderPresets(ids)
+                                }
+                                actionDialogPreset = null
+                            },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Later")
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = null, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            onDeletePreset(target.id)
+                            actionDialogPreset = null
+                        },
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Remove Saved Pen")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { actionDialogPreset = null }) { Text("Close") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CustomizeToolbarButton(onClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .size(32.dp)
+            .clip(MaterialTheme.shapes.small)
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Default.Tune,
+            contentDescription = "Customize toolbar",
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(18.dp)
+        )
     }
 }
 
@@ -286,32 +600,127 @@ private fun ToolbarIconButton(
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+private fun contrastingInkColor(bgArgb: Long): Color {
+    val c = bgArgb.toInt()
+    val r = (c shr 16) and 0xFF
+    val g = (c shr 8) and 0xFF
+    val b = c and 0xFF
+    val luminance = 0.299 * r + 0.587 * g + 0.114 * b
+    return if (luminance > 175.0) Color(0xFF0F172A) else Color.White
+}
+
 @Composable
-private fun PresetDot(
+internal fun PresetBadge(
     preset: PenPresetEntity,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit
+    isActive: Boolean = false,
+    isDragging: Boolean = false,
+    modifier: Modifier = Modifier
 ) {
-    val isHighlighter = preset.toolType == ToolType.HIGHLIGHTER.name
+    val tool = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.BALLPOINT)
+    val bgColor = Color(preset.colorArgb.toInt())
+    val innerColor = contrastingInkColor(preset.colorArgb)
+    val shape = when (tool) {
+        ToolType.FOUNTAIN -> FountainNibShape
+        ToolType.FOUNTAIN_SOFT -> FountainSoftDomeShape
+        ToolType.BALLPOINT -> CircleShape
+        ToolType.BRUSH -> BrushLeafShape
+        ToolType.PENCIL -> PencilHexShape
+        ToolType.HIGHLIGHTER -> HighlighterChiselShape
+        else -> CircleShape
+    }
+    val borderColor = when {
+        isDragging -> MaterialTheme.colorScheme.primary
+        isActive -> MaterialTheme.colorScheme.primary
+        else -> Color.White.copy(alpha = 0.92f)
+    }
+    val borderWidth = if (isActive || isDragging) 2.2.dp else 1.5.dp
+
     Box(
-        modifier = Modifier
-            .size(28.dp)
-            .clip(if (isHighlighter) RoundedCornerShape(7.dp) else CircleShape)
-            .background(Color(preset.colorArgb.toInt()))
-            .border(
-                width = 1.5.dp,
-                color = Color.White,
-                shape = if (isHighlighter) RoundedCornerShape(7.dp) else CircleShape
-            )
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick),
+        modifier = modifier
+            .size(30.dp)
+            .clip(shape)
+            .background(bgColor)
+            .border(width = borderWidth, color = borderColor, shape = shape),
         contentAlignment = Alignment.Center
     ) {
-        Box(
-            modifier = Modifier
-                .size(if (preset.strokeWidth > 10f) 10.dp else 5.dp)
-                .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.85f))
-        )
+        when (tool) {
+            ToolType.FOUNTAIN -> {
+                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                    val cx = size.width * 0.5f
+                    drawLine(
+                        color = innerColor.copy(alpha = 0.92f),
+                        start = Offset(cx, size.height * 0.16f),
+                        end = Offset(cx, size.height * 0.56f),
+                        strokeWidth = 2.2f,
+                        cap = StrokeCap.Round
+                    )
+                    drawCircle(
+                        color = innerColor.copy(alpha = 0.92f),
+                        radius = size.minDimension * 0.11f,
+                        center = Offset(cx, size.height * 0.62f)
+                    )
+                }
+            }
+            ToolType.FOUNTAIN_SOFT -> {
+                Text(
+                    text = "2",
+                    color = innerColor.copy(alpha = 0.95f),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.ExtraBold,
+                    modifier = Modifier.padding(top = 1.dp)
+                )
+            }
+            ToolType.BALLPOINT -> {
+                val dotSize = when {
+                    preset.strokeWidth >= 8f -> 9.dp
+                    preset.strokeWidth >= 4.5f -> 6.dp
+                    else -> 4.dp
+                }
+                Box(
+                    modifier = Modifier
+                        .size(dotSize)
+                        .clip(CircleShape)
+                        .background(innerColor.copy(alpha = 0.9f))
+                )
+            }
+            ToolType.BRUSH -> {
+                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawLine(
+                        color = innerColor.copy(alpha = 0.92f),
+                        start = Offset(size.width * 0.28f, size.height * 0.72f),
+                        end = Offset(size.width * 0.72f, size.height * 0.28f),
+                        strokeWidth = 3.2f,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+            ToolType.PENCIL -> {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(innerColor.copy(alpha = 0.85f))
+                )
+            }
+            ToolType.HIGHLIGHTER -> {
+                androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawLine(
+                        color = innerColor.copy(alpha = 0.9f),
+                        start = Offset(size.width * 0.24f, size.height * 0.62f),
+                        end = Offset(size.width * 0.76f, size.height * 0.38f),
+                        strokeWidth = 4.6f,
+                        cap = StrokeCap.Butt
+                    )
+                }
+            }
+            else -> {
+                Box(
+                    modifier = Modifier
+                        .size(5.dp)
+                        .clip(CircleShape)
+                        .background(innerColor.copy(alpha = 0.85f))
+                )
+            }
+        }
     }
 }

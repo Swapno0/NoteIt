@@ -553,7 +553,7 @@ class NoteRepository(
         pressureSensitivity: Float,
         smoothing: Float
     ): PenPresetEntity {
-        val count = penPresetDao.count()
+        val nextSortOrder = (penPresetDao.getAll().maxOfOrNull { it.sortOrder } ?: -1) + 1
         val preset = PenPresetEntity(
             id = UUID.randomUUID().toString(),
             label = label.ifBlank { toolType.displayName },
@@ -563,7 +563,7 @@ class NoteRepository(
             opacity = opacity,
             pressureSensitivity = pressureSensitivity,
             smoothing = smoothing,
-            sortOrder = count
+            sortOrder = nextSortOrder
         )
         penPresetDao.upsert(preset)
         notifyChanged()
@@ -571,7 +571,33 @@ class NoteRepository(
     }
 
     suspend fun deletePenPreset(id: String) {
-        penPresetDao.deleteById(id)
+        db.withTransaction {
+            penPresetDao.deleteById(id)
+            val remaining = penPresetDao.getAll().mapIndexed { index, preset ->
+                preset.copy(sortOrder = index)
+            }
+            if (remaining.isNotEmpty()) {
+                penPresetDao.upsertAll(remaining)
+            }
+        }
+        notifyChanged()
+    }
+
+    suspend fun reorderPenPresets(orderedIds: List<String>) {
+        db.withTransaction {
+            val all = penPresetDao.getAll()
+            if (all.size <= 1) return@withTransaction
+            val byId = all.associateBy { it.id }
+            val ordered = LinkedHashSet<PenPresetEntity>()
+            orderedIds.forEach { id ->
+                byId[id]?.let { ordered.add(it) }
+            }
+            all.forEach { ordered.add(it) }
+            val repacked = ordered.toList().mapIndexed { idx, preset ->
+                preset.copy(sortOrder = idx)
+            }
+            penPresetDao.upsertAll(repacked)
+        }
         notifyChanged()
     }
 

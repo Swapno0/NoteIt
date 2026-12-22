@@ -31,6 +31,7 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ShapeType
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
+import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -65,6 +66,7 @@ data class EditorUiState(
     val resetZoomTrigger: Int = 0,
     val isFullscreen: Boolean = false,
     val toolbarDock: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
+    val toolbarConfig: ToolbarConfig = ToolbarConfig(),
     val openPopoverTool: ToolType? = null,
     val secondaryNotebookId: String? = null,
     val secondaryCurrentPageIndex: Int = 0,
@@ -136,6 +138,7 @@ class EditorViewModel(
             val prefs = prefsRepo.current()
             _state.value = _state.value.copy(
                 toolbarDock = prefs.toolbarDockPosition,
+                toolbarConfig = prefs.toolbarConfig,
                 toolConfig = _state.value.toolConfig.copy(
                     palmRejectionMode = prefs.palmRejectionMode,
                     pageScrollDirection = prefs.pageScrollDirection,
@@ -145,6 +148,15 @@ class EditorViewModel(
                     threeFingerRedoEnabled = prefs.threeFingerRedoEnabled
                 )
             )
+            prefsRepo.preferencesFlow.collect { updated ->
+                val cur = _state.value
+                if (cur.toolbarDock != updated.toolbarDockPosition || cur.toolbarConfig != updated.toolbarConfig) {
+                    _state.value = cur.copy(
+                        toolbarDock = updated.toolbarDockPosition,
+                        toolbarConfig = updated.toolbarConfig
+                    )
+                }
+            }
         }
 
         viewModelScope.launch {
@@ -749,12 +761,34 @@ class EditorViewModel(
                 pressureSensitivity = cfg.pressureSensitivity,
                 smoothing = cfg.smoothing
             )
+            prefsRepo.setPenPresetsUpdatedAt(System.currentTimeMillis())
             _state.value = _state.value.copy(statusMessage = "Saved to pen favorites")
         }
     }
 
     fun deletePreset(id: String) {
-        viewModelScope.launch { repo.deletePenPreset(id) }
+        viewModelScope.launch {
+            repo.deletePenPreset(id)
+            prefsRepo.setPenPresetsUpdatedAt(System.currentTimeMillis())
+        }
+    }
+
+    fun reorderPresets(orderedIds: List<String>) {
+        viewModelScope.launch {
+            repo.reorderPenPresets(orderedIds)
+            prefsRepo.setPenPresetsUpdatedAt(System.currentTimeMillis())
+        }
+    }
+
+    fun updateToolbarConfig(config: ToolbarConfig) {
+        _state.value = _state.value.copy(toolbarConfig = config)
+        viewModelScope.launch { prefsRepo.setToolbarConfig(config) }
+    }
+
+    fun resetToolbarConfig() {
+        val defaults = ToolbarConfig()
+        _state.value = _state.value.copy(toolbarConfig = defaults)
+        viewModelScope.launch { prefsRepo.setToolbarConfig(defaults) }
     }
 
     fun setInkColor(argb: Long) {

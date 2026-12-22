@@ -1105,32 +1105,40 @@ class DriveSyncManager(
 
     private suspend fun syncAccountPenPresets(token: String, appDataItems: List<RemoteDriveItem>) {
         val localPresets = repository.getAllPenPresets()
+        val localUpdatedAt = prefsRepo.current().penPresetsUpdatedAtMs
         val remoteMeta = appDataItems.firstOrNull {
             !it.trashed && (it.itemKind == DriveSyncPlanner.KIND_PEN_PRESETS || it.name == PEN_PRESETS_GZ_FILE)
         }
-        if (remoteMeta != null && localPresets.size <= 5) {
-            runCatching {
+        if (remoteMeta != null) {
+            val shouldApplyCloud = runCatching {
                 val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
                 val cloud = PageContentSerializer.json.decodeFromString<AccountPresetsPayload>(raw)
-                if (cloud.presets.isNotEmpty()) {
+                if (cloud.presets.isNotEmpty() &&
+                    ((localUpdatedAt == 0L && localPresets.size <= 5) || cloud.updatedAt > localUpdatedAt)
+                ) {
                     repository.replacePenPresetsFromCloud(
                         cloud.presets.map { p ->
                             PenPresetEntity(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
                         }
                     )
-                    return
+                    prefsRepo.setPenPresetsUpdatedAt(cloud.updatedAt)
+                    true
+                } else {
+                    false
                 }
-            }
+            }.getOrDefault(false)
+            if (shouldApplyCloud) return
         }
         if (localPresets.isNotEmpty()) {
+            val uploadTs = maxOf(localUpdatedAt, System.currentTimeMillis())
             val payload = AccountPresetsPayload(
-                updatedAt = System.currentTimeMillis(),
+                updatedAt = uploadTs,
                 presets = localPresets.map { p ->
                     PenPresetBundle(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
                 }
             )
             val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
-            runCatching {
+            val uploaded = runCatching {
                 apiClient.uploadAppDataFile(
                     token = token,
                     existingFileId = remoteMeta?.id,
@@ -1139,6 +1147,9 @@ class DriveSyncManager(
                     bytes = compressed,
                     appProperties = mapOf("noteit_id" to "account-pen-presets", "noteit_kind" to DriveSyncPlanner.KIND_PEN_PRESETS)
                 )
+            }.isSuccess
+            if (uploaded) {
+                prefsRepo.setPenPresetsUpdatedAt(uploadTs)
             }
         }
     }

@@ -4,6 +4,7 @@ import com.noteit.app.ink.InkBrushFactory
 import com.noteit.app.ink.InkBrushTuning
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.SelectionSet
+import com.noteit.app.ink.StrokeSmoother
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
@@ -118,5 +119,42 @@ class InkBrushPhysicsTest {
         val newCopy = duped.strokes.last()
         assertNull(newCopy.inkInputBatchBase64)
         assertNull(newCopy.inkMeshBase64)
+    }
+
+    @Test
+    fun fountainSoftIsInkPenHybridAndRoundTripsInSerializer() {
+        assertTrue(ToolType.FOUNTAIN_SOFT.isInkPen)
+        assertTrue(ToolType.FOUNTAIN_SOFT.isDrawingTool)
+        assertEquals("Fountain 2", ToolType.FOUNTAIN_SOFT.displayName)
+        assertEquals(1.0f, InkBrushTuning.FOUNTAIN_SOFT_CORNER_ROUNDING, 0.0001f)
+
+        // Compare nib/pressure modulation range along horizontal vs vertical directions
+        val baseW = 6f
+        val fountainMin = StrokeSmoother.computeSegmentRadius(baseW, ToolType.FOUNTAIN, 0.1f, 1.0f, 0.8f, dx = 10f, dy = 8f)
+        val fountainMax = StrokeSmoother.computeSegmentRadius(baseW, ToolType.FOUNTAIN, 0.9f, 0.1f, 0.8f, dx = -8f, dy = 10f)
+        val softMin = StrokeSmoother.computeSegmentRadius(baseW, ToolType.FOUNTAIN_SOFT, 0.1f, 1.0f, 0.8f, dx = 10f, dy = 8f)
+        val softMax = StrokeSmoother.computeSegmentRadius(baseW, ToolType.FOUNTAIN_SOFT, 0.9f, 0.1f, 0.8f, dx = -8f, dy = 10f)
+        val ballMin = StrokeSmoother.computeSegmentRadius(baseW, ToolType.BALLPOINT, 0.1f, 1.0f, 0.8f, dx = 10f, dy = 8f)
+        val ballMax = StrokeSmoother.computeSegmentRadius(baseW, ToolType.BALLPOINT, 0.9f, 0.1f, 0.8f, dx = -8f, dy = 10f)
+
+        val fountainRange = fountainMax - fountainMin
+        val softRange = softMax - softMin
+        val ballRange = ballMax - ballMin
+        assertTrue("Expected FOUNTAIN_SOFT range ($softRange) > BALLPOINT ($ballRange)", softRange > ballRange)
+        assertTrue("Expected FOUNTAIN_SOFT range ($softRange) < FOUNTAIN ($fountainRange)", softRange < fountainRange)
+
+        val page = PageContent(
+            strokes = listOf(
+                InkStroke(
+                    id = "fountain-2-1",
+                    toolType = ToolType.FOUNTAIN_SOFT,
+                    colorArgb = 0xFF2563EB,
+                    strokeWidth = 5f,
+                    points = listOf(StrokePoint(0f, 0f, 0.4f, 100L), StrokePoint(10f, 12f, 0.7f, 116L))
+                )
+            )
+        )
+        val decoded = PageContentSerializer.decode(PageContentSerializer.encode(page))
+        assertEquals(ToolType.FOUNTAIN_SOFT, decoded.strokes.single().toolType)
     }
 }

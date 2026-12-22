@@ -162,6 +162,18 @@ object StrokeSmoother {
                 val raw = nibFactor * pressureFactor * velocityThin
                 1f + (raw - 1f) * max(sens, 0.55f)
             }
+            ToolType.FOUNTAIN_SOFT -> {
+                // Rounder, smoother hybrid between fountain pen and ballpoint
+                val hasDir = (dx * dx + dy * dy) > 0.01f
+                val nibFactor = if (hasDir) {
+                    val strokeAngle = atan2(dy.toDouble(), dx.toDouble())
+                    0.86f + 0.20f * abs(sin(strokeAngle - FOUNTAIN_NIB_ANGLE_RAD)).toFloat()
+                } else 0.95f
+                val velocityThin = (1f - (velocityPxPerMs * 0.14f)).coerceIn(0.82f, 1.08f)
+                val pressureFactor = 0.58f + clampedPressure * 0.88f
+                val raw = nibFactor * pressureFactor * velocityThin
+                1f + (raw - 1f) * max(sens, 0.35f)
+            }
             ToolType.BRUSH -> {
                 val velocityThin = (1f - (velocityPxPerMs * 0.22f)).coerceIn(0.50f, 1.14f)
                 val pressureFactor = 0.22f + clampedPressure * 2.15f
@@ -230,12 +242,19 @@ object StrokeSmoother {
             val instantVel = stepDist / dt
             lastVelocity = lastVelocity * 0.6f + instantVel * 0.4f
 
-            // Expressive start/end taper for Fountain and Brush
+            // Expressive start/end taper for Fountain and Brush; softer rounded taper for Fountain 2
             val progress = i.toFloat() / points.lastIndex.toFloat()
-            val endTaper = if (toolType == ToolType.FOUNTAIN || toolType == ToolType.BRUSH) {
-                val tail = min(progress, 1f - progress)
-                if (tail < 0.09f && points.size > 5) 0.42f + (tail / 0.09f) * 0.58f else 1f
-            } else 1f
+            val endTaper = when (toolType) {
+                ToolType.FOUNTAIN, ToolType.BRUSH -> {
+                    val tail = min(progress, 1f - progress)
+                    if (tail < 0.09f && points.size > 5) 0.42f + (tail / 0.09f) * 0.58f else 1f
+                }
+                ToolType.FOUNTAIN_SOFT -> {
+                    val tail = min(progress, 1f - progress)
+                    if (tail < 0.07f && points.size > 5) 0.72f + (tail / 0.07f) * 0.28f else 1f
+                }
+                else -> 1f
+            }
 
             val radius = computeSegmentRadius(
                 baseWidth = baseWidth,

@@ -89,7 +89,7 @@ fun ToolSettingsPopover(
             when {
                 tool.isInkPen -> {
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(ToolType.FOUNTAIN, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
+                        listOf(ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
                             FilterChip(
                                 selected = config.toolType == pen,
                                 onClick = { onSelectTool(pen) },

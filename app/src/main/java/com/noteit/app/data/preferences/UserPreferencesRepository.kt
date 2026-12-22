@@ -8,14 +8,17 @@ import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
+import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.encodeToString
 
 private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "noteit_prefs")
 
@@ -27,6 +30,7 @@ data class UserPreferences(
     val twoFingerUndoEnabled: Boolean = true,
     val threeFingerRedoEnabled: Boolean = true,
     val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
+    val toolbarConfig: ToolbarConfig = ToolbarConfig(),
     val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
     val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
     val defaultPaperColorHex: String = "#FFFFFF",
@@ -35,7 +39,8 @@ data class UserPreferences(
     val autoSyncEnabled: Boolean = true,
     val exportPdfOnSync: Boolean = true,
     val lastSyncTimestampMs: Long = 0L,
-    val lastSyncMessage: String = "Not synced yet"
+    val lastSyncMessage: String = "Not synced yet",
+    val penPresetsUpdatedAtMs: Long = 0L
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -47,6 +52,7 @@ class UserPreferencesRepository(private val context: Context) {
         val TWO_FINGER_UNDO = booleanPreferencesKey("two_finger_undo")
         val THREE_FINGER_REDO = booleanPreferencesKey("three_finger_redo")
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
+        val TOOLBAR_CONFIG_JSON = stringPreferencesKey("toolbar_config_json")
         val PAGE_SCROLL_DIR = stringPreferencesKey("page_scroll_direction")
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val DEFAULT_PAPER_COLOR = stringPreferencesKey("default_paper_color")
@@ -56,9 +62,13 @@ class UserPreferencesRepository(private val context: Context) {
         val EXPORT_PDF_ON_SYNC = booleanPreferencesKey("export_pdf_on_sync")
         val LAST_SYNC_TS = longPreferencesKey("last_sync_ts")
         val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
+        val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
+        val toolbarConfig = p[Keys.TOOLBAR_CONFIG_JSON]?.let { raw ->
+            runCatching { PageContentSerializer.json.decodeFromString<ToolbarConfig>(raw) }.getOrNull()
+        } ?: ToolbarConfig()
         UserPreferences(
             themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.SYSTEM),
             palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
@@ -67,6 +77,7 @@ class UserPreferencesRepository(private val context: Context) {
             twoFingerUndoEnabled = p[Keys.TWO_FINGER_UNDO] ?: true,
             threeFingerRedoEnabled = p[Keys.THREE_FINGER_REDO] ?: true,
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
+            toolbarConfig = toolbarConfig,
             pageScrollDirection = parseEnum(p[Keys.PAGE_SCROLL_DIR], PageScrollDirection.VERTICAL),
             defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
             defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
@@ -75,7 +86,8 @@ class UserPreferencesRepository(private val context: Context) {
             autoSyncEnabled = p[Keys.AUTO_SYNC] ?: true,
             exportPdfOnSync = p[Keys.EXPORT_PDF_ON_SYNC] ?: true,
             lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
-            lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet"
+            lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet",
+            penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L
         )
     }
 
@@ -107,6 +119,15 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {
         context.dataStore.edit { it[Keys.TOOLBAR_DOCK] = position.name }
+    }
+
+    suspend fun setToolbarConfig(config: ToolbarConfig) {
+        val encoded = PageContentSerializer.json.encodeToString(config)
+        context.dataStore.edit { it[Keys.TOOLBAR_CONFIG_JSON] = encoded }
+    }
+
+    suspend fun setPenPresetsUpdatedAt(timestampMs: Long) {
+        context.dataStore.edit { it[Keys.PEN_PRESETS_UPDATED_AT] = timestampMs }
     }
 
     suspend fun setPageScrollDirection(direction: PageScrollDirection) {

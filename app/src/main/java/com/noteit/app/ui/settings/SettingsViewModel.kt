@@ -9,6 +9,7 @@ import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
+import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
@@ -122,6 +123,14 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun setToolbarDock(dock: ToolbarDockPosition) {
         viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
+    }
+
+    fun setToolbarConfig(config: ToolbarConfig) {
+        viewModelScope.launch { prefsRepo.setToolbarConfig(config) }
+    }
+
+    fun resetToolbarConfig() {
+        viewModelScope.launch { prefsRepo.setToolbarConfig(ToolbarConfig()) }
     }
 
     fun setPageScrollDirection(direction: PageScrollDirection) {

@@ -70,6 +70,7 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
 import com.noteit.app.ui.theme.NoteItTheme
 import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.ui.editor.ToolbarCustomizationDialog
 import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.theme.DriveBlue
@@ -89,6 +90,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showSetupGuide by remember { mutableStateOf(false) }
+    var showCustomizeToolbar by remember { mutableStateOf(false) }
 
     LaunchedEffect(updateState) {
         val ready = updateState as? UpdateCheckState.ReadyToInstall ?: return@LaunchedEffect
@@ -249,6 +251,13 @@ fun SettingsScreen(
                             label = { Text(dock.displayName) }
                         )
                     }
+                }
+
+                OutlinedButton(
+                    onClick = { showCustomizeToolbar = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Customize Editor Toolbar")
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
@@ -513,6 +522,17 @@ fun SettingsScreen(
             confirmButton = {
                 TextButton(onClick = { showSetupGuide = false }) { Text("Got it") }
             }
+        )
+    }
+
+    if (showCustomizeToolbar) {
+        ToolbarCustomizationDialog(
+            toolbarConfig = prefs.toolbarConfig,
+            toolbarDock = prefs.toolbarDockPosition,
+            onUpdateConfig = viewModel::setToolbarConfig,
+            onResetConfig = viewModel::resetToolbarConfig,
+            onUpdateDock = viewModel::setToolbarDock,
+            onDismiss = { showCustomizeToolbar = false }
         )
     }
 }

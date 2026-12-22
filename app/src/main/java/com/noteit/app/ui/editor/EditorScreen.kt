@@ -134,6 +134,7 @@ fun EditorScreen(
     var showAddPage by remember { mutableStateOf(false) }
     var showPageOverview by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
     var showInsertBlockDialog by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
@@ -304,11 +305,14 @@ fun EditorScreen(
                         isVertical = false,
                         isFloating = false,
                         toolConfig = state.toolConfig,
+                        toolbarConfig = state.toolbarConfig,
                         presets = presets,
                         onSelectTool = viewModel::selectTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
+                        onReorderPresets = viewModel::reorderPresets,
+                        onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") }
@@ -324,11 +328,14 @@ fun EditorScreen(
                         isVertical = true,
                         isFloating = false,
                         toolConfig = state.toolConfig,
+                        toolbarConfig = state.toolbarConfig,
                         presets = presets,
                         onSelectTool = viewModel::selectTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
+                        onReorderPresets = viewModel::reorderPresets,
+                        onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") }
@@ -399,11 +406,14 @@ fun EditorScreen(
                                     isVertical = false,
                                     isFloating = true,
                                     toolConfig = state.toolConfig,
+                                    toolbarConfig = state.toolbarConfig,
                                     presets = presets,
                                     onSelectTool = viewModel::selectTool,
                                     onApplyPreset = viewModel::applyPreset,
                                     onSavePreset = viewModel::saveCurrentAsPreset,
                                     onDeletePreset = viewModel::deletePreset,
+                                    onReorderPresets = viewModel::reorderPresets,
+                                    onCustomizeToolbar = { showCustomizeToolbar = true },
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setStrokeWidth,
                                     onPickImage = { imagePicker.launch("image/*") },
@@ -683,11 +693,14 @@ fun EditorScreen(
                         isVertical = true,
                         isFloating = false,
                         toolConfig = state.toolConfig,
+                        toolbarConfig = state.toolbarConfig,
                         presets = presets,
                         onSelectTool = viewModel::selectTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
+                        onReorderPresets = viewModel::reorderPresets,
+                        onCustomizeToolbar = { showCustomizeToolbar = true },
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") }
@@ -729,10 +742,28 @@ fun EditorScreen(
             onUpdateStyle = { t, c -> viewModel.updateCurrentPageStyle(t, c) },
             onUpdateDock = viewModel::setToolbarDock,
             onUpdateScrollDirection = viewModel::setPageScrollDirection,
+            onCustomizeToolbar = {
+                showMoreSheet = false
+                showCustomizeToolbar = true
+            },
             onClearPage = {
                 viewModel.clearCurrentPage()
                 showMoreSheet = false
             }
+        )
+    }
+
+    if (showCustomizeToolbar) {
+        ToolbarCustomizationDialog(
+            toolbarConfig = state.toolbarConfig,
+            toolbarDock = state.toolbarDock,
+            presets = presets,
+            onUpdateConfig = viewModel::updateToolbarConfig,
+            onResetConfig = viewModel::resetToolbarConfig,
+            onUpdateDock = viewModel::setToolbarDock,
+            onReorderPresets = viewModel::reorderPresets,
+            onDeletePreset = viewModel::deletePreset,
+            onDismiss = { showCustomizeToolbar = false }
         )
     }
 
@@ -887,6 +918,7 @@ private fun PageOptionsDialog(
     onUpdateStyle: (PaperTemplate, String) -> Unit,
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
+    onCustomizeToolbar: () -> Unit,
     onClearPage: () -> Unit
 ) {
     var selectedTemplate by remember { mutableStateOf(currentTemplate) }
@@ -923,6 +955,13 @@ private fun PageOptionsDialog(
                             label = { Text(pos.displayName) }
                         )
                     }
+                }
+
+                OutlinedButton(
+                    onClick = onCustomizeToolbar,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Customize Toolbar…")
                 }
 
                 if (!isPdfPage) {

@@ -72,6 +72,18 @@ object InkBrushTuning {
     const val FOUNTAIN_SPEED_MIN_MULTIPLIER = 0.74f
     const val FOUNTAIN_SPEED_MAX_BRUSHES_PER_SEC = 48f
 
+    /** Fountain Pen 2: rounder smooth hybrid of fountain pen and ballpoint. */
+    const val FOUNTAIN_SOFT_SCALE_X = 0.92f
+    const val FOUNTAIN_SOFT_SCALE_Y = 1.04f
+    const val FOUNTAIN_SOFT_CORNER_ROUNDING = 1.0f
+    const val FOUNTAIN_SOFT_ROTATION_DEG = 25f
+    const val FOUNTAIN_SOFT_ORIENTATION_SWING_RAD = 0.18f
+    const val FOUNTAIN_SOFT_SIZE_MIN = 0.58f
+    const val FOUNTAIN_SOFT_SIZE_MAX = 1.48f
+    const val FOUNTAIN_SOFT_SPEED_MIN_MULTIPLIER = 0.86f
+    const val FOUNTAIN_SOFT_SPEED_MAX_BRUSHES_PER_SEC = 52f
+    const val FOUNTAIN_SOFT_PRESSURE_DAMPING_SECONDS = 0.018f
+
     /** Ballpoint subtle pressure range. */
     const val BALLPOINT_SIZE_MIN = 0.82f
     const val BALLPOINT_SIZE_MAX = 1.20f
@@ -259,6 +271,7 @@ object InkBrushFactory {
 
         val family = when (toolType) {
             ToolType.FOUNTAIN -> buildFountainFamily(sens, inputModel)
+            ToolType.FOUNTAIN_SOFT -> buildFountainSoftFamily(sens, inputModel)
             ToolType.BALLPOINT -> buildBallpointFamily(sens, inputModel)
             ToolType.BRUSH -> buildBrushPenFamily(sens, inputModel)
             ToolType.PENCIL -> buildPencilFamily(sens, inputModel)
@@ -353,6 +366,67 @@ object InkBrushFactory {
             scaleY = InkBrushTuning.FOUNTAIN_SCALE_Y,
             cornerRounding = InkBrushTuning.FOUNTAIN_CORNER_ROUNDING,
             rotationDegrees = InkBrushTuning.FOUNTAIN_ROTATION_DEG,
+            behaviors = behaviors
+        )
+        return BrushFamily(
+            coats = listOf(BrushCoat(tip, BrushPaint(selfOverlap = SelfOverlap.ANY))),
+            inputModel = inputModel
+        )
+    }
+
+    private fun buildFountainSoftFamily(
+        sensitivity: Float,
+        inputModel: BrushFamily.InputModel
+    ): BrushFamily {
+        val effectiveSens = sensitivity.coerceAtLeast(0.25f)
+        val behaviors = listOf(
+            pressureSizeBehavior(
+                minMultiplier = InkBrushTuning.FOUNTAIN_SOFT_SIZE_MIN,
+                maxMultiplier = InkBrushTuning.FOUNTAIN_SOFT_SIZE_MAX,
+                sensitivity = effectiveSens,
+                easing = EasingFunction.Predefined.EASE_IN_OUT
+            ),
+            // Gentle velocity thinning for smooth rounded strokes without sharp nib edges
+            BrushBehavior(
+                TargetNode(
+                    target = TargetNode.Target.SIZE_MULTIPLIER,
+                    targetModifierRangeStart = 1.0f,
+                    targetModifierRangeEnd = InkBrushTuning.FOUNTAIN_SOFT_SPEED_MIN_MULTIPLIER,
+                    input = DampingNode(
+                        dampOver = ProgressDomain.TIME_IN_SECONDS,
+                        strength = InkBrushTuning.FOUNTAIN_SOFT_PRESSURE_DAMPING_SECONDS,
+                        input = SourceNode(
+                            source = SourceNode.Source.SPEED_IN_MULTIPLES_OF_BRUSH_SIZE_PER_SECOND,
+                            sourceValueRangeStart = 0f,
+                            sourceValueRangeEnd = InkBrushTuning.FOUNTAIN_SOFT_SPEED_MAX_BRUSHES_PER_SEC
+                        )
+                    )
+                )
+            ),
+            // Subtle orientation swing keeping edges soft and balanced
+            BrushBehavior(
+                TargetNode(
+                    target = TargetNode.Target.ROTATION_OFFSET_IN_RADIANS,
+                    targetModifierRangeStart = -InkBrushTuning.FOUNTAIN_SOFT_ORIENTATION_SWING_RAD,
+                    targetModifierRangeEnd = InkBrushTuning.FOUNTAIN_SOFT_ORIENTATION_SWING_RAD,
+                    input = DampingNode(
+                        dampOver = ProgressDomain.TIME_IN_SECONDS,
+                        strength = InkBrushTuning.ORIENTATION_DAMPING_SECONDS,
+                        input = SourceNode(
+                            source = SourceNode.Source.ORIENTATION_ABOUT_ZERO_IN_RADIANS,
+                            sourceValueRangeStart = -PI.toFloat(),
+                            sourceValueRangeEnd = PI.toFloat()
+                        )
+                    )
+                )
+            ),
+            StockBrushes.predictionFadeOutBehavior
+        )
+        val tip = BrushTip(
+            scaleX = InkBrushTuning.FOUNTAIN_SOFT_SCALE_X,
+            scaleY = InkBrushTuning.FOUNTAIN_SOFT_SCALE_Y,
+            cornerRounding = InkBrushTuning.FOUNTAIN_SOFT_CORNER_ROUNDING,
+            rotationDegrees = InkBrushTuning.FOUNTAIN_SOFT_ROTATION_DEG,
             behaviors = behaviors
         )
         return BrushFamily(
