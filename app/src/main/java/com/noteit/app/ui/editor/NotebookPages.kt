@@ -72,26 +72,33 @@ internal fun rememberPageLookup(
         val previews = mutableMapOf<Int, PagePreviewData>()
         fun lookup(position: Int): PagePreviewData? {
             val page = pages.getOrNull(position) ?: return null
-            return previews.getOrPut(position) {
-                val resolvedPdf = page.effectivePdfFileName(pdfName)
-                val bmp = if (resolvedPdf != null && page.pdfPageIndex != null) {
-                    loaded[resolvedPdf to page.pdfPageIndex]
-                } else null
-                val widthPt = page.widthPt.coerceAtLeast(300f)
-                val storedHeight = page.heightPt.coerceAtLeast(300f)
-                val heightPt = if (bmp != null && !bmp.isRecycled) {
-                    val bmpRatio = bmp.height.toFloat() / bmp.width.coerceAtLeast(1).toFloat()
-                    val storedRatio = storedHeight / widthPt
-                    if (abs(bmpRatio - storedRatio) / storedRatio.coerceAtLeast(0.01f) > 0.03f) {
-                        (widthPt * bmpRatio).coerceAtLeast(300f)
-                    } else storedHeight
-                } else storedHeight
-                PagePreviewData(
-                    page.id, widthPt, heightPt,
-                    PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED,
-                    page.paperColorHex, content(page), bmp
-                )
+            val latestContent = content(page)
+            val existing = previews[position]
+            if (existing != null && existing.pageId == page.id) {
+                return if (existing.content === latestContent) {
+                    existing
+                } else {
+                    existing.copy(content = latestContent).also { previews[position] = it }
+                }
             }
+            val resolvedPdf = page.effectivePdfFileName(pdfName)
+            val bmp = if (resolvedPdf != null && page.pdfPageIndex != null) {
+                loaded[resolvedPdf to page.pdfPageIndex]
+            } else null
+            val widthPt = page.widthPt.coerceAtLeast(300f)
+            val storedHeight = page.heightPt.coerceAtLeast(300f)
+            val heightPt = if (bmp != null && !bmp.isRecycled) {
+                val bmpRatio = bmp.height.toFloat() / bmp.width.coerceAtLeast(1).toFloat()
+                val storedRatio = storedHeight / widthPt
+                if (abs(bmpRatio - storedRatio) / storedRatio.coerceAtLeast(0.01f) > 0.03f) {
+                    (widthPt * bmpRatio).coerceAtLeast(300f)
+                } else storedHeight
+            } else storedHeight
+            return PagePreviewData(
+                page.id, widthPt, heightPt,
+                PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED,
+                page.paperColorHex, latestContent, bmp
+            ).also { previews[position] = it }
         }
         ::lookup
     }

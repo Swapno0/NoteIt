@@ -231,7 +231,12 @@ fun SecondaryNotePane(
             hasUnsavedEdits = false
             pendingSavePageId = null
             pendingSaveContent = null
-            repo.savePageContentDetached(notebookId, pid, content)
+            repo.savePageContentDetached(
+                notebookId = notebookId,
+                pageId = pid,
+                content = content,
+                onStored = { stored -> secondaryLastJson.put(pid, stored) }
+            )
         }
     }
 
@@ -292,12 +297,20 @@ fun SecondaryNotePane(
                 val decoded = withContext(Dispatchers.Default) {
                     PageContentSerializer.decode(page.contentJson)
                 }
-                lastLocalJson = page.contentJson
-                secondaryContentCache.put(page.id, decoded)
-                secondaryLastJson.put(page.id, page.contentJson)
+                if (pendingSavePageId != page.id) {
+                    secondaryContentCache.put(page.id, decoded)
+                    secondaryLastJson.put(page.id, page.contentJson)
+                }
                 decoded
             } else {
                 currentContent
+            }
+            val stillOnSamePage = pages.getOrNull(pageIndex)?.id == page.id
+            if (jsonChangedRemotely && (!stillOnSamePage || hasUnsavedEdits || saveJob?.isActive == true)) {
+                return@collect
+            }
+            if (jsonChangedRemotely) {
+                lastLocalJson = page.contentJson
             }
             val merged = SyncedBlockMerger.mergeIntoPage(base, syncedMap)
             if (merged != currentContent) {
@@ -928,6 +941,40 @@ fun SecondaryNotePane(
                         currentContent = updated
                         contentVersion++
                         saveAndPropagate(updated)
+                    },
+                    onStrokesCommittedToPage = { targetIdx, targetPageId, strokes ->
+                        val targetPage = (targetPageId?.let { id -> pages.firstOrNull { it.id == id } })
+                            ?: pages.getOrNull(targetIdx)
+                            ?: return@HandwritingCanvas
+                        val base = secondaryContentCache.get(targetPage.id)?.let {
+                            SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                        } ?: if (pages.getOrNull(pageIndex)?.id == targetPage.id) {
+                            currentContent
+                        } else {
+                            PageContentSerializer.decode(targetPage.contentJson).let {
+                                SyncedBlockMerger.mergeIntoPage(it, syncedBlocks)
+                            }
+                        }
+                        val existingIds = base.strokes.mapTo(HashSet(base.strokes.size)) { it.id }
+                        val fresh = strokes.filter { it.id !in existingIds }
+                        if (fresh.isEmpty()) return@HandwritingCanvas
+                        val updated = base.copy(strokes = base.strokes + fresh)
+                        secondaryContentCache.put(targetPage.id, updated)
+                        container.driveSyncManager.markEditedInEditor()
+                        repo.savePageContentDetached(
+                            notebookId = notebookId,
+                            pageId = targetPage.id,
+                            content = updated,
+                            onStored = { stored -> secondaryLastJson.put(targetPage.id, stored) }
+                        )
+                        secondaryCacheVersion++
+                        if (pages.getOrNull(pageIndex)?.id == targetPage.id) {
+                            undoManager.record(base)
+                            canUndo = undoManager.canUndo
+                            canRedo = undoManager.canRedo
+                            currentContent = updated
+                            contentVersion++
+                        }
                     },
                     onSelectionChanged = { activeSelection = it },
                     onRequestTextInput = { px, py, existing ->

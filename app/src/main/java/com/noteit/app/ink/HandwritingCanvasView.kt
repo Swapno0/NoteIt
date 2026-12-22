@@ -101,7 +101,113 @@ data class CapturedRegion(
 
 private data class LaserPoint(val x: Float, val y: Float, val createdAtMs: Long)
 
+internal data class PageStrokeTarget(
+    val pageIndex: Int,
+    val pageId: String?
+) {
+    val key: String get() = pageId ?: "idx:$pageIndex"
+}
+
+internal data class PageStrokeBatch(
+    val target: PageStrokeTarget,
+    val strokes: List<InkStroke>
+)
+
+internal class PagePendingStrokeBuffer {
+    private val byPage = HashMap<String, LinkedHashMap<String, InkStroke>>()
+
+    fun addAll(pageKey: String, strokes: List<InkStroke>) {
+        if (strokes.isEmpty()) return
+        val bucket = byPage.getOrPut(pageKey) { LinkedHashMap() }
+        for (stroke in strokes) {
+            bucket[stroke.id] = stroke
+        }
+    }
+
+    fun mergeForPage(pageKey: String, content: PageContent): PageContent {
+        val bucket = byPage[pageKey] ?: return content
+        if (bucket.isEmpty()) {
+            byPage.remove(pageKey)
+            return content
+        }
+        val presentIds = if (content.strokes.isEmpty()) {
+            emptySet()
+        } else {
+            content.strokes.mapTo(HashSet(content.strokes.size)) { it.id }
+        }
+        if (presentIds.isNotEmpty()) {
+            bucket.keys.removeAll(presentIds)
+        }
+        if (bucket.isEmpty()) {
+            byPage.remove(pageKey)
+            return content
+        }
+        val missing = bucket.values.filter { it.id !in presentIds }
+        return if (missing.isEmpty()) content else content.copy(strokes = content.strokes + missing)
+    }
+
+    fun reconcileContent(
+        pageKey: String,
+        incoming: PageContent,
+        current: PageContent,
+        versionChanged: Boolean
+    ): PageContent {
+        val bucket = byPage[pageKey] ?: return incoming
+        if (bucket.isNotEmpty() && incoming.strokes.isNotEmpty()) {
+            val committedIds = incoming.strokes.mapTo(HashSet(incoming.strokes.size)) { it.id }
+            bucket.keys.removeAll(committedIds)
+        }
+        if (bucket.isEmpty()) {
+            byPage.remove(pageKey)
+            return incoming
+        }
+        return if (versionChanged) {
+            // Preserve pending wet-to-dry strokes across intermediate echoes, unless this update
+            // is an explicit shrink (undo/clear/erase) rather than a delayed save echo.
+            val looksLikeUndoOrReset = incoming.strokes.size < current.strokes.size - bucket.size
+            if (looksLikeUndoOrReset) {
+                byPage.remove(pageKey)
+                incoming
+            } else {
+                val present = incoming.strokes.mapTo(HashSet(incoming.strokes.size)) { it.id }
+                val missing = bucket.values.filter { it.id !in present }
+                if (missing.isEmpty()) incoming else incoming.copy(strokes = incoming.strokes + missing)
+            }
+        } else {
+            incoming
+        }
+    }
+
+    fun clearAll() {
+        byPage.clear()
+    }
+}
+
+internal fun partitionFinishedStrokesByPage(
+    entries: List<Pair<PageStrokeTarget, InkStroke>>,
+    currentTarget: PageStrokeTarget
+): Pair<List<InkStroke>, List<PageStrokeBatch>> {
+    val currentStrokes = ArrayList<InkStroke>()
+    val otherGrouped = LinkedHashMap<String, Pair<PageStrokeTarget, MutableList<InkStroke>>>()
+    for ((target, stroke) in entries) {
+        if (target.key == currentTarget.key) {
+            currentStrokes.add(stroke)
+        } else {
+            val entry = otherGrouped.getOrPut(target.key) { target to ArrayList() }
+            entry.second.add(stroke)
+        }
+    }
+    val otherBatches = if (otherGrouped.isEmpty()) {
+        emptyList()
+    } else {
+        otherGrouped.values.map { (target, list) -> PageStrokeBatch(target, list) }
+    }
+    return currentStrokes to otherBatches
+}
+
 private data class ActiveInkMeta(
+    val pageIndex: Int,
+    val pageId: String?,
     val toolType: ToolType,
     val colorArgb: Long,
     val strokeWidth: Float,
@@ -134,7 +240,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var inProgressStrokesView: InProgressStrokesView? = null
     private val activeInkMeta = mutableMapOf<InProgressStrokeId, ActiveInkMeta>()
     private var activeWetStrokeId: InProgressStrokeId? = null
-    private val pendingFinishedStrokes = LinkedHashMap<String, InkStroke>()
+    private val pendingStrokeBuffer = PagePendingStrokeBuffer()
     private val wetMaskPath = Path()
     private val renderNodeScaleMatrix = Matrix()
     private val adjacentScaleMatrix = Matrix()
@@ -148,21 +254,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
             if (strokes.isEmpty()) return
             val wetView = inProgressStrokesView
-            val previous = pageContent
-            val finishedModels = ArrayList<InkStroke>(strokes.size)
-            val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
+            val converted = ArrayList<Pair<PageStrokeTarget, InkStroke>>(strokes.size)
 
             for ((inProgressId, nativeStroke) in strokes) {
-                val meta = activeInkMeta.remove(inProgressId) ?: ActiveInkMeta(
-                    toolType = toolConfig.toolType.takeIf { it.isDrawingTool } ?: ToolType.FOUNTAIN,
-                    colorArgb = toolConfig.colorArgb,
-                    strokeWidth = toolConfig.strokeWidth,
-                    opacity = toolConfig.opacity,
-                    pressureSensitivity = toolConfig.pressureSensitivity,
-                    smoothing = toolConfig.smoothing,
-                    isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex),
-                    startTimestampMs = System.currentTimeMillis()
-                )
+                val meta = activeInkMeta.remove(inProgressId) ?: continue
                 val strokeId = UUID.randomUUID().toString()
                 val model = InkStrokeBridge.toInkStrokeModel(
                     id = strokeId,
@@ -177,18 +272,39 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     includeEncodedMesh = false,
                     baseTimestampMs = meta.startTimestampMs
                 )
-                if (model.id !in existingIds) {
-                    finishedModels.add(model)
-                    pendingFinishedStrokes[model.id] = model
-                }
+                converted.add(PageStrokeTarget(meta.pageIndex, meta.pageId) to model)
             }
 
-            if (finishedModels.isNotEmpty()) {
-                val updated = previous.copy(strokes = previous.strokes + finishedModels)
-                pageContent = updated
-                cacheDirty = true
-                invalidate()
-                onContentMutated?.invoke(previous, updated)
+            if (converted.isNotEmpty()) {
+                val currentTarget = currentPageTarget()
+                val (currentPageModels, otherPageBatches) = partitionFinishedStrokesByPage(converted, currentTarget)
+                var mutatedAny = false
+
+                if (currentPageModels.isNotEmpty()) {
+                    val previous = pageContent
+                    val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
+                    val freshCurrent = currentPageModels.filter { it.id !in existingIds }
+                    if (freshCurrent.isNotEmpty()) {
+                        pendingStrokeBuffer.addAll(currentTarget.key, freshCurrent)
+                        val updated = previous.copy(strokes = previous.strokes + freshCurrent)
+                        pageContent = updated
+                        cacheDirty = true
+                        mutatedAny = true
+                        onContentMutated?.invoke(previous, updated)
+                    }
+                }
+
+                for (batch in otherPageBatches) {
+                    if (batch.strokes.isNotEmpty()) {
+                        pendingStrokeBuffer.addAll(batch.target.key, batch.strokes)
+                        mutatedAny = true
+                        onStrokesCommittedToPage?.invoke(batch.target.pageIndex, batch.target.pageId, batch.strokes)
+                    }
+                }
+
+                if (mutatedAny) {
+                    invalidate()
+                }
             }
 
             // Remove finished strokes from wet overlay in the exact same UI run loop (zero blink / zero double draw).
@@ -320,7 +436,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     // panX / panY are the active sheet's origin in viewport pixels.
     private var currentPageIndex = 0
+    private var currentPageId: String? = null
     private var pageAt: (Int) -> PagePreviewData? = { null }
+
+    private fun currentPageTarget(): PageStrokeTarget = PageStrokeTarget(currentPageIndex, currentPageId)
     private val horizontal get() = toolConfig.pageScrollDirection == PageScrollDirection.HORIZONTAL
     private val gap = 12f * resources.displayMetrics.density
     private var velocityTracker: VelocityTracker? = null
@@ -400,6 +519,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     // Callbacks
     var onContentMutated: ((previous: PageContent, updated: PageContent) -> Unit)? = null
+    var onStrokesCommittedToPage: ((pageIndex: Int, pageId: String?, strokes: List<InkStroke>) -> Unit)? = null
     var onSelectionChanged: ((SelectionSet) -> Unit)? = null
     var onRequestTextInput: ((pageX: Float, pageY: Float, existing: CanvasTextBox?) -> Unit)? = null
     var onZoomChanged: ((zoomPercent: Int) -> Unit)? = null
@@ -577,27 +697,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setContent(content: PageContent, version: Long) {
-        // Remove any pending strokes once the authoritative ViewModel/DB state includes them.
-        if (pendingFinishedStrokes.isNotEmpty() && content.strokes.isNotEmpty()) {
-            val committedIds = content.strokes.mapTo(HashSet(content.strokes.size)) { it.id }
-            pendingFinishedStrokes.keys.removeAll(committedIds)
-        }
-
-        val resolvedContent = if (pendingFinishedStrokes.isNotEmpty() && version != contentVersion) {
-            // Preserve pending wet-to-dry strokes across intermediate echoes, unless this update
-            // is an explicit shrink (undo/clear/erase) rather than a delayed save echo.
-            val looksLikeUndoOrReset = content.strokes.size < pageContent.strokes.size - pendingFinishedStrokes.size
-            if (looksLikeUndoOrReset) {
-                pendingFinishedStrokes.clear()
-                content
-            } else {
-                val present = content.strokes.mapTo(HashSet(content.strokes.size)) { it.id }
-                val missing = pendingFinishedStrokes.values.filter { it.id !in present }
-                if (missing.isEmpty()) content else content.copy(strokes = content.strokes + missing)
-            }
-        } else {
-            content
-        }
+        val resolvedContent = pendingStrokeBuffer.reconcileContent(
+            pageKey = currentPageTarget().key,
+            incoming = content,
+            current = pageContent,
+            versionChanged = version != contentVersion
+        )
 
         // Avoid redundant rebuild when EditorViewModel echoes back the stroke we just rendered
         if (resolvedContent == pageContent) {
@@ -677,14 +782,43 @@ class HandwritingCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
+    private fun finalizeOrCancelPageTransientWorkBeforeSwitch() {
+        snapHandler.removeCallbacks(snapRunnable)
+        snappedPreviewShape = null
+        activeWetStrokeId?.let { wetId ->
+            activeInkMeta.remove(wetId)
+            runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
+            activeWetStrokeId = null
+        }
+        activePoints.clear()
+        predictedPoints.clear()
+        clearLiveLayer()
+
+        if (eraseJobInFlight || eraseFinishPending || pendingEraseSegments.isNotEmpty() || pendingEraseSnapshot != null) {
+            eraseGestureGeneration++
+            pendingEraseSegments.clear()
+            eraseFinishPending = false
+            eraseJobInFlight = false
+            lastEraserPoint = null
+            val startSnap = pendingEraseSnapshot
+            pendingEraseSnapshot = null
+            if (startSnap != null && startSnap != pageContent) {
+                // Commit partial erase to the outgoing page before replacing pageContent.
+                onContentMutated?.invoke(startSnap, pageContent)
+            }
+        }
+    }
+
     fun setPages(index: Int, lookup: (Int) -> PagePreviewData?, images: File?) {
         val lookupChanged = pageAt !== lookup
         pageAt = lookup
         val sheet = lookup(index) ?: return
-        val jumped = index != currentPageIndex
+        val indexJumped = index != currentPageIndex
+        val jumped = indexJumped || (currentPageId != null && sheet.pageId != currentPageId)
         if (jumped) {
+            finalizeOrCancelPageTransientWorkBeforeSwitch()
             flushWetStrokesBeforeTransform()
-            pendingFinishedStrokes.clear()
+            contentVersion = -1L
             if (capturedRegion != null || captureStart != null) {
                 resetCaptureState()
                 onCapturedRegionChanged?.invoke(null)
@@ -695,8 +829,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
         }
         currentPageIndex = index
+        currentPageId = sheet.pageId
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
-        if (jumped) {
+        if (indexJumped) {
             resetZoom()
         } else if (lookupChanged) {
             invalidate()
@@ -747,17 +882,23 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF) {
+        finalizeOrCancelPageTransientWorkBeforeSwitch()
         flushWetStrokesBeforeTransform()
-        pendingFinishedStrokes.clear()
         currentPageIndex = index
+        currentPageId = sheet.pageId
+        contentVersion = -1L
         val zoom = viewScale
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, imageDir)
         viewScale = zoom
         panX = bounds.left
         panY = bounds.top
-        pageContent = sheet.content
+        pageContent = pendingStrokeBuffer.mergeForPage(currentPageTarget().key, sheet.content)
         activeSelection = SelectionSet()
         selectedBlockId = null
+        if (selectedImageId != null) {
+            selectedImageId = null
+            onImageSelected?.invoke(null)
+        }
         laserTrail.clear()
         cacheDirty = true
         onFocusPage(index, pageContent)
@@ -2245,6 +2386,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 lastSnapCheckY = py
 
                 if (useNativeWet) {
+                    activeWetStrokeId?.let { staleId ->
+                        activeInkMeta.remove(staleId)
+                        runCatching { wetView?.cancelStroke(staleId, null) }
+                        activeWetStrokeId = null
+                    }
                     updateMatrices()
                     // Leave maskPath null: mutating an INVERSE_WINDING maskPath triggers BlendMode.CLEAR issues on V33/HWUI.
                     wetView?.maskPath = null
@@ -2267,7 +2413,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     }.getOrNull()
                     if (startedId != null) {
                         activeWetStrokeId = startedId
+                        val resolvedPageId = currentPageId ?: pageAt(currentPageIndex)?.pageId
                         activeInkMeta[startedId] = ActiveInkMeta(
+                            pageIndex = currentPageIndex,
+                            pageId = resolvedPageId,
                             toolType = effectiveTool,
                             colorArgb = toolConfig.colorArgb,
                             strokeWidth = toolConfig.strokeWidth,
@@ -2537,6 +2686,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (eraseJobInFlight || pendingEraseSegments.isEmpty()) return
         if (eraserExecutor.isShutdown) return
         val gen = eraseGestureGeneration
+        val targetPageKey = currentPageTarget().key
         val segments = pendingEraseSegments.toList()
         pendingEraseSegments.clear()
         val strokesSnapshot = pageContent.strokes
@@ -2569,7 +2719,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             post {
                 eraseJobInFlight = false
-                if (gen != eraseGestureGeneration) return@post
+                if (gen != eraseGestureGeneration || targetPageKey != currentPageTarget().key) return@post
                 if (result.changed) {
                     pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
                     cacheDirty = true
@@ -3148,6 +3298,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         snapHandler.removeCallbacks(snapRunnable)
         inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
         activeInkMeta.clear()
+        pendingStrokeBuffer.clearAll()
         activeWetStrokeId = null
         eraserExecutor.shutdownNow()
         velocityTracker?.recycle()
@@ -3229,6 +3380,7 @@ fun HandwritingCanvas(
     resetZoomTrigger: Int = 0,
     currentPageIndex: Int = 0,
     onContentMutated: (previous: PageContent, updated: PageContent) -> Unit,
+    onStrokesCommittedToPage: (pageIndex: Int, pageId: String?, strokes: List<InkStroke>) -> Unit = { _, _, _ -> },
     onSelectionChanged: (SelectionSet) -> Unit,
     onRequestTextInput: (pageX: Float, pageY: Float, existing: CanvasTextBox?) -> Unit,
     onZoomChanged: (Int) -> Unit,
@@ -3260,13 +3412,14 @@ fun HandwritingCanvas(
         update = { container ->
             val view = container.canvasView
             view.onFocusPage = onFocusPage
+            view.onContentMutated = onContentMutated
+            view.onStrokesCommittedToPage = onStrokesCommittedToPage
             view.setPages(currentPageIndex, pageAt, imageDir)
             view.setToolConfig(toolConfig)
             view.setContent(content, contentVersion)
             view.setSelection(selection)
             view.setSelectedBlockId(selectedBlockId)
             view.setSelectedImageId(selectedImageId)
-            view.onContentMutated = onContentMutated
             view.onSelectionChanged = onSelectionChanged
             view.onRequestTextInput = onRequestTextInput
             view.onZoomChanged = onZoomChanged

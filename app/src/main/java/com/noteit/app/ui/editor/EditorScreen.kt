@@ -504,6 +504,7 @@ fun EditorScreen(
                                 currentPageIndex = state.currentPageIndex,
                                 onFocusPage = viewModel::focusPage,
                                 onContentMutated = viewModel::onContentMutated,
+                                onStrokesCommittedToPage = viewModel::onStrokesCommittedToPage,
                                 onSelectionChanged = viewModel::setSelection,
                                 onRequestTextInput = { px, py, existing ->
                                     textEditRequest = TextEditRequest(px, py, existing)

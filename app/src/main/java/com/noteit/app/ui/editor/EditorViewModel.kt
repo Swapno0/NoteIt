@@ -24,6 +24,7 @@ import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.EraserMode
+import com.noteit.app.model.InkStroke
 import com.noteit.app.model.NotionColor
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.NotionTemplates
@@ -113,6 +114,7 @@ class EditorViewModel(
 
     private val undoManagers = LruCache<String, UndoRedoManager>(MAX_UNDO_PAGES)
     private val dirtyPageIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
+    private val inFlightDetachedSaves = mutableMapOf<String, Int>()
     private val inFlightDecodes: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val pageContentCache = object : LruCache<String, PageContent>(MAX_CACHED_PAGES) {
         override fun entryRemoved(
@@ -126,6 +128,9 @@ class EditorViewModel(
             }
         }
     }
+
+    private fun hasInFlightSave(pageId: String): Boolean =
+        synchronized(inFlightDetachedSaves) { (inFlightDetachedSaves[pageId] ?: 0) > 0 }
     private var latestSyncedBlocks: Map<String, SyncedBlockPayload> = emptyMap()
     private val lastSavedFingerprintByPage = LruCache<String, String>(MAX_SAVED_JSON_ENTRIES)
     private var saveJob: Job? = null
@@ -198,72 +203,89 @@ class EditorViewModel(
                 pages to syncedMap
             }.collect { (pages, syncedMap) ->
                 latestSyncedBlocks = syncedMap
-                val cur = _state.value
+                val curBefore = _state.value
                 // Discard stale cached ink when another pane edits a neighboring page.
                 pages.forEachIndexed { index, page ->
-                    val before = cur.pages.getOrNull(index)
+                    val before = curBefore.pages.getOrNull(index)
                     if (before?.id == page.id && before.contentJson != page.contentJson &&
-                        page.id !in dirtyPageIds &&
+                        page.id !in dirtyPageIds && !hasInFlightSave(page.id) &&
                         computeContentFingerprint(page.contentJson) != lastSavedFingerprintByPage.get(page.id)
                     ) {
                         pageContentCache.remove(page.id)
                     }
                 }
-                val safeIdx = cur.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
-                val page = pages.getOrNull(safeIdx)
-                val isNewPage = page?.id != cur.pages.getOrNull(cur.currentPageIndex)?.id
+                val safeIdxBefore = curBefore.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                val page = pages.getOrNull(safeIdxBefore)
+                val isNewPage = page?.id != curBefore.pages.getOrNull(curBefore.currentPageIndex)?.id
                 val pageFingerprint = page?.let { computeContentFingerprint(it.contentJson) }
 
                 val needsDecode = page != null &&
+                    page.id !in dirtyPageIds && !hasInFlightSave(page.id) &&
                     (isNewPage || (saveJob?.isActive != true && pageFingerprint != lastSavedFingerprintByPage.get(page.id)))
-                val baseContent = if (page == null) {
+                val decodedBase = if (page == null) {
                     PageContent()
                 } else if (needsDecode) {
                     // Decode large JSON off the Main Thread so opening a rich notebook never freezes or ANRs
                     val decoded = withContext(Dispatchers.Default) {
                         PageContentSerializer.decode(page.contentJson)
                     }
-                    if (pageFingerprint != null) {
-                        lastSavedFingerprintByPage.put(page.id, pageFingerprint)
-                    }
-                    if (page.strokeCount != decoded.strokes.size) {
-                        launch(Dispatchers.IO) {
-                            repo.updatePageStrokeCount(page.id, decoded.strokes.size)
+                    if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                        if (pageFingerprint != null) {
+                            lastSavedFingerprintByPage.put(page.id, pageFingerprint)
                         }
+                        if (page.strokeCount != decoded.strokes.size) {
+                            launch(Dispatchers.IO) {
+                                repo.updatePageStrokeCount(page.id, decoded.strokes.size)
+                            }
+                        }
+                        decoded
+                    } else {
+                        null
                     }
-                    decoded
                 } else {
-                    cur.currentContent
+                    curBefore.currentContent
                 }
 
-                val mergedContent = SyncedBlockMerger.mergeIntoPage(baseContent, syncedMap)
-                val contentChanged = isNewPage || mergedContent != cur.currentContent
-                if (page != null && contentChanged) {
-                    pageContentCache.put(page.id, mergedContent)
-                    if (mergedContent.images.isNotEmpty()) {
-                        StrokeCanvasRenderer.preloadImages(imageDir, mergedContent.images)
+                val mergedDecoded = decodedBase?.let { SyncedBlockMerger.mergeIntoPage(it, syncedMap) }
+                if (page != null && mergedDecoded != null && needsDecode &&
+                    page.id !in dirtyPageIds && !hasInFlightSave(page.id)
+                ) {
+                    pageContentCache.put(page.id, mergedDecoded)
+                    if (mergedDecoded.images.isNotEmpty()) {
+                        StrokeCanvasRenderer.preloadImages(imageDir, mergedDecoded.images)
                     }
                     // Pre-warm native Jetpack Ink stroke meshes off the Main Thread before the first onDraw()
                     val isDark = page.pdfPageIndex == null &&
                         PaperColorPalette.isDarkPaper(page.paperColorHex)
-                    if (mergedContent.strokes.isNotEmpty()) {
+                    if (mergedDecoded.strokes.isNotEmpty()) {
                         withContext(Dispatchers.Default) {
-                            mergedContent.strokes.forEach { stroke ->
+                            mergedDecoded.strokes.forEach { stroke ->
                                 InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
                             }
                         }
                     }
                 }
 
+                // Re-read state after off-thread suspensions so concurrent focusPage / stroke commits are never clobbered.
+                val cur = _state.value
+                val safeIdx = cur.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
+                val activePage = pages.getOrNull(safeIdx)
+                val canApplyToActive = activePage != null &&
+                    activePage.id == page?.id &&
+                    mergedDecoded != null &&
+                    activePage.id !in dirtyPageIds &&
+                    !hasInFlightSave(activePage.id) &&
+                    cur.contentVersion == curBefore.contentVersion
+                val contentChanged = canApplyToActive && (isNewPage || mergedDecoded != cur.currentContent)
                 val nextVersion = if (contentChanged) ++versionCounter else cur.contentVersion
 
                 _state.value = cur.copy(
                     pages = pages,
                     currentPageIndex = safeIdx,
-                    currentContent = if (contentChanged) mergedContent else cur.currentContent,
+                    currentContent = if (contentChanged) mergedDecoded!! else cur.currentContent,
                     contentVersion = nextVersion,
-                    canUndo = page?.let { undoManager(it.id).canUndo } ?: false,
-                    canRedo = page?.let { undoManager(it.id).canRedo } ?: false
+                    canUndo = activePage?.let { undoManager(it.id).canUndo } ?: false,
+                    canRedo = activePage?.let { undoManager(it.id).canRedo } ?: false
                 )
 
                 // Pre-decode neighboring pages off-thread so scrolling never decodes in onDraw()
@@ -310,7 +332,7 @@ class EditorViewModel(
         viewModelScope.launch(Dispatchers.Default) {
             try {
                 val decoded = PageContentSerializer.decode(page.contentJson)
-                if (page.id !in dirtyPageIds) {
+                if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
                     pageContentCache.put(page.id, decoded)
                     lastSavedFingerprintByPage.put(page.id, computeContentFingerprint(page.contentJson))
                 }
@@ -329,7 +351,7 @@ class EditorViewModel(
                     _cachedPageVersion.value = _cachedPageVersion.value + 1L
                     val cur = _state.value
                     val activePage = cur.pages.getOrNull(cur.currentPageIndex)
-                    if (activePage?.id == page.id && page.id !in dirtyPageIds) {
+                    if (activePage?.id == page.id && page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
                         val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
                         if (merged != cur.currentContent) {
                             _state.value = cur.copy(
@@ -373,15 +395,13 @@ class EditorViewModel(
         val page = pages.getOrNull(index) ?: return
         flushSaveImmediately()
         val um = undoManager(page.id)
-        val effectiveContent = if (content.isEmpty && page.id !in dirtyPageIds &&
+        val effectiveContent = pageContentCache.get(page.id)?.let {
+            SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
+        } ?: if (content.isEmpty && page.id !in dirtyPageIds &&
             page.contentJson.isNotEmpty() && page.contentJson != "{}"
         ) {
-            pageContentCache.get(page.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: run {
-                schedulePageDecode(page)
-                content
-            }
+            schedulePageDecode(page)
+            content
         } else {
             content
         }
@@ -516,6 +536,39 @@ class EditorViewModel(
         )
         container.driveSyncManager.markEditedInEditor()
         scheduleDebouncedSave(page.id, updated)
+    }
+
+    fun onStrokesCommittedToPage(pageIndex: Int, pageId: String?, strokes: List<InkStroke>) {
+        if (strokes.isEmpty()) return
+        val cur = _state.value
+        val targetPage = (pageId?.let { id -> cur.pages.firstOrNull { it.id == id } })
+            ?: cur.pages.getOrNull(pageIndex)
+            ?: return
+        val isCurrent = targetPage.id == cur.pages.getOrNull(cur.currentPageIndex)?.id
+        val baseRaw = pageContentCache.get(targetPage.id)
+            ?: if (isCurrent) cur.currentContent else PageContentSerializer.decode(targetPage.contentJson)
+        val previous = SyncedBlockMerger.mergeIntoPage(baseRaw, latestSyncedBlocks)
+        val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
+        val fresh = strokes.filter { it.id !in existingIds }
+        if (fresh.isEmpty()) return
+
+        val updated = previous.copy(strokes = previous.strokes + fresh)
+        val um = undoManager(targetPage.id)
+        um.record(previous)
+        pageContentCache.put(targetPage.id, updated)
+        container.driveSyncManager.markEditedInEditor()
+        scheduleDebouncedSave(targetPage.id, updated)
+        _cachedPageVersion.value = _cachedPageVersion.value + 1L
+
+        val latestCur = _state.value
+        if (latestCur.pages.getOrNull(latestCur.currentPageIndex)?.id == targetPage.id) {
+            _state.value = latestCur.copy(
+                currentContent = updated,
+                contentVersion = ++versionCounter,
+                canUndo = um.canUndo,
+                canRedo = um.canRedo
+            )
+        }
     }
 
     fun undo() {
@@ -1417,12 +1470,18 @@ class EditorViewModel(
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(400L)
-            val encoded = withContext(Dispatchers.Default) {
-                PageContentSerializer.encode(content)
+            val pendingIds = synchronized(dirtyPageIds) { dirtyPageIds.toList() }
+            for (id in pendingIds) {
+                val latest = pageContentCache.get(id) ?: if (id == pageId) content else continue
+                val encoded = withContext(Dispatchers.Default) {
+                    PageContentSerializer.encode(latest)
+                }
+                val stored = repo.savePageContentEncoded(notebookId, id, encoded, latest.strokes.size)
+                lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored))
+                if (pageContentCache.get(id) === latest) {
+                    dirtyPageIds.remove(id)
+                }
             }
-            val stored = repo.savePageContentEncoded(notebookId, pageId, encoded, content.strokes.size)
-            lastSavedFingerprintByPage.put(pageId, computeContentFingerprint(stored))
-            dirtyPageIds.remove(pageId)
         }
     }
 
@@ -1455,12 +1514,23 @@ class EditorViewModel(
         if (toSave.isEmpty()) return false
         val remaining = AtomicInteger(toSave.size)
         toSave.forEach { (id, content) ->
+            synchronized(inFlightDetachedSaves) {
+                inFlightDetachedSaves[id] = (inFlightDetachedSaves[id] ?: 0) + 1
+            }
             repo.savePageContentDetached(
                 notebookId = notebookId,
                 pageId = id,
                 content = content,
                 onStored = { stored -> lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored)) },
                 onComplete = {
+                    synchronized(inFlightDetachedSaves) {
+                        val next = (inFlightDetachedSaves[id] ?: 1) - 1
+                        if (next <= 0) {
+                            inFlightDetachedSaves.remove(id)
+                        } else {
+                            inFlightDetachedSaves[id] = next
+                        }
+                    }
                     if (remaining.decrementAndGet() == 0) {
                         onLastComplete?.invoke()
                     }
