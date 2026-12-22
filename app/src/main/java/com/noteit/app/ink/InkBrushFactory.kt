@@ -73,16 +73,16 @@ object InkBrushTuning {
     const val FOUNTAIN_SPEED_MAX_BRUSHES_PER_SEC = 48f
 
     /** Fountain Pen 2: rounder smooth hybrid of fountain pen and ballpoint. */
-    const val FOUNTAIN_SOFT_SCALE_X = 0.92f
-    const val FOUNTAIN_SOFT_SCALE_Y = 1.04f
+    const val FOUNTAIN_SOFT_SCALE_X = 0.72f
+    const val FOUNTAIN_SOFT_SCALE_Y = 1.12f
     const val FOUNTAIN_SOFT_CORNER_ROUNDING = 1.0f
-    const val FOUNTAIN_SOFT_ROTATION_DEG = 25f
-    const val FOUNTAIN_SOFT_ORIENTATION_SWING_RAD = 0.18f
-    const val FOUNTAIN_SOFT_SIZE_MIN = 0.58f
-    const val FOUNTAIN_SOFT_SIZE_MAX = 1.48f
-    const val FOUNTAIN_SOFT_SPEED_MIN_MULTIPLIER = 0.86f
-    const val FOUNTAIN_SOFT_SPEED_MAX_BRUSHES_PER_SEC = 52f
-    const val FOUNTAIN_SOFT_PRESSURE_DAMPING_SECONDS = 0.018f
+    const val FOUNTAIN_SOFT_ROTATION_DEG = 35f
+    const val FOUNTAIN_SOFT_ORIENTATION_SWING_RAD = 0.34f
+    const val FOUNTAIN_SOFT_SIZE_MIN = 0.42f
+    const val FOUNTAIN_SOFT_SIZE_MAX = 1.68f
+    const val FOUNTAIN_SOFT_SPEED_MIN_MULTIPLIER = 0.78f
+    const val FOUNTAIN_SOFT_SPEED_MAX_BRUSHES_PER_SEC = 48f
+    const val FOUNTAIN_SOFT_PRESSURE_DAMPING_SECONDS = 0.016f
 
     /** Ballpoint subtle pressure range. */
     const val BALLPOINT_SIZE_MIN = 0.82f
@@ -378,7 +378,7 @@ object InkBrushFactory {
         sensitivity: Float,
         inputModel: BrushFamily.InputModel
     ): BrushFamily {
-        val effectiveSens = sensitivity.coerceAtLeast(0.25f)
+        val effectiveSens = sensitivity.coerceAtLeast(0.32f)
         val behaviors = listOf(
             pressureSizeBehavior(
                 minMultiplier = InkBrushTuning.FOUNTAIN_SOFT_SIZE_MIN,
