@@ -849,7 +849,8 @@ class DriveSyncManager(
 
         val embeddedImages = mutableMapOf<String, String>()
         val pageBundles = pages.sortedBy { it.pageIndex }.map { p ->
-            val content = PageContentSerializer.decode(p.contentJson)
+            val content = PageContentSerializer.decodeOrNull(p.contentJson)
+                ?: error("Could not read page ${p.pageIndex + 1}. Sync stopped to protect the stored copy.")
             content.images.forEach { img ->
                 val file = repository.imageFile(img.fileName)
                 if (file.exists() && file.length() < 4_000_000L && !embeddedImages.containsKey(img.fileName)) {

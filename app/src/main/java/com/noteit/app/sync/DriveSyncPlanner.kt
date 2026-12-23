@@ -183,7 +183,7 @@ object DriveSyncPlanner {
             l.pageIndex == r.pageIndex &&
                 l.template == r.template &&
                 l.paperColorHex == r.paperColorHex &&
-                PageContentSerializer.decode(l.contentJson) == r.content
+                PageContentSerializer.decodeOrNull(l.contentJson) == r.content
         }
     }
 

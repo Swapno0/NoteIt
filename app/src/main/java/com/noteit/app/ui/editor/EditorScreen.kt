@@ -264,6 +264,18 @@ fun EditorScreen(
         runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
     } ?: PaperTemplate.RULED
 
+    var alignment by remember(viewModel) { mutableStateOf<AlignmentRequest?>(null) }
+    fun openAlignment(ids: Set<String>?) {
+        if (currentPage == null || state.pageRead != PageRead.READY) return
+        viewModel.dismissPopover()
+        alignment = AlignmentRequest(currentPage, state.currentContent, state.contentVersion, ids)
+    }
+    alignment?.let { request ->
+        HandwritingAlignmentDialog(request, onDismiss = { alignment = null }) { updated ->
+            viewModel.applyAlignment(request, updated)
+        }
+    }
+
     fun sharePdf(file: java.io.File) {
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         val intent = Intent(Intent.ACTION_SEND).apply {
@@ -437,6 +449,7 @@ fun EditorScreen(
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
+                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
@@ -464,6 +477,7 @@ fun EditorScreen(
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
+                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
@@ -553,6 +567,7 @@ fun EditorScreen(
                                 }
                             )
 
+                            PageReadOverlay(state.pageRead, viewModel::retryPageRead)
                             if (showPalette) {
                                 InkPalettePicker(
                                     initialColor = state.toolConfig.colorArgb,
@@ -602,6 +617,7 @@ fun EditorScreen(
                                     onReorderPresets = viewModel::reorderPresets,
                                     onCustomizeToolbar = { showCustomizeToolbar = true },
                                     onOpenPalette = openPalette,
+                                    onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
                                     savedColors = preferences.savedInkColors,
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setStrokeWidth,
@@ -742,8 +758,12 @@ fun EditorScreen(
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                        modifier = Modifier.horizontalScroll(rememberScrollState())
+                                            .padding(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
+                                        if (state.activeSelection.strokeIds.isNotEmpty()) {
+                                            AlignInkButton { openAlignment(state.activeSelection.strokeIds) }
+                                        }
                                         Text(
                                             "${state.activeSelection.totalCount} selected",
                                             style = MaterialTheme.typography.labelSmall,
@@ -1125,6 +1145,7 @@ fun EditorScreen(
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
+                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
@@ -1189,6 +1210,10 @@ fun EditorScreen(
             onCustomizeToolbar = {
                 showMoreSheet = false
                 showCustomizeToolbar = true
+            },
+            onAlignPage = {
+                showMoreSheet = false
+                openAlignment(null)
             },
             onInsertPdf = {
                 showMoreSheet = false
@@ -1479,6 +1504,7 @@ private fun PageOptionsDialog(
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
     onCustomizeToolbar: () -> Unit,
+    onAlignPage: () -> Unit,
     onInsertPdf: () -> Unit,
     onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
@@ -1524,6 +1550,10 @@ private fun PageOptionsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Customize Toolbar…")
+                }
+
+                OutlinedButton(onClick = onAlignPage, modifier = Modifier.fillMaxWidth()) {
+                    Text("Align handwriting on page…")
                 }
 
                 OutlinedButton(

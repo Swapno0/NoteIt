@@ -32,6 +32,7 @@ class PdfExportManager(
         val doc = PdfDocument()
         try {
             pages.sortedBy { it.pageIndex }.forEachIndexed { idx, page ->
+                val content = PageContentSerializer.decodeOrNull(page.contentJson) ?: return@withContext false
                 // Standard PDF points at 72dpi scaled down from logical 1200w canvas for clean print size
                 val pdfW = (page.widthPt * 0.5f).toInt().coerceAtLeast(300)
                 val pdfH = (page.heightPt * 0.5f).toInt().coerceAtLeast(300)
@@ -64,7 +65,6 @@ class PdfExportManager(
                 }
 
                 val isDark = bgBitmap == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
-                val content = PageContentSerializer.decode(page.contentJson)
                 // Always use vector Path rendering for PdfDocument canvases to avoid API 34+ drawMesh OOM blowups.
                 StrokeCanvasRenderer.renderPageContent(canvas, content, repository.imageDir, isDark, useInkRenderer = false)
 

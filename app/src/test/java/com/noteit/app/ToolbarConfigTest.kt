@@ -68,11 +68,19 @@ class ToolbarConfigTest {
     }
 
     @Test
+    fun olderToolbarPreferencesIncludeAlignmentByDefault() {
+        val config = PageContentSerializer.json.decodeFromString<ToolbarConfig>("""{"showQuickColors":false}""")
+        assertTrue(config.showHandwritingAlignment)
+        assertFalse(config.showQuickColors)
+    }
+
+    @Test
     fun toolbarConfigSerializesAndDeserializesRoundTrip() {
         val original = ToolbarConfig(
             toolOrder = listOf(ToolType.FOUNTAIN_SOFT, ToolType.FOUNTAIN, ToolType.BALLPOINT),
             hiddenTools = setOf(ToolType.LASER, ToolType.PENCIL),
             showQuickColors = false,
+            showHandwritingAlignment = false,
             showQuickThicknesses = true,
             showSavedPresets = false
         )

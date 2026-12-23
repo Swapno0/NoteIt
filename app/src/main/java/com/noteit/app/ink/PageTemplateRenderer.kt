@@ -45,9 +45,9 @@ object PageTemplateRenderer {
             PaperTemplate.BLANK -> Unit
 
             PaperTemplate.RULED -> {
-                val topMargin = 110f
-                val bottomMargin = 80f
-                val spacing = 54f
+                val topMargin = PaperRuling.RULED.first
+                val bottomMargin = PaperRuling.RULED.bottom
+                val spacing = PaperRuling.RULED.step
                 var y = topMargin
                 while (y <= height - bottomMargin) {
                     canvas.drawLine(0f, y, width, y, linePaint)
@@ -58,7 +58,7 @@ object PageTemplateRenderer {
             }
 
             PaperTemplate.GRID -> {
-                val step = 48f
+                val step = PaperRuling.GRID.step
                 var x = step
                 while (x < width) {
                     canvas.drawLine(x, 0f, x, height, linePaint)

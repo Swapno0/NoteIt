@@ -162,6 +162,7 @@ fun FloatingPenToolbar(
     onReorderPresets: (List<String>) -> Unit,
     onCustomizeToolbar: () -> Unit,
     onOpenPalette: () -> Unit,
+    onAlignHandwriting: () -> Unit,
     savedColors: List<Long>,
     onSelectColor: (Long) -> Unit,
     onSelectThickness: (Float) -> Unit,
@@ -290,6 +291,7 @@ fun FloatingPenToolbar(
                 if (toolbarConfig.showColorPalette) {
                     InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
                 }
+                if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
                 visibleTools.forEach { tool ->
                     ToolbarIconButton(
                         icon = toolIconFor(tool),
@@ -367,6 +369,7 @@ fun FloatingPenToolbar(
                 if (toolbarConfig.showColorPalette) {
                     InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
                 }
+                if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
                 visibleTools.forEach { tool ->
                     ToolbarIconButton(
                         icon = toolIconFor(tool),

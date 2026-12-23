@@ -346,7 +346,7 @@ class NoteRepository(
                     a.pageIndex == b.pageIndex &&
                         a.template == b.template &&
                         a.paperColorHex == b.paperColorHex &&
-                        PageContentSerializer.decode(a.contentJson) == PageContentSerializer.decode(b.contentJson)
+                        PageContentSerializer.decodeOrNull(a.contentJson)?.let { it == PageContentSerializer.decodeOrNull(b.contentJson) } == true
                 }
             }
             if (isExactDuplicate) {
@@ -442,7 +442,7 @@ class NoteRepository(
 
     private suspend fun deleteUnreferencedImages(candidates: Set<String>) = withContext(Dispatchers.IO) {
         if (candidates.isEmpty()) return@withContext
-        val referenced = collectAllReferencedImageFileNames()
+        val referenced = collectAllReferencedImageFileNames() ?: return@withContext
         candidates.forEach { name ->
             if (name !in referenced) {
                 runCatching { File(imageDir, name).delete() }
@@ -450,21 +450,18 @@ class NoteRepository(
         }
     }
 
-    private fun collectAllReferencedImageFileNames(): Set<String> {
+    private fun collectAllReferencedImageFileNames(): Set<String>? {
         val referenced = HashSet<String>()
         runCatching {
             val sqlDb = db.openHelper.readableDatabase
             sqlDb.query("SELECT contentJson FROM pages WHERE contentJson != '' AND contentJson != '{}'").use { cursor ->
                 while (cursor.moveToNext()) {
                     val raw = cursor.getString(0) ?: continue
-                    runCatching {
-                        PageContentSerializer.decode(raw).images.forEach { img ->
-                            referenced.add(img.fileName)
-                        }
-                    }
+                    val page = PageContentSerializer.decodeOrNull(raw) ?: return null
+                    page.images.forEach { img -> referenced.add(img.fileName) }
                 }
             }
-        }
+        }.getOrElse { return null }
         return referenced
     }
 
@@ -477,7 +474,7 @@ class NoteRepository(
         val files = imageDir.listFiles() ?: return@withContext 0
         if (files.isEmpty()) return@withContext 0
         val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
-        val referenced = collectAllReferencedImageFileNames()
+        val referenced = collectAllReferencedImageFileNames() ?: return@withContext 0
         var deleted = 0
         for (file in files) {
             if (file.isFile && file.lastModified() < cutoffMs && file.name !in referenced) {
@@ -810,7 +807,7 @@ class NoteRepository(
         val pages = pageDao.getPages(notebookId)
         if (pages.isEmpty()) return false
         val target = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return false
-        val current = PageContentSerializer.decode(target.contentJson)
+        val current = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(target.contentJson) } ?: return false
         val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
         val placed = block.copy(
             id = UUID.randomUUID().toString(),
@@ -945,7 +942,7 @@ class NoteRepository(
         val pages = pageDao.getPages(notebookId)
         if (pages.isEmpty()) return false
         val target = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return false
-        val current = PageContentSerializer.decode(target.contentJson)
+        val current = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(target.contentJson) } ?: return false
         val updated = current.copy(images = current.images + image)
         savePageContent(notebookId, target.id, updated)
         return true

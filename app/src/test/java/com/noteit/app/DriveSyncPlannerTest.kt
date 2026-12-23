@@ -181,6 +181,9 @@ class DriveSyncPlannerTest {
         assertTrue(DriveSyncPlanner.hasIdenticalNotebookContent("Welcome to NoteIt", localPages, identicalBundle))
         assertFalse(DriveSyncPlanner.hasIdenticalNotebookContent("Renamed", localPages, identicalBundle))
 
+        val unreadable = localPages.map { it.copy(contentJson = "{broken") }
+        assertFalse(DriveSyncPlanner.hasIdenticalNotebookContent("Welcome to NoteIt", unreadable, identicalBundle))
+
         val differentTemplate = identicalBundle.copy(
             pages = listOf(identicalBundle.pages.first().copy(template = "RULED"))
         )

@@ -1,6 +1,18 @@
 package com.noteit.app.ui.editor
 
 import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -101,5 +113,30 @@ internal fun rememberPageLookup(
             ).also { previews[position] = it }
         }
         ::lookup
+    }
+}
+
+enum class PageRead { LOADING, READY, FAILED }
+
+@Composable
+internal fun PageReadOverlay(state: PageRead, onRetry: () -> Unit) {
+    if (state == PageRead.READY) return
+    // A placeholder must never become an editable blank page.
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surface.copy(alpha = .94f)
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+            modifier = Modifier.padding(16.dp)
+        ) {
+            if (state == PageRead.LOADING) {
+                CircularProgressIndicator()
+            } else {
+                Text("Couldn’t load this page. Editing is paused to protect your notes.")
+                TextButton(onClick = onRetry) { Text("Retry") }
+            }
+        }
     }
 }

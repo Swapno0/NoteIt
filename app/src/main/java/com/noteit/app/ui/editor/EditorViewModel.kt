@@ -73,6 +73,7 @@ data class EditorUiState(
     val pages: List<PageEntity> = emptyList(),
     val currentPageIndex: Int = 0,
     val currentContent: PageContent = PageContent(),
+    val pageRead: PageRead = PageRead.LOADING,
     val contentVersion: Long = 0L,
     val toolConfig: CanvasToolConfig = CanvasToolConfig(),
     val activeSelection: SelectionSet = SelectionSet(),
@@ -115,6 +116,7 @@ class EditorViewModel(
     private val undoManagers = LruCache<String, UndoRedoManager>(MAX_UNDO_PAGES)
     private val dirtyPageIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val inFlightDetachedSaves = mutableMapOf<String, Int>()
+    private val failedReads = mutableSetOf<String>()
     private val inFlightDecodes: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val pageContentCache = object : LruCache<String, PageContent>(MAX_CACHED_PAGES) {
         override fun entryRemoved(
@@ -211,6 +213,7 @@ class EditorViewModel(
                         page.id !in dirtyPageIds && !hasInFlightSave(page.id) &&
                         computeContentFingerprint(page.contentJson) != lastSavedFingerprintByPage.get(page.id)
                     ) {
+                        failedReads.remove(page.id)
                         pageContentCache.remove(page.id)
                     }
                 }
@@ -227,8 +230,22 @@ class EditorViewModel(
                 } else if (needsDecode) {
                     // Decode large JSON off the Main Thread so opening a rich notebook never freezes or ANRs
                     val decoded = withContext(Dispatchers.Default) {
-                        PageContentSerializer.decode(page.contentJson)
+                        PageContentSerializer.decodeOrNull(page.contentJson)
                     }
+                    if (decoded == null) {
+                        val latest = _state.value
+                        if (latest.currentPageIndex == curBefore.currentPageIndex && latest.contentVersion == curBefore.contentVersion &&
+                            page.id !in dirtyPageIds && !hasInFlightSave(page.id)
+                        ) {
+                            failedReads.add(page.id)
+                            _state.value = latest.copy(pages = pages, currentPageIndex = safeIdxBefore,
+                                pageRead = PageRead.FAILED, canUndo = false, canRedo = false)
+                        } else {
+                            _state.value = latest.copy(pages = pages)
+                        }
+                        return@collect
+                    }
+                    failedReads.remove(page.id)
                     if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
                         if (pageFingerprint != null) {
                             lastSavedFingerprintByPage.put(page.id, pageFingerprint)
@@ -282,6 +299,7 @@ class EditorViewModel(
                 _state.value = cur.copy(
                     pages = pages,
                     currentPageIndex = safeIdx,
+                    pageRead = if (canApplyToActive && needsDecode) PageRead.READY else cur.pageRead,
                     currentContent = if (contentChanged) mergedDecoded!! else cur.currentContent,
                     contentVersion = nextVersion,
                     canUndo = activePage?.let { undoManager(it.id).canUndo } ?: false,
@@ -321,6 +339,7 @@ class EditorViewModel(
     }
 
     private fun schedulePageDecode(page: PageEntity) {
+        if (page.id in failedReads) return
         if (pageContentCache.get(page.id) != null) return
         if (page.contentJson.isEmpty() || page.contentJson == "{}") {
             pageContentCache.put(page.id, PageContent())
@@ -331,11 +350,27 @@ class EditorViewModel(
             PaperColorPalette.isDarkPaper(page.paperColorHex)
         viewModelScope.launch(Dispatchers.Default) {
             try {
-                val decoded = PageContentSerializer.decode(page.contentJson)
-                if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                val decoded = PageContentSerializer.decodeOrNull(page.contentJson)
+                val fingerprint = computeContentFingerprint(page.contentJson)
+                val accepted = withContext(Dispatchers.Main) {
+                    val cur = _state.value
+                    if (page.id in dirtyPageIds || hasInFlightSave(page.id) ||
+                        cur.pages.getOrNull(page.pageIndex)?.contentJson != page.contentJson ||
+                        cur.pages.getOrNull(page.pageIndex)?.id != page.id
+                    ) return@withContext false
+                    if (decoded == null) {
+                        failedReads.add(page.id)
+                        if (currentPage()?.id == page.id && cur.pageRead != PageRead.READY) {
+                            _state.value = cur.copy(pageRead = PageRead.FAILED)
+                        }
+                        return@withContext false
+                    }
+                    failedReads.remove(page.id)
                     pageContentCache.put(page.id, decoded)
-                    lastSavedFingerprintByPage.put(page.id, computeContentFingerprint(page.contentJson))
+                    lastSavedFingerprintByPage.put(page.id, fingerprint)
+                    true
                 }
+                if (!accepted || decoded == null) return@launch
                 if (decoded.images.isNotEmpty()) {
                     StrokeCanvasRenderer.preloadImages(imageDir, decoded.images)
                 }
@@ -351,10 +386,12 @@ class EditorViewModel(
                     _cachedPageVersion.value = _cachedPageVersion.value + 1L
                     val cur = _state.value
                     val activePage = cur.pages.getOrNull(cur.currentPageIndex)
-                    if (activePage?.id == page.id && page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                    if (activePage?.id == page.id && pageContentCache.get(page.id) === decoded &&
+                        page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
                         val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-                        if (merged != cur.currentContent) {
+                        if (merged != cur.currentContent || cur.pageRead != PageRead.READY) {
                             _state.value = cur.copy(
+                                pageRead = PageRead.READY,
                                 currentContent = merged,
                                 contentVersion = ++versionCounter
                             )
@@ -374,11 +411,30 @@ class EditorViewModel(
         }
     }
 
-    fun pageContent(page: PageEntity): PageContent {
-        val raw = pageContentCache.get(page.id) ?: PageContentSerializer.decode(page.contentJson).also {
-            pageContentCache.put(page.id, it)
+    fun retryPageRead() {
+        val page = currentPage() ?: return
+        failedReads.remove(page.id)
+        pageContentCache.remove(page.id)
+        _state.value = _state.value.copy(pageRead = PageRead.LOADING)
+        schedulePageDecode(page)
+    }
+
+    private suspend fun loadForEdit(page: PageEntity): PageContent? {
+        val cached = pageContentCache.get(page.id)
+        if (cached != null) return SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
+        val decoded = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(page.contentJson) }
+        if (decoded == null) {
+            _state.value = _state.value.copy(statusMessage = "Could not read page ${page.pageIndex + 1}. Edit cancelled.")
+            return null
         }
-        return SyncedBlockMerger.mergeIntoPage(raw, latestSyncedBlocks)
+        val row = _state.value.pages.getOrNull(page.pageIndex)
+        if (row?.id != page.id) return null
+        val latest = pageContentCache.get(page.id) ?: run {
+            if (row.contentJson != page.contentJson) return null
+            pageContentCache.put(page.id, decoded)
+            decoded
+        }
+        return SyncedBlockMerger.mergeIntoPage(latest, latestSyncedBlocks)
     }
 
     fun goToPage(index: Int) {
@@ -408,6 +464,11 @@ class EditorViewModel(
         _state.value = _state.value.copy(
             currentPageIndex = index,
             currentContent = effectiveContent,
+            pageRead = when {
+                pageContentCache.get(page.id) != null || page.contentJson.isBlank() || page.contentJson == "{}" -> PageRead.READY
+                page.id in failedReads -> PageRead.FAILED
+                else -> PageRead.LOADING
+            },
             contentVersion = ++versionCounter,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
@@ -482,8 +543,8 @@ class EditorViewModel(
             if (copy != null) {
                 container.driveSyncManager.markEditedInEditor()
                 val decoded = withContext(Dispatchers.Default) {
-                    PageContentSerializer.decode(copy.contentJson)
-                }
+                    PageContentSerializer.decodeOrNull(copy.contentJson)
+                } ?: return@launch
                 openInsertedPage(copy, decoded)
                 _state.value = _state.value.copy(
                     statusMessage = "Page duplicated"
@@ -523,8 +584,23 @@ class EditorViewModel(
         }
     }
 
+    internal fun applyAlignment(request: AlignmentRequest, updated: PageContent): Boolean {
+        val current = _state.value
+        if (current.pageRead != PageRead.READY ||
+            !request.matches(currentPage(), current.currentContent, current.contentVersion)) return false
+        onContentMutated(current.currentContent, updated)
+        return true
+    }
+
     fun onContentMutated(previous: PageContent, updated: PageContent) {
         val page = currentPage() ?: return
+        if (_state.value.pageRead != PageRead.READY) {
+            // A pen can land on a neighboring sheet before its decode completes.
+            if (_state.value.pageRead == PageRead.LOADING && updated.strokes.size > previous.strokes.size) {
+                onStrokesCommittedToPage(page.pageIndex, page.id, updated.strokes.drop(previous.strokes.size))
+            }
+            return
+        }
         val um = undoManager(page.id)
         um.record(previous)
         pageContentCache.put(page.id, updated)
@@ -541,13 +617,22 @@ class EditorViewModel(
     fun onStrokesCommittedToPage(pageIndex: Int, pageId: String?, strokes: List<InkStroke>) {
         if (strokes.isEmpty()) return
         val cur = _state.value
-        val targetPage = (pageId?.let { id -> cur.pages.firstOrNull { it.id == id } })
-            ?: cur.pages.getOrNull(pageIndex)
-            ?: return
+        val targetPage = if (pageId != null) cur.pages.firstOrNull { it.id == pageId } else cur.pages.getOrNull(pageIndex)
+        if (targetPage == null) return
         val isCurrent = targetPage.id == cur.pages.getOrNull(cur.currentPageIndex)?.id
-        val baseRaw = pageContentCache.get(targetPage.id)
-            ?: if (isCurrent) cur.currentContent else PageContentSerializer.decode(targetPage.contentJson)
-        val previous = SyncedBlockMerger.mergeIntoPage(baseRaw, latestSyncedBlocks)
+        val base = pageContentCache.get(targetPage.id)
+            ?: if (isCurrent && cur.pageRead == PageRead.READY) cur.currentContent else null
+        if (base != null) {
+            commitStrokes(targetPage, SyncedBlockMerger.mergeIntoPage(base, latestSyncedBlocks), strokes)
+        } else {
+            viewModelScope.launch {
+                val loaded = loadForEdit(targetPage) ?: return@launch
+                commitStrokes(targetPage, loaded, strokes)
+            }
+        }
+    }
+
+    private fun commitStrokes(targetPage: PageEntity, previous: PageContent, strokes: List<InkStroke>) {
         val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
         val fresh = strokes.filter { it.id !in existingIds }
         if (fresh.isEmpty()) return
@@ -563,6 +648,7 @@ class EditorViewModel(
         val latestCur = _state.value
         if (latestCur.pages.getOrNull(latestCur.currentPageIndex)?.id == targetPage.id) {
             _state.value = latestCur.copy(
+                pageRead = PageRead.READY,
                 currentContent = updated,
                 contentVersion = ++versionCounter,
                 canUndo = um.canUndo,
@@ -572,6 +658,7 @@ class EditorViewModel(
     }
 
     fun undo() {
+        if (_state.value.pageRead != PageRead.READY) return
         val page = currentPage() ?: return
         val um = undoManager(page.id)
         val restored = um.undo(_state.value.currentContent) ?: return
@@ -590,6 +677,7 @@ class EditorViewModel(
     }
 
     fun redo() {
+        if (_state.value.pageRead != PageRead.READY) return
         val page = currentPage() ?: return
         val um = undoManager(page.id)
         val restored = um.redo(_state.value.currentContent) ?: return
@@ -1173,24 +1261,12 @@ class EditorViewModel(
         val targetPage = pages.getOrNull(targetIndex) ?: return
 
         viewModelScope.launch {
-            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
-                pageContentCache.put(sourcePage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
             val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
             if (extracted.isEmpty) return@launch
 
             val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
-            val targetBefore = pageContentCache.get(targetPage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(targetPage.contentJson)
-                pageContentCache.put(targetPage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val targetBefore = loadForEdit(targetPage) ?: return@launch
             val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
 
             undoManager(sourcePage.id).record(sourceBefore)
@@ -1218,6 +1294,7 @@ class EditorViewModel(
             container.tabsManager.updatePageIndex(notebookId, targetIndex)
             _state.value = _state.value.copy(
                 currentPageIndex = targetIndex,
+                pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
                 activeSelection = newSel,
@@ -1247,23 +1324,11 @@ class EditorViewModel(
         val targetPage = pages.getOrNull(targetIndex) ?: return
 
         viewModelScope.launch {
-            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
-                pageContentCache.put(sourcePage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
             val block = sourceBefore.blocks.firstOrNull { it.id == blockId } ?: return@launch
             val sourceAfter = sourceBefore.copy(blocks = sourceBefore.blocks.filterNot { it.id == blockId })
 
-            val targetBefore = pageContentCache.get(targetPage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(targetPage.contentJson)
-                pageContentCache.put(targetPage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val targetBefore = loadForEdit(targetPage) ?: return@launch
             val movedBlock = block.copy(x = targetX, y = targetY)
             val targetAfter = targetBefore.copy(
                 blocks = targetBefore.blocks.filterNot { it.id == blockId } + movedBlock
@@ -1294,6 +1359,7 @@ class EditorViewModel(
             val targetUm = undoManager(targetPage.id)
             _state.value = _state.value.copy(
                 currentPageIndex = targetIndex,
+                pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
                 activeSelection = SelectionSet(),
@@ -1323,23 +1389,11 @@ class EditorViewModel(
         val targetPage = pages.getOrNull(targetIndex) ?: return
 
         viewModelScope.launch {
-            val sourceBefore = pageContentCache.get(sourcePage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(sourcePage.contentJson)
-                pageContentCache.put(sourcePage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
             val image = sourceBefore.images.firstOrNull { it.id == imageId } ?: return@launch
             val sourceAfter = sourceBefore.copy(images = sourceBefore.images.filterNot { it.id == imageId })
 
-            val targetBefore = pageContentCache.get(targetPage.id)?.let {
-                SyncedBlockMerger.mergeIntoPage(it, latestSyncedBlocks)
-            } ?: withContext(Dispatchers.Default) {
-                val decoded = PageContentSerializer.decode(targetPage.contentJson)
-                pageContentCache.put(targetPage.id, decoded)
-                SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-            }
+            val targetBefore = loadForEdit(targetPage) ?: return@launch
             val movedImage = image.copy(x = targetX, y = targetY)
             val targetAfter = targetBefore.copy(
                 images = targetBefore.images.filterNot { it.id == imageId } + movedImage
@@ -1370,6 +1424,7 @@ class EditorViewModel(
             val targetUm = undoManager(targetPage.id)
             _state.value = _state.value.copy(
                 currentPageIndex = targetIndex,
+                pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
                 activeSelection = SelectionSet(),

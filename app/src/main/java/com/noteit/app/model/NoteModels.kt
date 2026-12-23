@@ -3,6 +3,7 @@ package com.noteit.app.model
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.decodeFromStream
 
 @Serializable
 enum class ToolType(val displayName: String) {
@@ -36,7 +37,8 @@ data class ToolbarConfig(
     val showQuickColors: Boolean = true,
     val showQuickThicknesses: Boolean = true,
     val showSavedPresets: Boolean = true,
-    val showColorPalette: Boolean = true
+    val showColorPalette: Boolean = true,
+    val showHandwritingAlignment: Boolean = true
 ) {
     fun normalizedOrder(): List<ToolType> {
         val ordered = LinkedHashSet<ToolType>()
@@ -476,11 +478,23 @@ object PageContentSerializer {
 
     fun encode(content: PageContent): String = json.encodeToString(content)
 
-    fun decode(raw: String): PageContent {
-        val resolved = PageContentStorage.readRawJson(raw)
-        if (resolved.isBlank()) return PageContent()
-        return runCatching { json.decodeFromString<PageContent>(resolved) }.getOrDefault(PageContent())
+    /** Editors and data transfers must distinguish an unreadable page from a blank page. */
+    @OptIn(kotlinx.serialization.ExperimentalSerializationApi::class)
+    fun decodeOrNull(raw: String): PageContent? = try {
+        when {
+            raw.isBlank() -> PageContent()
+            PageContentStorage.isExternalRef(raw) ->
+                PageContentStorage.readExternal(raw) { json.decodeFromStream<PageContent>(it) }
+            else -> json.decodeFromString<PageContent>(raw)
+        }
+    } catch (_: Exception) {
+        null
+    } catch (_: OutOfMemoryError) {
+        null
     }
+
+    // Legacy best-effort reads only. Never use this fallback as the basis for a write.
+    fun decode(raw: String): PageContent = decodeOrNull(raw) ?: PageContent()
 }
 
 @Serializable

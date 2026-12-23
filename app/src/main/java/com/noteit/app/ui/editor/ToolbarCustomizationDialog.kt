@@ -105,6 +105,11 @@ fun ToolbarCustomizationDialog(
                         onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showColorPalette = it)) }
                     )
                     ToggleRow(
+                        title = "Align handwriting",
+                        checked = toolbarConfig.showHandwritingAlignment,
+                        onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showHandwritingAlignment = it)) }
+                    )
+                    ToggleRow(
                         title = "Quick colors",
                         checked = toolbarConfig.showQuickColors,
                         onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showQuickColors = it)) }

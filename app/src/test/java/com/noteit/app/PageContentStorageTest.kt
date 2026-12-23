@@ -15,6 +15,26 @@ import java.nio.file.Files
 class PageContentStorageTest {
 
     @Test
+    fun failedReadCannotBeConfusedWithBlankPageAndCanBeRetried() {
+        val root = Files.createTempDirectory("noteit-page-retry").toFile()
+        try {
+            PageContentStorage.init(root)
+            assertEquals(PageContent(), PageContentSerializer.decodeOrNull(""))
+            assertEquals(PageContent(), PageContentSerializer.decodeOrNull("{}"))
+            assertEquals(null, PageContentSerializer.decodeOrNull("{broken"))
+            val ref = "@file:retry.json.gz?v=42"
+            assertEquals(null, PageContentSerializer.decodeOrNull(ref))
+            val file = root.resolve("pages/retry.json.gz")
+            file.writeBytes(byteArrayOf(0x1f, 0x8b.toByte(), 0x08))
+            assertEquals(null, PageContentSerializer.decodeOrNull(ref))
+            file.writeText("{}")
+            assertEquals(PageContent(), PageContentSerializer.decodeOrNull(ref))
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun keepsSmallJsonInlineAndExternalizesLargeJsonTransparently() {
         val tempDir = Files.createTempDirectory("noteit_page_storage_test").toFile()
         try {

@@ -2,6 +2,8 @@ package com.noteit.app.model
 
 import com.noteit.app.sync.GzipCodec
 import java.io.File
+import java.io.InputStream
+import java.util.zip.GZIPInputStream
 
 /**
  * Spillover storage for large serialized [PageContent] JSON strings.
@@ -30,15 +32,16 @@ object PageContentStorage {
     fun fileNameFromRef(stored: String): String =
         stored.removePrefix(FILE_PREFIX).substringBefore("?")
 
-    fun readRawJson(stored: String): String {
-        if (!isExternalRef(stored)) return stored
-        val dir = pagesDir ?: return stored
-        val file = File(dir, fileNameFromRef(stored))
-        if (!file.exists()) return ""
-        return runCatching {
-            val bytes = file.readBytes()
-            GzipCodec.decompressIfGzipped(bytes).toString(Charsets.UTF_8)
-        }.getOrDefault("")
+    // Stream large pages directly into the JSON decoder. Avoid simultaneous compressed,
+    // expanded and string copies of the page. Missing or truncated files must fail the read.
+    internal fun <T> readExternal(ref: String, read: (InputStream) -> T): T {
+        val file = File(checkNotNull(pagesDir), fileNameFromRef(ref))
+        return file.inputStream().buffered().use { stream ->
+            stream.mark(2)
+            val gzipped = stream.read() == 0x1f && stream.read() == 0x8b
+            stream.reset()
+            if (gzipped) GZIPInputStream(stream).use(read) else read(stream)
+        }
     }
 
     fun writeIfLarge(
