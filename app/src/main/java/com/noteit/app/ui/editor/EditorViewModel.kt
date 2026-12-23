@@ -170,9 +170,7 @@ class EditorViewModel(
                     palmRejectionMode = prefs.palmRejectionMode,
                     pageScrollDirection = prefs.pageScrollDirection,
                     motionPredictionEnabled = prefs.motionPredictionEnabled,
-                    autoShapeSnapEnabled = prefs.autoShapeSnapEnabled,
-                    twoFingerUndoEnabled = prefs.twoFingerUndoEnabled,
-                    threeFingerRedoEnabled = prefs.threeFingerRedoEnabled
+                    autoShapeSnapEnabled = prefs.autoShapeSnapEnabled
                 )
             )
             prefsRepo.preferencesFlow.collect { updated ->
@@ -1006,8 +1004,8 @@ class EditorViewModel(
         _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(colorArgb = argb))
     }
 
-    fun setStrokeWidth(width: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(strokeWidth = width))
+    fun setToolWidth(width: Float) {
+        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.withToolWidth(width))
     }
 
     fun setOpacity(opacity: Float) {
@@ -1024,10 +1022,6 @@ class EditorViewModel(
 
     fun setEraserMode(mode: EraserMode) {
         _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(eraserMode = mode))
-    }
-
-    fun setEraserRadius(radius: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(eraserRadius = radius))
     }
 
     fun setEraseHighlighterOnly(only: Boolean) {

@@ -76,9 +76,7 @@ data class CanvasToolConfig(
     val autoShapeSnapEnabled: Boolean = true,
     val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
     val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
-    val motionPredictionEnabled: Boolean = true,
-    val twoFingerUndoEnabled: Boolean = true,
-    val threeFingerRedoEnabled: Boolean = true
+    val motionPredictionEnabled: Boolean = true
 )
 
 data class PagePreviewData(
@@ -499,9 +497,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var scalePivotX = 0f
     private var scalePivotY = 0f
     private var isMultiTouchGesture = false
-    private var maxPointersInGesture = 0
-    private var gestureDownTime = 0L
-    private var gestureMovedSignificantly = false
     private var lastEraserPoint: Pair<Float, Float>? = null
     private var pendingEraseSnapshot: PageContent? = null
 
@@ -582,10 +577,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onContentMutated: ((previous: PageContent, updated: PageContent) -> Unit)? = null
     var onStrokesCommittedToPage: ((pageIndex: Int, pageId: String?, strokes: List<InkStroke>) -> Unit)? = null
     var onSelectionChanged: ((SelectionSet) -> Unit)? = null
+    var onAlignmentLasso: ((List<Pair<Float, Float>>) -> Unit)? = null
+        set(value) {
+            if (field != null && value == null && activeLassoPath.isNotEmpty()) {
+                activeLassoPath.clear()
+                invalidate()
+            }
+            field = value
+        }
     var onRequestTextInput: ((pageX: Float, pageY: Float, existing: CanvasTextBox?) -> Unit)? = null
     var onZoomChanged: ((zoomPercent: Int) -> Unit)? = null
-    var onTwoFingerUndo: (() -> Unit)? = null
-    var onThreeFingerRedo: (() -> Unit)? = null
     var onBlockSelected: ((String?) -> Unit)? = null
     var onImageSelected: ((String?) -> Unit)? = null
     var onRequestEditBlock: ((CanvasBlock) -> Unit)? = null
@@ -1966,7 +1967,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
-        // Priority 2: Multi-touch pinch/zoom, 2-finger tap undo, 3-finger tap redo, and 2-finger swipe (in OFF mode)
+        // Priority 2: Multi-touch pan and pinch-to-zoom
         if (event.pointerCount >= 2 || isMultiTouchGesture) {
             handleMultiTouch(event)
             return true
@@ -2083,21 +2084,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun handleMultiTouch(event: MotionEvent) {
-        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN && !isMultiTouchGesture) {
-            clearStylusHover()
-            cancelActiveStroke()
-            panFlingScroller.forceFinished(true)
-            velocityTracker?.recycle()
-            velocityTracker = null
-            isFingerSwipingPage = false
-            isMultiTouchGesture = true
-            gestureDownTime = SystemClock.uptimeMillis()
-            gestureMovedSignificantly = false
-            maxPointersInGesture = event.pointerCount
-            lastPanFocusX = focusX(event)
-            lastPanFocusY = focusY(event)
-        } else if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
-            maxPointersInGesture = max(maxPointersInGesture, event.pointerCount)
+        if (event.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            if (!isMultiTouchGesture) {
+                clearStylusHover()
+                cancelActiveStroke()
+                panFlingScroller.forceFinished(true)
+                velocityTracker?.recycle()
+                velocityTracker = null
+                isFingerSwipingPage = false
+                isMultiTouchGesture = true
+            }
             lastPanFocusX = focusX(event)
             lastPanFocusY = focusY(event)
         }
@@ -2109,10 +2105,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val fy = focusY(event)
             val dx = fx - lastPanFocusX
             val dy = fy - lastPanFocusY
-            if (hypot(dx, dy) > 6f) {
-                gestureMovedSignificantly = true
-            }
-            if (scaleDetector.isInProgress) gestureMovedSignificantly = true
             moveViewport(dx, dy)
             lastPanFocusX = fx
             lastPanFocusY = fy
@@ -2120,17 +2112,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
 
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            val duration = SystemClock.uptimeMillis() - gestureDownTime
-            if (!gestureMovedSignificantly && duration < 280L) {
-                if (maxPointersInGesture == 2 && toolConfig.twoFingerUndoEnabled) {
-                    onTwoFingerUndo?.invoke()
-                } else if (maxPointersInGesture >= 3 && toolConfig.threeFingerRedoEnabled) {
-                    onThreeFingerRedo?.invoke()
-                }
-            }
             isMultiTouchGesture = false
-            maxPointersInGesture = 0
-            gestureMovedSignificantly = false
         }
     }
 
@@ -3354,6 +3336,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         }
                     }
                     invalidate()
+                } else if (onAlignmentLasso != null) {
+                    // Alignment owns this gesture only. Do not modify the regular lasso selection.
+                    if (action == MotionEvent.ACTION_UP && activeLassoPath.size >= 3) {
+                        onAlignmentLasso?.invoke(activeLassoPath.toList())
+                    }
+                    activeLassoPath.clear()
+                    invalidate()
                 } else if (activeLassoPath.size >= 3) {
                     activeSelection = LassoGeometry.findSelectedIds(pageContent, activeLassoPath)
                     activeLassoPath.clear()
@@ -3780,10 +3769,9 @@ fun HandwritingCanvas(
     onContentMutated: (previous: PageContent, updated: PageContent) -> Unit,
     onStrokesCommittedToPage: (pageIndex: Int, pageId: String?, strokes: List<InkStroke>) -> Unit = { _, _, _ -> },
     onSelectionChanged: (SelectionSet) -> Unit,
+    onAlignmentLasso: ((List<Pair<Float, Float>>) -> Unit)? = null,
     onRequestTextInput: (pageX: Float, pageY: Float, existing: CanvasTextBox?) -> Unit,
     onZoomChanged: (Int) -> Unit,
-    onTwoFingerUndo: () -> Unit,
-    onThreeFingerRedo: () -> Unit,
     onBlockSelected: (String?) -> Unit = {},
     onImageSelected: (String?) -> Unit = {},
     onRequestEditBlock: (CanvasBlock) -> Unit = {},
@@ -3821,10 +3809,9 @@ fun HandwritingCanvas(
             view.setSelectedBlockId(selectedBlockId)
             view.setSelectedImageId(selectedImageId)
             view.onSelectionChanged = onSelectionChanged
+            view.onAlignmentLasso = onAlignmentLasso
             view.onRequestTextInput = onRequestTextInput
             view.onZoomChanged = onZoomChanged
-            view.onTwoFingerUndo = onTwoFingerUndo
-            view.onThreeFingerRedo = onThreeFingerRedo
             view.onBlockSelected = onBlockSelected
             view.onImageSelected = onImageSelected
             view.onRequestEditBlock = onRequestEditBlock

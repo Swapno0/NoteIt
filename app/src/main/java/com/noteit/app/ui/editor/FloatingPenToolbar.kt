@@ -200,11 +200,6 @@ fun FloatingPenToolbar(
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         val visibleTools = toolbarConfig.visibleTools()
-        val quickThicknesses = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
-            listOf(18f, 28f, 42f)
-        } else {
-            listOf(2.5f, 5f, 9.5f)
-        }
 
         val isPresetActive: (PenPresetEntity) -> Boolean = { preset ->
             preset.toolType == toolConfig.toolType.name &&
@@ -316,6 +311,10 @@ fun FloatingPenToolbar(
                     HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
                     InkSwatches(savedColors, toolConfig.colorArgb, 24.dp, onSelectColor)
                 }
+                if (toolbarConfig.showQuickThicknesses && toolConfig.toolType == ToolType.ERASER) {
+                    HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
+                    QuickWidthButtons(toolConfig, onSelect = onSelectThickness)
+                }
                 if (toolbarConfig.showSavedPresets) {
                     HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
                     livePresets.forEach { preset ->
@@ -402,28 +401,7 @@ fun FloatingPenToolbar(
                 if (toolbarConfig.showQuickThicknesses) {
                     VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
 
-                    quickThicknesses.forEachIndexed { idx, w ->
-                        val dotDp = (6 + idx * 4).dp
-                        val selected = abs(toolConfig.strokeWidth - w) < 1.2f
-                        Box(
-                            modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                                .clickable { onSelectThickness(w) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(dotDp)
-                                    .clip(CircleShape)
-                                    .background(
-                                        if (selected) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurface
-                                    )
-                            )
-                        }
-                    }
+                    QuickWidthButtons(toolConfig, onSelect = onSelectThickness)
                 }
 
                 if (toolbarConfig.showSavedPresets) {

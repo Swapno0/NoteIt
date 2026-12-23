@@ -47,6 +47,8 @@ import com.noteit.app.model.EraserMode
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.ShapeType
 import com.noteit.app.model.ToolType
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -55,7 +57,7 @@ fun ToolSettingsPopover(
     tool: ToolType,
     config: CanvasToolConfig,
     onDismiss: () -> Unit,
-    onSelectTool: (ToolType) -> Unit,
+    onSelectTool: ((ToolType) -> Unit)? = null,
     onOpenPalette: () -> Unit,
     onSetColor: (Long) -> Unit,
     onSetWidth: (Float) -> Unit,
@@ -64,7 +66,6 @@ fun ToolSettingsPopover(
     onSetSmoothing: (Float) -> Unit,
     onSetAutoSnap: (Boolean) -> Unit,
     onSetEraserMode: (EraserMode) -> Unit,
-    onSetEraserRadius: (Float) -> Unit,
     onSetHighlighterOnly: (Boolean) -> Unit,
     onClearPage: () -> Unit,
     onSetShapeType: (ShapeType) -> Unit,
@@ -96,13 +97,15 @@ fun ToolSettingsPopover(
 
             when {
                 tool.isInkPen -> {
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
-                            FilterChip(
-                                selected = config.toolType == pen,
-                                onClick = { onSelectTool(pen) },
-                                label = { Text(pen.displayName) }
-                            )
+                    if (onSelectTool != null) {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
+                                FilterChip(
+                                    selected = config.toolType == pen,
+                                    onClick = { onSelectTool(pen) },
+                                    label = { Text(pen.displayName) }
+                                )
+                            }
                         }
                     }
 
@@ -172,11 +175,11 @@ fun ToolSettingsPopover(
                         }
                     }
                     LabeledSlider(
-                        label = "Eraser Size",
-                        valueText = "${config.eraserRadius.toInt()} pt",
-                        value = config.eraserRadius,
-                        range = 10f..70f,
-                        onValueChange = onSetEraserRadius
+                        label = "Eraser width",
+                        valueText = "${config.toolWidth.roundToInt()} pt",
+                        value = config.toolWidth,
+                        range = eraserWidthRange,
+                        onValueChange = { onSetWidth(it.roundToInt().toFloat()) }
                     )
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text("Erase highlighter only", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
@@ -266,6 +269,34 @@ internal fun ColorGrid(
             .horizontalScroll(rememberScrollState())
     ) {
         InkSwatches(colors, selectedArgb, 26.dp, onSelect)
+    }
+}
+
+@Composable
+internal fun QuickWidthButtons(
+    config: CanvasToolConfig,
+    compact: Boolean = false,
+    onSelect: (Float) -> Unit
+) {
+    quickWidths(config.toolType).forEachIndexed { index, width ->
+        val selected = abs(config.toolWidth - width) < 1.2f
+        val dotSize = if (compact) (5 + index * 3).dp else (6 + index * 4).dp
+        Box(
+            modifier = Modifier
+                .size(if (compact) 24.dp else 28.dp)
+                .clip(CircleShape)
+                .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                .semantics { contentDescription = "${config.toolType.displayName} width $width pt" }
+                .clickable { onSelect(width) },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(dotSize)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+            )
+        }
     }
 }
 

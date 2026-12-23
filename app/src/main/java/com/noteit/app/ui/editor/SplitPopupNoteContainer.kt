@@ -154,7 +154,12 @@ fun SecondaryNotePane(
     val density = LocalDensity.current
     val clipboardItem by container.clipboard.collectAsState()
     val prefs by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
-    val presets by repo.observePenPresets().collectAsState(initial = emptyList())
+    val savedPresets by repo.observePenPresets().collectAsState(initial = emptyList())
+    val presets = remember(savedPresets) {
+        savedPresets.mapNotNull { preset ->
+            SecondaryTools.presetTool(preset.toolType)?.let { preset to it }
+        }
+    }
 
     var notebook by remember(notebookId) { mutableStateOf<NotebookEntity?>(null) }
     var pages by remember(notebookId) { mutableStateOf<List<PageEntity>>(emptyList()) }
@@ -202,7 +207,7 @@ fun SecondaryNotePane(
     var toolConfig by remember {
         mutableStateOf(
             CanvasToolConfig(
-                toolType = ToolType.FOUNTAIN,
+                toolType = SecondaryTools.pen,
                 colorArgb = 0xFF1E293B,
                 strokeWidth = 4.2f
             )
@@ -214,17 +219,13 @@ fun SecondaryNotePane(
         direction,
         prefs.palmRejectionMode,
         prefs.motionPredictionEnabled,
-        prefs.autoShapeSnapEnabled,
-        prefs.twoFingerUndoEnabled,
-        prefs.threeFingerRedoEnabled
+        prefs.autoShapeSnapEnabled
     ) {
         toolConfig.copy(
             pageScrollDirection = direction,
             palmRejectionMode = prefs.palmRejectionMode,
             motionPredictionEnabled = prefs.motionPredictionEnabled,
-            autoShapeSnapEnabled = prefs.autoShapeSnapEnabled,
-            twoFingerUndoEnabled = prefs.twoFingerUndoEnabled,
-            threeFingerRedoEnabled = prefs.threeFingerRedoEnabled
+            autoShapeSnapEnabled = prefs.autoShapeSnapEnabled
         )
     }
 
@@ -475,15 +476,22 @@ fun SecondaryNotePane(
         }
     }
 
-    var alignment by remember(notebookId) { mutableStateOf<AlignmentRequest?>(null) }
-    fun openAlignment(ids: Set<String>?) {
-        val page = pages.getOrNull(pageIndex) ?: return
-        if (pageRead != PageRead.READY) return
-        openPopoverTool = null
-        alignment = AlignmentRequest(page, currentContent, contentVersion, ids)
+    val alignmentPage = pages.getOrNull(pageIndex)
+    val alignment = remember(notebookId, alignmentPage?.id, pageRead, toolConfig.toolType) {
+        AlignmentPicker()
     }
-    alignment?.let { request ->
-        HandwritingAlignmentDialog(request, onDismiss = { alignment = null }) { updated ->
+    fun openAlignment() {
+        if (alignmentPage == null || pageRead != PageRead.READY) return
+        openPopoverTool = null
+        showPalette = false
+        alignment.start(alignmentPage, currentContent, contentVersion, activeSelection.strokeIds)
+        if (alignment.selecting) activeSelection = SelectionSet()
+    }
+    alignment.request?.let { request ->
+        HandwritingAlignmentDialog(request, onDismiss = alignment::cancel, onReselect = {
+            activeSelection = SelectionSet()
+            alignment.reselect()
+        }) { updated ->
             if (pageRead != PageRead.READY || !request.matches(pages.getOrNull(pageIndex), currentContent, contentVersion)) {
                 false
             } else {
@@ -494,6 +502,7 @@ fun SecondaryNotePane(
     }
 
     fun selectSecondaryTool(t: ToolType) {
+        alignment.cancel()
         val cur = toolConfig
         if (cur.toolType == t && t != ToolType.HAND && t != ToolType.LASER && t != ToolType.IMAGE && t != ToolType.BLOCK && t != ToolType.CAPTURE && t != ToolType.TEXT) {
             openPopoverTool = if (openPopoverTool == t) null else t
@@ -678,7 +687,7 @@ fun SecondaryNotePane(
                 }
             }
 
-            // Full scrollable secondary toolbar: all pens, colors, thicknesses, presets, Notion blocks, paste, undo/redo
+            // Secondary toolbar shared by split and pop-up notes.
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -692,26 +701,11 @@ fun SecondaryNotePane(
                     InkPaletteButton(toolConfig.colorArgb, openPalette)
                 }
                 if (prefs.toolbarConfig.showHandwritingAlignment) {
-                    AlignInkButton { openAlignment(activeSelection.strokeIds.takeUnless { activeSelection.isEmpty }) }
+                    AlignInkButton(::openAlignment)
                 }
-                val allSecondaryTools = listOf(
-                    ToolType.FOUNTAIN,
-                    ToolType.FOUNTAIN_SOFT,
-                    ToolType.BALLPOINT,
-                    ToolType.BRUSH,
-                    ToolType.PENCIL,
-                    ToolType.HIGHLIGHTER,
-                    ToolType.ERASER,
-                    ToolType.LASSO,
-                    ToolType.CAPTURE,
-                    ToolType.SHAPE,
-                    ToolType.TEXT,
-                    ToolType.BLOCK,
-                    ToolType.IMAGE,
-                    ToolType.HAND
-                )
-                allSecondaryTools.forEach { t ->
-                    val selected = toolConfig.toolType == t
+                val displayedTool = alignment.tool(toolConfig).toolType
+                SecondaryTools.toolbar.forEach { t ->
+                    val selected = displayedTool == t
                     Box(
                         modifier = Modifier
                             .size(30.dp)
@@ -817,36 +811,14 @@ fun SecondaryNotePane(
 
                 VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
 
-                // Quick stroke widths
-                val widths = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
-                    listOf(18f, 28f, 42f)
-                } else {
-                    listOf(2.5f, 5f, 9.5f)
-                }
-                widths.forEachIndexed { idx, w ->
-                    val dotDp = (5 + idx * 3).dp
-                    val selected = abs(toolConfig.strokeWidth - w) < 1.2f
-                    Box(
-                        modifier = Modifier
-                            .size(24.dp)
-                            .clip(CircleShape)
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable { toolConfig = toolConfig.copy(strokeWidth = w) },
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(dotDp)
-                                .clip(CircleShape)
-                                .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                        )
-                    }
+                QuickWidthButtons(toolConfig, compact = true) { width ->
+                    toolConfig = toolConfig.withToolWidth(width)
                 }
 
                 // Saved Pen Presets
                 if (presets.isNotEmpty()) {
                     VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
-                    presets.forEach { preset ->
+                    presets.forEach { (preset, presetTool) ->
                         val isActive = preset.toolType == toolConfig.toolType.name &&
                             preset.colorArgb == toolConfig.colorArgb &&
                             abs(preset.strokeWidth - toolConfig.strokeWidth) < 0.4f
@@ -855,9 +827,8 @@ fun SecondaryNotePane(
                             isActive = isActive,
                             isDragging = false,
                             modifier = Modifier.clickable {
-                                val t = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.FOUNTAIN)
                                 toolConfig = toolConfig.copy(
-                                    toolType = t,
+                                    toolType = presetTool,
                                     colorArgb = preset.colorArgb,
                                     strokeWidth = preset.strokeWidth,
                                     opacity = preset.opacity,
@@ -980,7 +951,7 @@ fun SecondaryNotePane(
                     imageDir = repo.imageDir,
                     content = currentContent,
                     contentVersion = contentVersion,
-                    toolConfig = effectiveToolConfig,
+                    toolConfig = alignment.tool(effectiveToolConfig),
                     selection = activeSelection,
                     selectedBlockId = selectedBlockId,
                     selectedImageId = selectedImageId,
@@ -1000,34 +971,11 @@ fun SecondaryNotePane(
                         if (targetPage != null) commitSecondaryStrokes(targetPage, strokes)
                     },
                     onSelectionChanged = { activeSelection = it },
+                    onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
                     onRequestTextInput = { px, py, existing ->
                         textEditRequest = Triple(px, py, existing)
                     },
                     onZoomChanged = {},
-                    onTwoFingerUndo = {
-                        undoManager.undo(currentContent)?.let { prev ->
-                            currentContent = prev
-                            contentVersion++
-                            selectedImageId = null
-                            selectedBlockId = null
-                            activeSelection = SelectionSet()
-                            canUndo = undoManager.canUndo
-                            canRedo = undoManager.canRedo
-                            saveAndPropagate(prev)
-                        }
-                    },
-                    onThreeFingerRedo = {
-                        undoManager.redo(currentContent)?.let { next ->
-                            currentContent = next
-                            contentVersion++
-                            selectedImageId = null
-                            selectedBlockId = null
-                            activeSelection = SelectionSet()
-                            canUndo = undoManager.canUndo
-                            canRedo = undoManager.canRedo
-                            saveAndPropagate(next)
-                        }
-                    },
                     onBlockSelected = {
                         selectedBlockId = it
                         if (it != null) {
@@ -1246,6 +1194,10 @@ fun SecondaryNotePane(
                     onCaptureDragCancel = onCaptureDragCancel
                 )
 
+                if (alignment.selecting && alignmentPage != null) {
+                    AlignmentLassoHint(alignment, alignmentPage, currentContent, contentVersion,
+                        Modifier.align(Alignment.BottomCenter))
+                }
                 PageReadOverlay(pageRead) {
                     pages.getOrNull(pageIndex)?.let {
                         failedReads.remove(it.id)
@@ -1274,16 +1226,14 @@ fun SecondaryNotePane(
                         tool = popTool,
                         config = toolConfig,
                         onDismiss = { openPopoverTool = null },
-                        onSelectTool = { selectSecondaryTool(it) },
                         onOpenPalette = openPalette,
                         onSetColor = { toolConfig = toolConfig.copy(colorArgb = it) },
-                        onSetWidth = { toolConfig = toolConfig.copy(strokeWidth = it) },
+                        onSetWidth = { toolConfig = toolConfig.withToolWidth(it) },
                         onSetOpacity = { toolConfig = toolConfig.copy(opacity = it) },
                         onSetPressure = { toolConfig = toolConfig.copy(pressureSensitivity = it) },
                         onSetSmoothing = { toolConfig = toolConfig.copy(smoothing = it) },
                         onSetAutoSnap = { toolConfig = toolConfig.copy(autoShapeSnapEnabled = it) },
                         onSetEraserMode = { toolConfig = toolConfig.copy(eraserMode = it) },
-                        onSetEraserRadius = { toolConfig = toolConfig.copy(eraserRadius = it) },
                         onSetHighlighterOnly = { toolConfig = toolConfig.copy(eraseHighlighterOnly = it) },
                         onClearPage = {
                             if (!currentContent.isEmpty) {
@@ -1374,7 +1324,7 @@ fun SecondaryNotePane(
                                 .padding(horizontal = 8.dp, vertical = 2.dp)
                         ) {
                             if (activeSelection.strokeIds.isNotEmpty()) {
-                                AlignInkButton { openAlignment(activeSelection.strokeIds) }
+                                AlignInkButton(::openAlignment)
                             }
                             Text(
                                 "${activeSelection.totalCount} sel",

@@ -111,6 +111,7 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.PageTemplateRenderer
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasTextBox
@@ -264,14 +265,25 @@ fun EditorScreen(
         runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
     } ?: PaperTemplate.RULED
 
-    var alignment by remember(viewModel) { mutableStateOf<AlignmentRequest?>(null) }
-    fun openAlignment(ids: Set<String>?) {
+    val alignment = remember(viewModel, currentPage?.id, state.pageRead, state.toolConfig.toolType) {
+        AlignmentPicker()
+    }
+    fun openAlignment() {
         if (currentPage == null || state.pageRead != PageRead.READY) return
         viewModel.dismissPopover()
-        alignment = AlignmentRequest(currentPage, state.currentContent, state.contentVersion, ids)
+        showPalette = false
+        alignment.start(currentPage, state.currentContent, state.contentVersion, state.activeSelection.strokeIds)
+        if (alignment.selecting) viewModel.setSelection(SelectionSet())
     }
-    alignment?.let { request ->
-        HandwritingAlignmentDialog(request, onDismiss = { alignment = null }) { updated ->
+    fun selectEditorTool(tool: ToolType) {
+        alignment.cancel()
+        viewModel.selectTool(tool)
+    }
+    alignment.request?.let { request ->
+        HandwritingAlignmentDialog(request, onDismiss = alignment::cancel, onReselect = {
+            viewModel.setSelection(SelectionSet())
+            alignment.reselect()
+        }) { updated ->
             viewModel.applyAlignment(request, updated)
         }
     }
@@ -439,20 +451,20 @@ fun EditorScreen(
                     FloatingPenToolbar(
                         isVertical = false,
                         isFloating = false,
-                        toolConfig = state.toolConfig,
+                        toolConfig = alignment.tool(state.toolConfig),
                         toolbarConfig = state.toolbarConfig,
                         presets = presets,
-                        onSelectTool = viewModel::selectTool,
+                        onSelectTool = ::selectEditorTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
-                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
+                        onAlignHandwriting = ::openAlignment,
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
-                        onSelectThickness = viewModel::setStrokeWidth,
+                        onSelectThickness = viewModel::setToolWidth,
                         onPickImage = { imagePicker.launch("image/*") },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
@@ -467,20 +479,20 @@ fun EditorScreen(
                         modifier = Modifier.padding(6.dp),
                         isVertical = true,
                         isFloating = false,
-                        toolConfig = state.toolConfig,
+                        toolConfig = alignment.tool(state.toolConfig),
                         toolbarConfig = state.toolbarConfig,
                         presets = presets,
-                        onSelectTool = viewModel::selectTool,
+                        onSelectTool = ::selectEditorTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
-                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
+                        onAlignHandwriting = ::openAlignment,
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
-                        onSelectThickness = viewModel::setStrokeWidth,
+                        onSelectThickness = viewModel::setToolWidth,
                         onPickImage = { imagePicker.launch("image/*") },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
@@ -525,7 +537,7 @@ fun EditorScreen(
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,
                                 contentVersion = state.contentVersion,
-                                toolConfig = state.toolConfig,
+                                toolConfig = alignment.tool(state.toolConfig),
                                 selection = state.activeSelection,
                                 selectedBlockId = state.selectedBlockId,
                                 selectedImageId = state.selectedImageId,
@@ -535,12 +547,11 @@ fun EditorScreen(
                                 onContentMutated = viewModel::onContentMutated,
                                 onStrokesCommittedToPage = viewModel::onStrokesCommittedToPage,
                                 onSelectionChanged = viewModel::setSelection,
+                                onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
                                 onRequestTextInput = { px, py, existing ->
                                     textEditRequest = TextEditRequest(px, py, existing)
                                 },
                                 onZoomChanged = viewModel::setZoomPercent,
-                                onTwoFingerUndo = viewModel::undo,
-                                onThreeFingerRedo = viewModel::redo,
                                 onBlockSelected = viewModel::selectBlock,
                                 onImageSelected = viewModel::selectImage,
                                 onRequestEditBlock = { blk -> editingBlock = blk },
@@ -568,6 +579,10 @@ fun EditorScreen(
                             )
 
                             PageReadOverlay(state.pageRead, viewModel::retryPageRead)
+                            if (alignment.selecting && currentPage != null) {
+                                AlignmentLassoHint(alignment, currentPage, state.currentContent, state.contentVersion,
+                                    Modifier.align(Alignment.BottomCenter))
+                            }
                             if (showPalette) {
                                 InkPalettePicker(
                                     initialColor = state.toolConfig.colorArgb,
@@ -607,20 +622,20 @@ fun EditorScreen(
                                         .offset { IntOffset(floatingToolbarX.roundToInt(), floatingToolbarY.roundToInt()) },
                                     isVertical = false,
                                     isFloating = true,
-                                    toolConfig = state.toolConfig,
+                                    toolConfig = alignment.tool(state.toolConfig),
                                     toolbarConfig = state.toolbarConfig,
                                     presets = presets,
-                                    onSelectTool = viewModel::selectTool,
+                                    onSelectTool = ::selectEditorTool,
                                     onApplyPreset = viewModel::applyPreset,
                                     onSavePreset = viewModel::saveCurrentAsPreset,
                                     onDeletePreset = viewModel::deletePreset,
                                     onReorderPresets = viewModel::reorderPresets,
                                     onCustomizeToolbar = { showCustomizeToolbar = true },
                                     onOpenPalette = openPalette,
-                                    onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
+                                    onAlignHandwriting = ::openAlignment,
                                     savedColors = preferences.savedInkColors,
                                     onSelectColor = viewModel::setInkColor,
-                                    onSelectThickness = viewModel::setStrokeWidth,
+                                    onSelectThickness = viewModel::setToolWidth,
                                     onPickImage = { imagePicker.launch("image/*") },
                                     hasClipboard = state.hasClipboard,
                                     onPasteClipboard = viewModel::pasteClipboard,
@@ -640,16 +655,15 @@ fun EditorScreen(
                                     tool = popTool,
                                     config = state.toolConfig,
                                     onDismiss = viewModel::dismissPopover,
-                                    onSelectTool = viewModel::selectTool,
+                                    onSelectTool = ::selectEditorTool,
                                     onOpenPalette = openPalette,
                                     onSetColor = viewModel::setInkColor,
-                                    onSetWidth = viewModel::setStrokeWidth,
+                                    onSetWidth = viewModel::setToolWidth,
                                     onSetOpacity = viewModel::setOpacity,
                                     onSetPressure = viewModel::setPressureSensitivity,
                                     onSetSmoothing = viewModel::setSmoothing,
                                     onSetAutoSnap = viewModel::setAutoShapeSnap,
                                     onSetEraserMode = viewModel::setEraserMode,
-                                    onSetEraserRadius = viewModel::setEraserRadius,
                                     onSetHighlighterOnly = viewModel::setEraseHighlighterOnly,
                                     onClearPage = { confirmClearPage = true },
                                     onSetShapeType = viewModel::setShapeType,
@@ -762,7 +776,7 @@ fun EditorScreen(
                                             .padding(horizontal = 10.dp, vertical = 4.dp)
                                     ) {
                                         if (state.activeSelection.strokeIds.isNotEmpty()) {
-                                            AlignInkButton { openAlignment(state.activeSelection.strokeIds) }
+                                            AlignInkButton(::openAlignment)
                                         }
                                         Text(
                                             "${state.activeSelection.totalCount} selected",
@@ -883,8 +897,8 @@ fun EditorScreen(
                                 }
                             }
 
-                            // Bottom floating Page Navigation & Zoom Pill
-                            Row(
+                            // The alignment prompt uses this same space while drawing a lasso.
+                            if (!alignment.selecting) Row(
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
                                     .padding(bottom = 14.dp),
@@ -1135,20 +1149,20 @@ fun EditorScreen(
                         modifier = Modifier.padding(6.dp),
                         isVertical = true,
                         isFloating = false,
-                        toolConfig = state.toolConfig,
+                        toolConfig = alignment.tool(state.toolConfig),
                         toolbarConfig = state.toolbarConfig,
                         presets = presets,
-                        onSelectTool = viewModel::selectTool,
+                        onSelectTool = ::selectEditorTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
-                        onAlignHandwriting = { openAlignment(state.activeSelection.strokeIds.takeUnless { state.activeSelection.isEmpty }) },
+                        onAlignHandwriting = ::openAlignment,
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
-                        onSelectThickness = viewModel::setStrokeWidth,
+                        onSelectThickness = viewModel::setToolWidth,
                         onPickImage = { imagePicker.launch("image/*") },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
@@ -1211,9 +1225,9 @@ fun EditorScreen(
                 showMoreSheet = false
                 showCustomizeToolbar = true
             },
-            onAlignPage = {
+            onAlignSelection = {
                 showMoreSheet = false
-                openAlignment(null)
+                openAlignment()
             },
             onInsertPdf = {
                 showMoreSheet = false
@@ -1504,7 +1518,7 @@ private fun PageOptionsDialog(
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
     onCustomizeToolbar: () -> Unit,
-    onAlignPage: () -> Unit,
+    onAlignSelection: () -> Unit,
     onInsertPdf: () -> Unit,
     onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
@@ -1552,8 +1566,8 @@ private fun PageOptionsDialog(
                     Text("Customize Toolbar…")
                 }
 
-                OutlinedButton(onClick = onAlignPage, modifier = Modifier.fillMaxWidth()) {
-                    Text("Align handwriting on page…")
+                OutlinedButton(onClick = onAlignSelection, modifier = Modifier.fillMaxWidth()) {
+                    Text("Lasso handwriting to align…")
                 }
 
                 OutlinedButton(

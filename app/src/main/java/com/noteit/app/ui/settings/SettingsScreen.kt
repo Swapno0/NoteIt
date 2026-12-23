@@ -274,18 +274,6 @@ fun SettingsScreen(
                     checked = prefs.autoShapeSnapEnabled,
                     onCheckedChange = viewModel::setAutoShapeSnap
                 )
-                SwitchSettingRow(
-                    title = "Two-finger tap to Undo",
-                    subtitle = "Quickly revert the last stroke or edit",
-                    checked = prefs.twoFingerUndoEnabled,
-                    onCheckedChange = viewModel::setTwoFingerUndo
-                )
-                SwitchSettingRow(
-                    title = "Three-finger tap to Redo",
-                    subtitle = "Restore an undone action",
-                    checked = prefs.threeFingerRedoEnabled,
-                    onCheckedChange = viewModel::setThreeFingerRedo
-                )
             }
 
             // Defaults & Appearance

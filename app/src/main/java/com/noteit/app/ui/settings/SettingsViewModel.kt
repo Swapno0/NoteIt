@@ -113,14 +113,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { prefsRepo.setAutoShapeSnap(enabled) }
     }
 
-    fun setTwoFingerUndo(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setTwoFingerUndo(enabled) }
-    }
-
-    fun setThreeFingerRedo(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setThreeFingerRedo(enabled) }
-    }
-
     fun setToolbarDock(dock: ToolbarDockPosition) {
         viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
     }

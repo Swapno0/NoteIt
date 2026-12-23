@@ -30,8 +30,6 @@ data class UserPreferences(
     val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
     val motionPredictionEnabled: Boolean = true,
     val autoShapeSnapEnabled: Boolean = true,
-    val twoFingerUndoEnabled: Boolean = true,
-    val threeFingerRedoEnabled: Boolean = true,
     val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
     val toolbarConfig: ToolbarConfig = ToolbarConfig(),
     val savedInkColors: List<Long> = emptyList(),
@@ -59,8 +57,6 @@ class UserPreferencesRepository(private val context: Context) {
         val PALM_REJECTION = stringPreferencesKey("palm_rejection")
         val MOTION_PREDICTION = booleanPreferencesKey("motion_prediction")
         val AUTO_SHAPE_SNAP = booleanPreferencesKey("auto_shape_snap")
-        val TWO_FINGER_UNDO = booleanPreferencesKey("two_finger_undo")
-        val THREE_FINGER_REDO = booleanPreferencesKey("three_finger_redo")
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
         val TOOLBAR_CONFIG_JSON = stringPreferencesKey("toolbar_config_json")
         val SAVED_INK_COLORS = stringSetPreferencesKey("saved_ink_colors")
@@ -94,8 +90,6 @@ class UserPreferencesRepository(private val context: Context) {
             palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
             motionPredictionEnabled = p[Keys.MOTION_PREDICTION] ?: true,
             autoShapeSnapEnabled = p[Keys.AUTO_SHAPE_SNAP] ?: true,
-            twoFingerUndoEnabled = p[Keys.TWO_FINGER_UNDO] ?: true,
-            threeFingerRedoEnabled = p[Keys.THREE_FINGER_REDO] ?: true,
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
             toolbarConfig = toolbarConfig,
             savedInkColors = p[Keys.SAVED_INK_COLORS].orEmpty().mapNotNull(InkColorPalette::parseHex).sorted(),
@@ -134,14 +128,6 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoShapeSnap(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SHAPE_SNAP] = enabled }
-    }
-
-    suspend fun setTwoFingerUndo(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.TWO_FINGER_UNDO] = enabled }
-    }
-
-    suspend fun setThreeFingerRedo(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.THREE_FINGER_REDO] = enabled }
     }
 
     suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {
