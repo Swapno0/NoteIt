@@ -35,7 +35,8 @@ data class ToolbarConfig(
     val hiddenTools: Set<ToolType> = DEFAULT_HIDDEN_TOOLS,
     val showQuickColors: Boolean = true,
     val showQuickThicknesses: Boolean = true,
-    val showSavedPresets: Boolean = true
+    val showSavedPresets: Boolean = true,
+    val showColorPalette: Boolean = true
 ) {
     fun normalizedOrder(): List<ToolType> {
         val ordered = LinkedHashSet<ToolType>()
@@ -562,6 +563,31 @@ object CoverColorPalette {
 }
 
 object InkColorPalette {
+    // Opacity belongs to the pen, including when a color comes from a translucent mark.
+    fun hex(argb: Long): String = (argb and 0xFFFFFF).toString(16).padStart(6, '0').uppercase()
+
+    fun parseHex(text: String): Long? {
+        val rgb = text.removePrefix("#")
+        if (rgb.length != 6 || rgb.any { it !in "0123456789abcdefABCDEF" }) return null
+        return 0xFF000000 or rgb.toLong(16)
+    }
+
+    /** Interpolate sRGB channels with the slider specifying the second color's share. */
+    fun mix(first: Long, second: Long, percent: Int): Long {
+        val amount = percent.coerceIn(0, 100)
+        fun channel(shift: Int): Long {
+            val a = (first shr shift) and 255
+            val b = (second shr shift) and 255
+            return ((a * (100 - amount) + b * amount + 50) / 100) shl shift
+        }
+        return 0xFF000000 or channel(16) or channel(8) or channel(0)
+    }
+
+    fun quickSwatches(tool: ToolType, saved: List<Long>): List<Long> {
+        val defaults = if (tool == ToolType.HIGHLIGHTER) highlighterColors.take(4) else quickColors
+        return if (saved.isEmpty()) defaults else (saved + defaults).distinct()
+    }
+
     val quickColors = listOf(
         0xFF1E293B, // Graphite Black
         0xFF2563EB, // Cobalt Blue

@@ -165,6 +165,11 @@ fun SecondaryNotePane(
     var selectedImageId by remember(notebookId) { mutableStateOf<String?>(null) }
     var activeSelection by remember(notebookId) { mutableStateOf(SelectionSet()) }
     var openPopoverTool by remember(notebookId) { mutableStateOf<ToolType?>(null) }
+    var showPalette by remember(notebookId) { mutableStateOf(false) }
+    val openPalette = {
+        openPopoverTool = null
+        showPalette = true
+    }
     var showInsertBlockDialog by remember(notebookId) { mutableStateOf(false) }
     var textEditRequest by remember(notebookId) { mutableStateOf<Triple<Float, Float, CanvasTextBox?>?>(null) }
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
@@ -631,6 +636,9 @@ fun SecondaryNotePane(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
+                if (prefs.toolbarConfig.showColorPalette) {
+                    InkPaletteButton(toolConfig.colorArgb, openPalette)
+                }
                 val allSecondaryTools = listOf(
                     ToolType.FOUNTAIN,
                     ToolType.FOUNTAIN_SOFT,
@@ -744,28 +752,12 @@ fun SecondaryNotePane(
                     }
                 }
 
-                VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
-
-                // Quick ink / highlighter color swatches
-                val swatches = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
-                    InkColorPalette.highlighterColors.take(4)
-                } else {
-                    InkColorPalette.quickColors
-                }
-                swatches.forEach { argb ->
-                    val selected = toolConfig.colorArgb == argb
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .background(Color(argb.toInt()))
-                            .border(
-                                width = if (selected) 2.dp else 1.dp,
-                                color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.18f),
-                                shape = CircleShape
-                            )
-                            .clickable { toolConfig = toolConfig.copy(colorArgb = argb) }
-                    )
+                if (prefs.toolbarConfig.showQuickColors) {
+                    VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+                    val swatches = InkColorPalette.quickSwatches(toolConfig.toolType, prefs.savedInkColors)
+                    InkSwatches(swatches, toolConfig.colorArgb, 20.dp) { argb ->
+                        toolConfig = toolConfig.copy(colorArgb = argb)
+                    }
                 }
 
                 VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
@@ -1248,6 +1240,18 @@ fun SecondaryNotePane(
                     onCaptureDragCancel = onCaptureDragCancel
                 )
 
+                if (showPalette) {
+                    InkPalettePicker(
+                        initialColor = toolConfig.colorArgb,
+                        savedColors = prefs.savedInkColors,
+                        onSetSaved = { color, saved ->
+                            scope.launch { container.preferencesRepository.setInkColorSaved(color, saved) }
+                        },
+                        onApply = { toolConfig = toolConfig.copy(colorArgb = it) },
+                        onDismiss = { showPalette = false }
+                    )
+                }
+
                 // Active Tool Settings Popover inside secondary pane
                 openPopoverTool?.let { popTool ->
                     ToolSettingsPopover(
@@ -1258,6 +1262,7 @@ fun SecondaryNotePane(
                         config = toolConfig,
                         onDismiss = { openPopoverTool = null },
                         onSelectTool = { selectSecondaryTool(it) },
+                        onOpenPalette = openPalette,
                         onSetColor = { toolConfig = toolConfig.copy(colorArgb = it) },
                         onSetWidth = { toolConfig = toolConfig.copy(strokeWidth = it) },
                         onSetOpacity = { toolConfig = toolConfig.copy(opacity = it) },

@@ -7,8 +7,10 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
+import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.noteit.app.model.EditorTabsState
+import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
@@ -32,6 +34,7 @@ data class UserPreferences(
     val threeFingerRedoEnabled: Boolean = true,
     val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
     val toolbarConfig: ToolbarConfig = ToolbarConfig(),
+    val savedInkColors: List<Long> = emptyList(),
     val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
     val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
     val defaultPaperColorHex: String = "#FFFFFF",
@@ -60,6 +63,7 @@ class UserPreferencesRepository(private val context: Context) {
         val THREE_FINGER_REDO = booleanPreferencesKey("three_finger_redo")
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
         val TOOLBAR_CONFIG_JSON = stringPreferencesKey("toolbar_config_json")
+        val SAVED_INK_COLORS = stringSetPreferencesKey("saved_ink_colors")
         val PAGE_SCROLL_DIR = stringPreferencesKey("page_scroll_direction")
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val DEFAULT_PAPER_COLOR = stringPreferencesKey("default_paper_color")
@@ -94,6 +98,7 @@ class UserPreferencesRepository(private val context: Context) {
             threeFingerRedoEnabled = p[Keys.THREE_FINGER_REDO] ?: true,
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
             toolbarConfig = toolbarConfig,
+            savedInkColors = p[Keys.SAVED_INK_COLORS].orEmpty().mapNotNull(InkColorPalette::parseHex).sorted(),
             pageScrollDirection = parseEnum(p[Keys.PAGE_SCROLL_DIR], PageScrollDirection.VERTICAL),
             defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
             defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
@@ -146,6 +151,14 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setToolbarConfig(config: ToolbarConfig) {
         val encoded = PageContentSerializer.json.encodeToString(config)
         context.dataStore.edit { it[Keys.TOOLBAR_CONFIG_JSON] = encoded }
+    }
+
+    suspend fun setInkColorSaved(argb: Long, saved: Boolean) {
+        val hex = InkColorPalette.hex(argb)
+        context.dataStore.edit { prefs ->
+            val colors = prefs[Keys.SAVED_INK_COLORS].orEmpty()
+            prefs[Keys.SAVED_INK_COLORS] = if (saved) colors + hex else colors - hex
+        }
     }
 
     suspend fun setPenPresetsUpdatedAt(timestampMs: Long) {

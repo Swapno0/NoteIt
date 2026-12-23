@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
@@ -36,7 +37,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.model.EraserMode
@@ -52,6 +56,7 @@ fun ToolSettingsPopover(
     config: CanvasToolConfig,
     onDismiss: () -> Unit,
     onSelectTool: (ToolType) -> Unit,
+    onOpenPalette: () -> Unit,
     onSetColor: (Long) -> Unit,
     onSetWidth: (Float) -> Unit,
     onSetOpacity: (Float) -> Unit,
@@ -73,7 +78,7 @@ fun ToolSettingsPopover(
         shadowElevation = 12.dp,
         border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(modifier = Modifier.verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Text(
                     "${tool.displayName} Settings",
@@ -81,6 +86,9 @@ fun ToolSettingsPopover(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
+                if (tool.isDrawingTool || tool == ToolType.SHAPE) {
+                    InkPaletteButton(config.colorArgb, onOpenPalette)
+                }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
                     Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(18.dp))
                 }
@@ -245,7 +253,7 @@ private fun LabeledSlider(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ColorGrid(
+internal fun ColorGrid(
     colors: List<Long>,
     selectedArgb: Long,
     onSelect: (Long) -> Unit
@@ -257,20 +265,31 @@ private fun ColorGrid(
             .fillMaxWidth()
             .horizontalScroll(rememberScrollState())
     ) {
-        colors.forEach { argb ->
-            val selected = argb == selectedArgb
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .clip(CircleShape)
-                    .background(Color(argb.toInt()))
-                    .border(
-                        width = if (selected) 2.5.dp else 1.dp,
-                        color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.2f),
-                        shape = CircleShape
-                    )
-                    .clickable { onSelect(argb) }
-            )
-        }
+        InkSwatches(colors, selectedArgb, 26.dp, onSelect)
+    }
+}
+
+@Composable
+internal fun InkSwatches(
+    colors: List<Long>,
+    selectedArgb: Long,
+    diameter: Dp,
+    onSelect: (Long) -> Unit
+) {
+    colors.forEach { argb ->
+        val selected = argb == selectedArgb
+        Box(
+            modifier = Modifier
+                .size(diameter)
+                .clip(CircleShape)
+                .background(Color(argb.toInt()))
+                .border(
+                    width = if (selected) 2.5.dp else 1.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                    shape = CircleShape
+                )
+                .semantics { contentDescription = "Ink color #${InkColorPalette.hex(argb)}" }
+                .clickable { onSelect(argb) }
+        )
     }
 }

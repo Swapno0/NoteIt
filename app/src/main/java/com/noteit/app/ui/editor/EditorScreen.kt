@@ -171,6 +171,11 @@ fun EditorScreen(
     var showAddPage by remember { mutableStateOf(false) }
     var showPageOverview by remember { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
+    var showPalette by remember(viewModel) { mutableStateOf(false) }
+    val openPalette = {
+        viewModel.dismissPopover()
+        showPalette = true
+    }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
     var showOpenTabPicker by remember { mutableStateOf(false) }
@@ -431,6 +436,8 @@ fun EditorScreen(
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
+                        onOpenPalette = openPalette,
+                        savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") },
@@ -456,6 +463,8 @@ fun EditorScreen(
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
+                        onOpenPalette = openPalette,
+                        savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") },
@@ -544,6 +553,18 @@ fun EditorScreen(
                                 }
                             )
 
+                            if (showPalette) {
+                                InkPalettePicker(
+                                    initialColor = state.toolConfig.colorArgb,
+                                    savedColors = preferences.savedInkColors,
+                                    onSetSaved = { color, saved ->
+                                        uiScope.launch { container.preferencesRepository.setInkColorSaved(color, saved) }
+                                    },
+                                    onApply = viewModel::setInkColor,
+                                    onDismiss = { showPalette = false }
+                                )
+                            }
+
                             // Exit Fullscreen floating pill
                             if (state.isFullscreen) {
                                 Surface(
@@ -580,6 +601,8 @@ fun EditorScreen(
                                     onDeletePreset = viewModel::deletePreset,
                                     onReorderPresets = viewModel::reorderPresets,
                                     onCustomizeToolbar = { showCustomizeToolbar = true },
+                                    onOpenPalette = openPalette,
+                                    savedColors = preferences.savedInkColors,
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setStrokeWidth,
                                     onPickImage = { imagePicker.launch("image/*") },
@@ -602,6 +625,7 @@ fun EditorScreen(
                                     config = state.toolConfig,
                                     onDismiss = viewModel::dismissPopover,
                                     onSelectTool = viewModel::selectTool,
+                                    onOpenPalette = openPalette,
                                     onSetColor = viewModel::setInkColor,
                                     onSetWidth = viewModel::setStrokeWidth,
                                     onSetOpacity = viewModel::setOpacity,
@@ -1100,6 +1124,8 @@ fun EditorScreen(
                         onDeletePreset = viewModel::deletePreset,
                         onReorderPresets = viewModel::reorderPresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
+                        onOpenPalette = openPalette,
+                        savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setStrokeWidth,
                         onPickImage = { imagePicker.launch("image/*") },

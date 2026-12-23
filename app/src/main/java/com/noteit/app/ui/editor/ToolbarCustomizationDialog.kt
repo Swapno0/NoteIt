@@ -100,6 +100,11 @@ fun ToolbarCustomizationDialog(
                         fontWeight = FontWeight.SemiBold
                     )
                     ToggleRow(
+                        title = "Color palette",
+                        checked = toolbarConfig.showColorPalette,
+                        onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showColorPalette = it)) }
+                    )
+                    ToggleRow(
                         title = "Quick colors",
                         checked = toolbarConfig.showQuickColors,
                         onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showQuickColors = it)) }

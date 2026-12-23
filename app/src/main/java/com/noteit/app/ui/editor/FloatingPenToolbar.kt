@@ -161,6 +161,8 @@ fun FloatingPenToolbar(
     onDeletePreset: (String) -> Unit,
     onReorderPresets: (List<String>) -> Unit,
     onCustomizeToolbar: () -> Unit,
+    onOpenPalette: () -> Unit,
+    savedColors: List<Long>,
     onSelectColor: (Long) -> Unit,
     onSelectThickness: (Float) -> Unit,
     onPickImage: () -> Unit,
@@ -285,6 +287,9 @@ fun FloatingPenToolbar(
                 if (isFloating) {
                     DragHandle(onDragDelta)
                 }
+                if (toolbarConfig.showColorPalette) {
+                    InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
+                }
                 visibleTools.forEach { tool ->
                     ToolbarIconButton(
                         icon = toolIconFor(tool),
@@ -304,6 +309,10 @@ fun FloatingPenToolbar(
                         tintColor = MaterialTheme.colorScheme.primary,
                         onClick = onPasteClipboard
                     )
+                }
+                if (toolbarConfig.showQuickColors && savedColors.isNotEmpty()) {
+                    HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
+                    InkSwatches(savedColors, toolConfig.colorArgb, 24.dp, onSelectColor)
                 }
                 if (toolbarConfig.showSavedPresets) {
                     HorizontalDivider(modifier = Modifier.width(28.dp).padding(vertical = 4.dp))
@@ -355,6 +364,9 @@ fun FloatingPenToolbar(
                 }
 
                 // Core tools
+                if (toolbarConfig.showColorPalette) {
+                    InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
+                }
                 visibleTools.forEach { tool ->
                     ToolbarIconButton(
                         icon = toolIconFor(tool),
@@ -380,26 +392,8 @@ fun FloatingPenToolbar(
                 if (toolbarConfig.showQuickColors) {
                     VerticalDivider(modifier = Modifier.height(26.dp).padding(horizontal = 4.dp))
 
-                    val colors = if (toolConfig.toolType == ToolType.HIGHLIGHTER) {
-                        InkColorPalette.highlighterColors.take(4)
-                    } else {
-                        InkColorPalette.quickColors
-                    }
-                    colors.forEach { argb ->
-                        val selected = toolConfig.colorArgb == argb
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(Color(argb.toInt()))
-                                .border(
-                                    width = if (selected) 2.5.dp else 1.dp,
-                                    color = if (selected) MaterialTheme.colorScheme.primary else Color.Black.copy(alpha = 0.16f),
-                                    shape = CircleShape
-                                )
-                                .clickable { onSelectColor(argb) }
-                        )
-                    }
+                    val colors = InkColorPalette.quickSwatches(toolConfig.toolType, savedColors)
+                    InkSwatches(colors, toolConfig.colorArgb, 24.dp, onSelectColor)
                 }
 
                 if (toolbarConfig.showQuickThicknesses) {
