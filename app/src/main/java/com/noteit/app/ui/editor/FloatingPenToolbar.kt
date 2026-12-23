@@ -87,6 +87,7 @@ import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import kotlin.math.abs
 
 internal fun toolIconFor(tool: ToolType): ImageVector = when (tool) {
@@ -173,6 +174,7 @@ fun FloatingPenToolbar(
     var dragMovedSlots by remember { mutableStateOf(false) }
     var totalDragDistancePx by remember { mutableFloatStateOf(0f) }
     var actionDialogPreset by remember { mutableStateOf<PenPresetEntity?>(null) }
+    var confirmDeletePreset by remember { mutableStateOf<PenPresetEntity?>(null) }
 
     LaunchedEffect(presets, draggingPresetId) {
         if (draggingPresetId == null) {
@@ -537,10 +539,7 @@ fun FloatingPenToolbar(
                         }
                     }
                     OutlinedButton(
-                        onClick = {
-                            onDeletePreset(target.id)
-                            actionDialogPreset = null
-                        },
+                        onClick = { confirmDeletePreset = target },
                         colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.5f)),
                         modifier = Modifier.fillMaxWidth()
@@ -554,6 +553,20 @@ fun FloatingPenToolbar(
             confirmButton = {
                 TextButton(onClick = { actionDialogPreset = null }) { Text("Close") }
             }
+        )
+    }
+
+    confirmDeletePreset?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Delete Pen Preset?",
+            message = "Remove saved pen \"${target.label}\"?",
+            confirmLabel = "Remove",
+            onConfirm = {
+                onDeletePreset(target.id)
+                confirmDeletePreset = null
+                actionDialogPreset = null
+            },
+            onDismiss = { confirmDeletePreset = null }
         )
     }
 }

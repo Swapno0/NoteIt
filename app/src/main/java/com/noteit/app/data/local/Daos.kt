@@ -47,10 +47,10 @@ interface NotebookDao {
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0 AND isDatabaseNotebook = 0 ORDER BY updatedAt DESC")
     fun observeLibraryActive(): Flow<List<NotebookEntity>>
 
-    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 AND syncStatus != 'PENDING_DELETE' ORDER BY updatedAt DESC")
     fun observeTrash(): Flow<List<NotebookEntity>>
 
-    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 AND isDatabaseNotebook = 0 ORDER BY updatedAt DESC")
+    @Query("SELECT * FROM notebooks WHERE isDeleted = 1 AND isDatabaseNotebook = 0 AND syncStatus != 'PENDING_DELETE' ORDER BY updatedAt DESC")
     fun observeLibraryTrash(): Flow<List<NotebookEntity>>
 
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0")
@@ -121,10 +121,13 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET thumbnailPath = :path WHERE id = :id")
     suspend fun updateThumbnail(id: String, path: String?)
 
+    @Query("UPDATE notebooks SET isDeleted = 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
+    suspend fun markPendingDelete(id: String, status: String, now: Long)
+
     @Query("DELETE FROM notebooks WHERE id = :id")
     suspend fun hardDelete(id: String)
 
-    @Query("DELETE FROM notebooks WHERE isDeleted = 1")
+    @Query("DELETE FROM notebooks WHERE isDeleted = 1 AND syncStatus != 'PENDING_DELETE'")
     suspend fun emptyTrash()
 }
 

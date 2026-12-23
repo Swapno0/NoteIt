@@ -97,6 +97,7 @@ import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
 import com.noteit.app.model.RowModel
 import com.noteit.app.model.StatusGroup
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.planner.DueCountdownPill
 import com.noteit.app.ui.planner.showAndroidDatePicker
@@ -130,6 +131,8 @@ fun CalendarScreen(
     var showEventDialog by remember { mutableStateOf(false) }
     var editingEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
     var viewingDeviceEvent by remember { mutableStateOf<Pair<DeviceCalendarEvent, Boolean>?>(null) }
+    var confirmDeleteEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
+    var confirmDeleteDeviceEvent by remember { mutableStateOf<DeviceCalendarEvent?>(null) }
     var showAddChooser by remember { mutableStateOf(false) }
     var showTopDbChooser by remember { mutableStateOf(false) }
     var showAgendaDbChooser by remember { mutableStateOf(false) }
@@ -377,8 +380,7 @@ fun CalendarScreen(
             },
             onDelete = editingEvent?.let { ev ->
                 {
-                    viewModel.deleteEvent(ev.id)
-                    showEventDialog = false
+                    confirmDeleteEvent = ev
                 }
             }
         )
@@ -422,8 +424,7 @@ fun CalendarScreen(
             dismissButton = if (writable) {
                 {
                     TextButton(onClick = {
-                        viewModel.deleteDeviceCalendarEvent(devEvent.eventId)
-                        viewingDeviceEvent = null
+                        confirmDeleteDeviceEvent = devEvent
                     }) {
                         Text("Delete", color = MaterialTheme.colorScheme.error)
                     }
@@ -450,6 +451,32 @@ fun CalendarScreen(
                 }
             )
         }
+    }
+
+    confirmDeleteEvent?.let { ev ->
+        ConfirmDeleteDialog(
+            title = "Delete Event?",
+            message = "Delete \"${ev.title}\"?",
+            onConfirm = {
+                viewModel.deleteEvent(ev.id)
+                confirmDeleteEvent = null
+                showEventDialog = false
+            },
+            onDismiss = { confirmDeleteEvent = null }
+        )
+    }
+
+    confirmDeleteDeviceEvent?.let { ev ->
+        ConfirmDeleteDialog(
+            title = "Delete Calendar Event?",
+            message = "Delete \"${ev.title}\" from ${ev.calendarName}?",
+            onConfirm = {
+                viewModel.deleteDeviceCalendarEvent(ev.eventId)
+                confirmDeleteDeviceEvent = null
+                viewingDeviceEvent = null
+            },
+            onDismiss = { confirmDeleteDeviceEvent = null }
+        )
     }
 }
 

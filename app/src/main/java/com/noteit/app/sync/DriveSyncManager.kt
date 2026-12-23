@@ -97,6 +97,7 @@ class DriveSyncManager(
     private var activeSyncJob: Job? = null
     private var activeManualSyncJob: Deferred<Boolean>? = null
     private val manualSyncQueued = AtomicBoolean(false)
+    private val backgroundSyncQueued = AtomicBoolean(false)
     private val pendingPdfNotebookIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     @Volatile private var editorActive = false
     @Volatile private var plannerActive = false
@@ -119,6 +120,35 @@ class DriveSyncManager(
         private const val KIND_FOLDERS_INDEX = DriveSyncPlanner.KIND_FOLDERS_INDEX
         private const val NOTEBOOK_GZ_SUFFIX = DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX
         private const val PEN_PRESETS_GZ_FILE = DriveSyncPlanner.PEN_PRESETS_GZ_FILE
+
+        internal fun mergeFolderSyncRecords(
+            localFolders: List<FolderEntity>,
+            remoteRecords: List<FolderSyncRecord>
+        ): MutableMap<String, FolderSyncRecord> {
+            val localById = localFolders.associateBy { it.id }
+            val merged = mutableMapOf<String, FolderSyncRecord>()
+            localFolders.forEach { f ->
+                merged[f.id] = FolderSyncRecord(
+                    id = f.id,
+                    name = f.name,
+                    parentFolderId = f.parentFolderId,
+                    colorHex = f.colorHex,
+                    iconName = f.iconName,
+                    isDeleted = f.isDeleted,
+                    createdAt = f.createdAt,
+                    updatedAt = f.updatedAt
+                )
+            }
+            remoteRecords.forEach { rec ->
+                val local = localById[rec.id]
+                val existing = merged[rec.id]
+                when {
+                    local != null && local.isDeleted && !rec.isDeleted && rec.updatedAt <= local.updatedAt -> Unit
+                    existing == null || rec.updatedAt > existing.updatedAt -> merged[rec.id] = rec
+                }
+            }
+            return merged
+        }
         private const val SYNCED_BLOCKS_GZ_FILE = DriveSyncPlanner.SYNCED_BLOCKS_GZ_FILE
     }
 
@@ -195,9 +225,18 @@ class DriveSyncManager(
     }
 
     private fun launchBackgroundSync() {
-        if (activeSyncJob?.isActive == true) return
+        if (activeSyncJob?.isActive == true) {
+            backgroundSyncQueued.set(true)
+            return
+        }
         activeSyncJob = syncScope.launch {
-            syncNow()
+            try {
+                syncNow()
+            } finally {
+                if (backgroundSyncQueued.compareAndSet(true, false)) {
+                    scheduleDeferredSync(2_000L)
+                }
+            }
         }
     }
 
@@ -452,7 +491,8 @@ class DriveSyncManager(
         val uploadedNotebookIds = mutableSetOf<String>()
 
         // 4. Reconcile notebooks (upload GZIP to appDataFolder / download / recover empty / delete)
-        for ((idx, nb) in localNotebooks.withIndex()) {
+        for ((idx, initialNb) in localNotebooks.withIndex()) {
+            val nb = repository.getNotebookById(initialNb.id) ?: continue
             val remote = nb.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[nb.id]
             if (remote != null) matchedRemoteIds.add(remote.id)
 
@@ -469,16 +509,26 @@ class DriveSyncManager(
             when {
                 nb.isDeleted -> {
                     if (remote != null) {
-                        apiClient.deleteFilePermanently(token, remote.id)
-                        remoteSourcePdfsListByNoteId[nb.id].orEmpty().forEach { src ->
-                            runCatching { apiClient.deleteFilePermanently(token, src.id) }
+                        val remoteDeleted = runCatching {
+                            apiClient.deleteFilePermanently(token, remote.id)
+                            true
+                        }.getOrElse { err ->
+                            err.message?.contains("404") == true
                         }
-                        nb.drivePdfFileId?.let { pdfId ->
-                            runCatching { apiClient.trashFile(token, pdfId) }
+                        if (remoteDeleted) {
+                            remoteSourcePdfsListByNoteId[nb.id].orEmpty().forEach { src ->
+                                runCatching { apiClient.deleteFilePermanently(token, src.id) }
+                            }
+                            nb.drivePdfFileId?.let { pdfId ->
+                                runCatching { apiClient.trashFile(token, pdfId) }
+                            }
+                            pendingPdfNotebookIds.remove(nb.id)
+                            repository.deletePermanently(nb.id, keepCloudTombstone = false)
+                            syncedCount++
                         }
+                    } else if (nb.syncStatus == SyncStatus.PENDING_DELETE.name) {
                         pendingPdfNotebookIds.remove(nb.id)
-                        repository.deletePermanently(nb.id)
-                        syncedCount++
+                        repository.deletePermanently(nb.id, keepCloudTombstone = false)
                     }
                 }
 
@@ -508,26 +558,32 @@ class DriveSyncManager(
                         }
                         DriveSyncPlanner.hasIdenticalNotebookContent(nb.title, localPageSnapshots, remoteBundle) -> {
                             // Content is identical — skip creating a duplicate conflict copy and anchor lastSyncedAt
-                            repository.updateNotebookSyncState(
-                                nb.copy(
-                                    driveFileId = remote.id,
-                                    syncStatus = SyncStatus.SYNCED.name,
-                                    lastSyncedAt = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
+                            val fresh = repository.getNotebookById(nb.id)
+                            if (fresh != null && !fresh.isDeleted) {
+                                repository.updateNotebookSyncState(
+                                    fresh.copy(
+                                        driveFileId = remote.id,
+                                        syncStatus = SyncStatus.SYNCED.name,
+                                        lastSyncedAt = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
+                                    )
                                 )
-                            )
+                            }
                         }
                         else -> {
-                            if (!nb.title.endsWith(" (Conflict)")) {
-                                repository.createConflictCopySilent(nb.id, "${nb.title} (Conflict)")
+                            val fresh = repository.getNotebookById(nb.id)
+                            if (fresh != null && !fresh.isDeleted) {
+                                if (!fresh.title.endsWith(" (Conflict)")) {
+                                    repository.createConflictCopySilent(fresh.id, "${fresh.title} (Conflict)")
+                                }
+                                applyDownloadedNotebookBundle(
+                                    token = token,
+                                    remote = remote,
+                                    bundle = remoteBundle,
+                                    remoteSourcePdfsByNoteId = remoteSourcePdfsByNoteId,
+                                    remoteSourcePdfsByName = remoteSourcePdfsByName,
+                                    existingDrivePdfFileId = fresh.drivePdfFileId
+                                )
                             }
-                            applyDownloadedNotebookBundle(
-                                token = token,
-                                remote = remote,
-                                bundle = remoteBundle,
-                                remoteSourcePdfsByNoteId = remoteSourcePdfsByNoteId,
-                                remoteSourcePdfsByName = remoteSourcePdfsByName,
-                                existingDrivePdfFileId = nb.drivePdfFileId
-                            )
                         }
                     }
                     syncedCount++
@@ -549,6 +605,27 @@ class DriveSyncManager(
         // Pull brand-new notebooks stored in appDataFolder (e.g., fresh reinstall or second device)
         for (remoteNb in remoteNotebookItems) {
             if (remoteNb.id !in matchedRemoteIds) {
+                val localById = remoteNb.noteItId?.let { repository.getNotebookById(it) }
+                if (localById?.isDeleted == true) {
+                    val remoteDeleted = runCatching {
+                        apiClient.deleteFilePermanently(token, remoteNb.id)
+                        true
+                    }.getOrElse { err ->
+                        err.message?.contains("404") == true
+                    }
+                    if (remoteDeleted) {
+                        remoteSourcePdfsListByNoteId[localById.id].orEmpty().forEach { src ->
+                            runCatching { apiClient.deleteFilePermanently(token, src.id) }
+                        }
+                        localById.drivePdfFileId?.let { pdfId ->
+                            runCatching { apiClient.trashFile(token, pdfId) }
+                        }
+                        pendingPdfNotebookIds.remove(localById.id)
+                        repository.deletePermanently(localById.id, keepCloudTombstone = false)
+                        syncedCount++
+                    }
+                    continue
+                }
                 _uiState.value = _uiState.value.copy(progressMessage = "Restoring ${remoteNb.name}…")
                 downloadNotebookFromDrive(token, remoteNb, remoteSourcePdfsByNoteId, remoteSourcePdfsByName)
                 syncedCount++
@@ -684,71 +761,79 @@ class DriveSyncManager(
         val remoteMeta = appDataItems.firstOrNull {
             !it.trashed && (it.itemKind == KIND_FOLDERS_INDEX || it.name == FOLDERS_INDEX_FILE)
         }
-        val merged = mutableMapOf<String, FolderSyncRecord>()
-
-        repository.getAllFoldersIncludingDeleted().forEach { f ->
-            merged[f.id] = FolderSyncRecord(
-                id = f.id,
-                name = f.name,
-                parentFolderId = f.parentFolderId,
-                colorHex = f.colorHex,
-                iconName = f.iconName,
-                isDeleted = f.isDeleted,
-                createdAt = f.createdAt,
-                updatedAt = f.updatedAt
-            )
-        }
-
-        if (remoteMeta != null) {
+        val remoteRecords = if (remoteMeta != null) {
             runCatching {
                 val rawBytes = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id))
-                val remotePayload = PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(rawBytes.toString(Charsets.UTF_8))
-                remotePayload.folders.forEach { rec ->
-                    val existing = merged[rec.id]
-                    if (existing == null || rec.updatedAt > existing.updatedAt) {
-                        merged[rec.id] = rec
-                    }
-                }
-            }
+                PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(rawBytes.toString(Charsets.UTF_8)).folders
+            }.getOrDefault(emptyList())
+        } else {
+            emptyList()
         }
 
+        // Re-read fresh local folders AFTER the network download so concurrent local deletions are never overwritten.
+        val freshLocalFolders = repository.getAllFoldersIncludingDeleted()
+        val merged = mergeFolderSyncRecords(freshLocalFolders, remoteRecords)
         if (merged.isEmpty()) return 0
 
         val now = System.currentTimeMillis()
-        // Restore merged folder records locally parent-first
+        // Apply non-deleted folders parent-first, skipping any folder deleted mid-loop.
         val sortedRecords = merged.values.sortedWith(compareBy({ if (it.parentFolderId == null) 0 else 1 }, { it.name.lowercase() }))
         sortedRecords.forEach { rec ->
-            if (rec.isDeleted) {
-                repository.hardDeleteFolder(rec.id)
-            } else {
-                repository.upsertSyncedFolder(
-                    FolderEntity(
-                        id = rec.id,
-                        name = rec.name,
-                        parentFolderId = rec.parentFolderId,
-                        colorHex = rec.colorHex,
-                        iconName = rec.iconName,
-                        isDeleted = false,
-                        driveFolderId = null,
-                        syncStatus = SyncStatus.SYNCED.name,
-                        createdAt = rec.createdAt.takeIf { it > 0L } ?: now,
-                        updatedAt = rec.updatedAt.takeIf { it > 0L } ?: now,
-                        lastSyncedAt = now
+            if (!rec.isDeleted) {
+                val currentLocal = repository.getFolderById(rec.id)
+                if (currentLocal?.isDeleted == true) {
+                    merged[rec.id] = FolderSyncRecord(
+                        id = currentLocal.id,
+                        name = currentLocal.name,
+                        parentFolderId = currentLocal.parentFolderId,
+                        colorHex = currentLocal.colorHex,
+                        iconName = currentLocal.iconName,
+                        isDeleted = true,
+                        createdAt = currentLocal.createdAt,
+                        updatedAt = currentLocal.updatedAt
                     )
-                )
+                } else {
+                    repository.upsertSyncedFolder(
+                        FolderEntity(
+                            id = rec.id,
+                            name = rec.name,
+                            parentFolderId = rec.parentFolderId,
+                            colorHex = rec.colorHex,
+                            iconName = rec.iconName,
+                            isDeleted = false,
+                            driveFolderId = null,
+                            syncStatus = SyncStatus.SYNCED.name,
+                            createdAt = rec.createdAt.takeIf { it > 0L } ?: now,
+                            updatedAt = rec.updatedAt.takeIf { it > 0L } ?: now,
+                            lastSyncedAt = now
+                        )
+                    )
+                }
             }
         }
 
         val payload = FoldersIndexPayload(updatedAt = now, folders = merged.values.toList())
         val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
-        apiClient.uploadAppDataFile(
-            token = token,
-            existingFileId = remoteMeta?.id,
-            name = FOLDERS_INDEX_FILE,
-            mimeType = MIME_GZIP,
-            bytes = compressed,
-            appProperties = mapOf("noteit_id" to "account-folders-index", "noteit_kind" to KIND_FOLDERS_INDEX)
-        )
+        val uploadSucceeded = runCatching {
+            apiClient.uploadAppDataFile(
+                token = token,
+                existingFileId = remoteMeta?.id,
+                name = FOLDERS_INDEX_FILE,
+                mimeType = MIME_GZIP,
+                bytes = compressed,
+                appProperties = mapOf("noteit_id" to "account-folders-index", "noteit_kind" to KIND_FOLDERS_INDEX)
+            )
+            true
+        }.getOrDefault(false)
+
+        // Only purge local deletion tombstones AFTER the updated folders index is safely persisted in Drive.
+        if (uploadSucceeded) {
+            merged.values.forEach { rec ->
+                if (rec.isDeleted) {
+                    repository.hardDeleteFolder(rec.id)
+                }
+            }
+        }
         return if (remoteMeta == null) 1 else 0
     }
 
@@ -866,9 +951,11 @@ class DriveSyncManager(
             }
         }
 
+        val latestLocal = repository.getNotebookById(notebook.id)
+        if (latestLocal == null || latestLocal.isDeleted) return
         val now = System.currentTimeMillis()
         repository.updateNotebookSyncState(
-            notebook.copy(
+            latestLocal.copy(
                 driveFileId = uploaded.id,
                 driveSourcePdfFileId = sourcePdfRemoteId,
                 syncStatus = SyncStatus.SYNCED.name,
@@ -1007,6 +1094,8 @@ class DriveSyncManager(
                 updatedAt = p.updatedAt
             )
         }
+        val latestLocalBeforeUpsert = repository.getNotebookById(bundle.id)
+        if (latestLocalBeforeUpsert?.isDeleted == true) return
         repository.upsertSyncedNotebook(notebookEntity, pageEntities)
     }
 
@@ -1284,7 +1373,8 @@ class DriveSyncManager(
         val remoteByLocalId = remoteDatabases.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
         val matchedRemoteIds = mutableSetOf<String>()
 
-        for (db in localDatabases) {
+        for (initialDb in localDatabases) {
+            val db = plannerRepository.getDatabaseById(initialDb.id) ?: continue
             val remote = db.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[db.id]
             if (remote != null) matchedRemoteIds.add(remote.id)
 
@@ -1293,7 +1383,10 @@ class DriveSyncManager(
                 if (remote != null) {
                     val deletedRemotely = runCatching {
                         apiClient.deleteFilePermanently(token, remote.id)
-                    }.isSuccess
+                        true
+                    }.getOrElse { err ->
+                        err.message?.contains("404") == true
+                    }
                     if (deletedRemotely) {
                         plannerRepository.hardDeleteDatabaseAndRows(db.id)
                     }
@@ -1357,6 +1450,8 @@ class DriveSyncManager(
                 syncedTs = maxOf(now, uploaded.modifiedTimeMs)
             }
 
+            val latestDb = plannerRepository.getDatabaseById(db.id)
+            if (latestDb == null || latestDb.isDeleted) continue
             plannerRepository.applyMergedDatabase(
                 merged = PlannerEngine.mergeDatabaseBundles(null, finalBundle),
                 driveFileId = remoteId,

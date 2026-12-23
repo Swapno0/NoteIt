@@ -6,6 +6,9 @@ import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.isCalendarDailyNote
 import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.model.FolderSyncRecord
+import com.noteit.app.model.SyncStatus
+import com.noteit.app.sync.DriveSyncManager
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -69,5 +72,28 @@ class LibraryAndFolderLogicTest {
             setOf("f-child", "f-grand", "f-sibling"),
             NoteRepository.invalidMoveTargetFolderIds(setOf("f-child", "f-sibling"), all)
         )
+    }
+
+    @Test
+    fun mergeFolderSyncRecordsPreservesLocalDeleteAndAppliesNewerRemoteDelete() {
+        val localDeleted = FolderEntity(id = "f1", name = "Old", isDeleted = true, updatedAt = 200L)
+        val localActive = FolderEntity(id = "f2", name = "Active", isDeleted = false, updatedAt = 100L)
+        val localRebuilt = FolderEntity(id = "f3", name = "DelLocal", isDeleted = true, updatedAt = 150L)
+
+        val remoteRecords = listOf(
+            FolderSyncRecord(id = "f1", name = "Old", isDeleted = false, updatedAt = 200L), // equal ts must NOT resurrect local delete
+            FolderSyncRecord(id = "f2", name = "Active", isDeleted = true, updatedAt = 300L), // newer remote delete wins
+            FolderSyncRecord(id = "f3", name = "Recreated", isDeleted = false, updatedAt = 400L) // strictly newer remote wins
+        )
+
+        val merged = DriveSyncManager.mergeFolderSyncRecords(
+            localFolders = listOf(localDeleted, localActive, localRebuilt),
+            remoteRecords = remoteRecords
+        )
+
+        assertTrue(merged["f1"]!!.isDeleted)
+        assertTrue(merged["f2"]!!.isDeleted)
+        assertFalse(merged["f3"]!!.isDeleted)
+        assertEquals("PENDING_DELETE", SyncStatus.PENDING_DELETE.name)
     }
 }

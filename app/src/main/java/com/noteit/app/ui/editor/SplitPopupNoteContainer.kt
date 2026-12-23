@@ -100,6 +100,7 @@ import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -167,6 +168,9 @@ fun SecondaryNotePane(
     var showInsertBlockDialog by remember(notebookId) { mutableStateOf(false) }
     var textEditRequest by remember(notebookId) { mutableStateOf<Triple<Float, Float, CanvasTextBox?>?>(null) }
     var editingBlock by remember(notebookId) { mutableStateOf<CanvasBlock?>(null) }
+    var confirmClearPage by remember(notebookId) { mutableStateOf(false) }
+    var confirmDeleteImage by remember(notebookId) { mutableStateOf<CanvasImage?>(null) }
+    var confirmDeleteSelection by remember(notebookId) { mutableStateOf(false) }
     var lastLocalJson by remember(notebookId) { mutableStateOf("") }
     var hasUnsavedEdits by remember(notebookId) { mutableStateOf(false) }
     var saveJob by remember(notebookId) { mutableStateOf<Job?>(null) }
@@ -1265,7 +1269,7 @@ fun SecondaryNotePane(
                         onSetHighlighterOnly = { toolConfig = toolConfig.copy(eraseHighlighterOnly = it) },
                         onClearPage = {
                             if (!currentContent.isEmpty) {
-                                applySecondaryMutation(PageContent())
+                                confirmClearPage = true
                             }
                             openPopoverTool = null
                         },
@@ -1323,12 +1327,7 @@ fun SecondaryNotePane(
                                 Text("Dup", style = MaterialTheme.typography.labelSmall)
                             }
                             IconButton(
-                                onClick = {
-                                    selectedImageId = null
-                                    applySecondaryMutation(
-                                        currentContent.copy(images = currentContent.images.filterNot { it.id == selImg.id })
-                                    )
-                                },
+                                onClick = { confirmDeleteImage = selImg },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete image", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp))
@@ -1385,11 +1384,7 @@ fun SecondaryNotePane(
                                 Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(15.dp))
                             }
                             IconButton(
-                                onClick = {
-                                    val updated = LassoGeometry.deleteSelection(currentContent, activeSelection)
-                                    activeSelection = SelectionSet()
-                                    applySecondaryMutation(updated)
-                                },
+                                onClick = { confirmDeleteSelection = true },
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(15.dp))
@@ -1691,6 +1686,50 @@ fun SecondaryNotePane(
                 contentVersion++
                 saveAndPropagate(updated)
             }
+        )
+    }
+
+    if (confirmClearPage) {
+        ConfirmDeleteDialog(
+            title = "Clear Current Page?",
+            message = "Clear all handwriting, shapes, text, images, and blocks on this page?",
+            confirmLabel = "Clear Page",
+            onConfirm = {
+                if (!currentContent.isEmpty) {
+                    applySecondaryMutation(PageContent())
+                }
+                confirmClearPage = false
+            },
+            onDismiss = { confirmClearPage = false }
+        )
+    }
+
+    confirmDeleteImage?.let { targetImg ->
+        ConfirmDeleteDialog(
+            title = "Delete Image?",
+            message = "Delete this image from the page?",
+            onConfirm = {
+                if (selectedImageId == targetImg.id) selectedImageId = null
+                applySecondaryMutation(
+                    currentContent.copy(images = currentContent.images.filterNot { it.id == targetImg.id })
+                )
+                confirmDeleteImage = null
+            },
+            onDismiss = { confirmDeleteImage = null }
+        )
+    }
+
+    if (confirmDeleteSelection) {
+        ConfirmDeleteDialog(
+            title = "Delete Selection?",
+            message = "Delete ${activeSelection.totalCount} selected item(s)?",
+            onConfirm = {
+                val updated = LassoGeometry.deleteSelection(currentContent, activeSelection)
+                activeSelection = SelectionSet()
+                applySecondaryMutation(updated)
+                confirmDeleteSelection = false
+            },
+            onDismiss = { confirmDeleteSelection = false }
         )
     }
 }

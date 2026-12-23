@@ -28,6 +28,10 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -37,6 +41,7 @@ import com.noteit.app.data.local.PenPresetEntity
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 
 @Composable
 fun ToolbarCustomizationDialog(
@@ -52,6 +57,7 @@ fun ToolbarCustomizationDialog(
 ) {
     val orderedTools = toolbarConfig.normalizedOrder()
     val visibleCount = orderedTools.count { it !in toolbarConfig.hiddenTools }
+    var confirmDeletePreset by remember { mutableStateOf<PenPresetEntity?>(null) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -238,7 +244,7 @@ fun ToolbarCustomizationDialog(
                                         Icon(Icons.Default.ArrowDownward, contentDescription = "Move down", modifier = Modifier.size(16.dp))
                                     }
                                     IconButton(
-                                        onClick = { onDeletePreset(preset.id) },
+                                        onClick = { confirmDeletePreset = preset },
                                         modifier = Modifier.size(32.dp)
                                     ) {
                                         Icon(
@@ -266,6 +272,19 @@ fun ToolbarCustomizationDialog(
             }
         }
     )
+
+    confirmDeletePreset?.let { preset ->
+        ConfirmDeleteDialog(
+            title = "Delete Pen Preset?",
+            message = "Remove saved pen \"${preset.label}\"?",
+            confirmLabel = "Remove",
+            onConfirm = {
+                onDeletePreset?.invoke(preset.id)
+                confirmDeletePreset = null
+            },
+            onDismiss = { confirmDeletePreset = null }
+        )
+    }
 }
 
 @Composable

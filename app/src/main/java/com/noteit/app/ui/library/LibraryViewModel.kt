@@ -115,10 +115,11 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val syncState = arr[6] as SyncUiState
 
         val folderMap = allFolders.associateBy { it.id }
-        val breadcrumbs = buildBreadcrumbs(params.folderId, folderMap)
+        val effectiveFolderId = params.folderId?.takeIf { it in folderMap }
+        val breadcrumbs = buildBreadcrumbs(effectiveFolderId, folderMap)
 
         val childFolders = if (params.filter == LibraryFilter.HOME && params.query.isBlank()) {
-            allFolders.filter { it.parentFolderId == params.folderId }
+            allFolders.filter { it.parentFolderId == effectiveFolderId }
         } else emptyList()
 
         val source = when (params.filter) {
@@ -128,8 +129,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             LibraryFilter.RECENT -> allNotebooks.sortedByDescending { it.lastOpenedAt }.take(20)
             LibraryFilter.ALL_NOTES -> allNotebooks
             LibraryFilter.HOME -> {
-                if (params.folderId != null) {
-                    allNotebooks.filter { it.folderId == params.folderId && !it.isDatabaseNotebook }
+                if (effectiveFolderId != null) {
+                    allNotebooks.filter { it.folderId == effectiveFolderId && !it.isDatabaseNotebook }
                 } else if (params.query.isNotBlank()) {
                     allNotebooks
                 } else {
@@ -152,7 +153,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
         LibraryUiState(
             filter = params.filter,
-            selectedFolderId = params.folderId,
+            selectedFolderId = effectiveFolderId,
             searchQuery = params.query,
             sortOption = params.sort,
             isGridView = params.isGrid,
@@ -326,7 +327,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun deleteSelectedPermanently(notebookIds: Set<String>) {
         if (notebookIds.isEmpty()) return
         viewModelScope.launch {
-            notebookIds.forEach { repo.deletePermanently(it) }
+            notebookIds.forEach { repo.deletePermanently(it, keepCloudTombstone = true) }
             _statusMessage.value = "Deleted ${notebookIds.size} note(s) permanently"
         }
     }
@@ -454,7 +455,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     fun deletePermanently(id: String) {
         viewModelScope.launch {
-            repo.deletePermanently(id)
+            repo.deletePermanently(id, keepCloudTombstone = true)
             _statusMessage.value = "Deleted permanently"
         }
     }

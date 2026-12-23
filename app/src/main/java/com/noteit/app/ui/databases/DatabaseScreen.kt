@@ -93,6 +93,7 @@ import com.noteit.app.model.RowGroup
 import com.noteit.app.model.RowModel
 import com.noteit.app.model.SavedDatabaseView
 import com.noteit.app.model.StatusGroup
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.planner.DueCountdownPill
 import com.noteit.app.ui.planner.NotionPill
@@ -123,6 +124,7 @@ fun DatabaseScreen(
     var showFilterDialog by remember { mutableStateOf(false) }
     var showSortDialog by remember { mutableStateOf(false) }
     var showGroupDialog by remember { mutableStateOf(false) }
+    var confirmDeleteView by remember { mutableStateOf<SavedDatabaseView?>(null) }
     var showVisibilityMenu by remember { mutableStateOf(false) }
     var showAddViewDialog by remember { mutableStateOf(false) }
     var showMoreMenu by remember { mutableStateOf(false) }
@@ -239,7 +241,7 @@ fun DatabaseScreen(
                                 if (state.views.size > 1) {
                                     DropdownMenuItem(
                                         text = { Text("Delete Current View") },
-                                        onClick = { showMoreMenu = false; viewModel.deleteView(activeView.id) }
+                                        onClick = { showMoreMenu = false; confirmDeleteView = activeView }
                                     )
                                 }
                             }
@@ -568,6 +570,18 @@ fun DatabaseScreen(
                 Button(onClick = { viewModel.renameView(target.id, newName); renameViewTarget = null }) { Text("Save") }
             },
             dismissButton = { TextButton(onClick = { renameViewTarget = null }) { Text("Cancel") } }
+        )
+    }
+
+    confirmDeleteView?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Delete View?",
+            message = "Delete view \"${target.name}\"? Your database entries will not be deleted.",
+            onConfirm = {
+                viewModel.deleteView(target.id)
+                confirmDeleteView = null
+            },
+            onDismiss = { confirmDeleteView = null }
         )
     }
 }

@@ -125,17 +125,24 @@ class NoteRepository(
     }
 
     suspend fun deleteFolder(id: String) {
-        val now = System.currentTimeMillis()
-        // Move child notebooks to root safely before soft-deleting folder
-        val notebooks = notebookDao.getAllActive().filter { it.folderId == id }
-        notebooks.forEach {
-            notebookDao.moveToFolder(it.id, null, SyncStatus.DIRTY.name, now)
+        db.withTransaction {
+            val target = folderDao.getById(id)
+            val now = maxOf(
+                System.currentTimeMillis(),
+                (target?.updatedAt ?: 0L) + 1L,
+                (target?.lastSyncedAt ?: 0L) + 1L
+            )
+            // Move child notebooks to root safely before soft-deleting folder
+            val notebooks = notebookDao.getAllIncludingDeleted().filter { it.folderId == id }
+            notebooks.forEach {
+                notebookDao.moveToFolder(it.id, null, SyncStatus.DIRTY.name, now)
+            }
+            val childFolders = folderDao.getAllActive().filter { it.parentFolderId == id }
+            childFolders.forEach {
+                folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
+            }
+            folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
         }
-        val childFolders = folderDao.getAllActive().filter { it.parentFolderId == id }
-        childFolders.forEach {
-            folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
-        }
-        folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
         notifyChanged()
     }
 
@@ -366,16 +373,28 @@ class NoteRepository(
     }
 
     suspend fun moveToTrash(id: String) {
-        notebookDao.moveToTrash(id, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        val existing = notebookDao.getById(id)
+        val now = maxOf(
+            System.currentTimeMillis(),
+            (existing?.updatedAt ?: 0L) + 1L,
+            (existing?.lastSyncedAt ?: 0L) + 1L
+        )
+        notebookDao.moveToTrash(id, SyncStatus.DIRTY.name, now)
         notifyChanged()
     }
 
     suspend fun restoreFromTrash(id: String) {
-        notebookDao.restoreFromTrash(id, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        val existing = notebookDao.getById(id)
+        val now = maxOf(
+            System.currentTimeMillis(),
+            (existing?.updatedAt ?: 0L) + 1L,
+            (existing?.lastSyncedAt ?: 0L) + 1L
+        )
+        notebookDao.restoreFromTrash(id, SyncStatus.DIRTY.name, now)
         notifyChanged()
     }
 
-    suspend fun deletePermanently(id: String) {
+    suspend fun deletePermanently(id: String, keepCloudTombstone: Boolean = false) {
         val nb = notebookDao.getById(id)
         val pdfsToDelete = mutableSetOf<String>()
         nb?.pdfFileName?.let { pdfsToDelete.add(it) }
@@ -394,7 +413,19 @@ class NoteRepository(
         }
         pdfsToDelete.forEach { runCatching { File(pdfDir, it).delete() } }
         pageDao.deleteByNotebookId(id)
-        notebookDao.hardDelete(id)
+        val needsCloudDelete = keepCloudTombstone && nb != null && (
+            nb.driveFileId != null ||
+                nb.driveSourcePdfFileId != null ||
+                nb.drivePdfFileId != null ||
+                nb.lastSyncedAt > 0L
+            )
+        if (needsCloudDelete && nb != null) {
+            val now = maxOf(System.currentTimeMillis(), nb.updatedAt + 1L, nb.lastSyncedAt + 1L)
+            notebookDao.markPendingDelete(id, SyncStatus.PENDING_DELETE.name, now)
+            notifyChanged()
+        } else {
+            notebookDao.hardDelete(id)
+        }
         if (candidateImageNames.isNotEmpty()) {
             deleteUnreferencedImages(candidateImageNames)
         }
@@ -402,9 +433,11 @@ class NoteRepository(
 
     suspend fun emptyTrash() {
         val trashed = notebookDao.getAllIncludingDeleted().filter {
-            it.isDeleted && (!it.isDatabaseNotebook || it.driveFileId == null)
+            it.isDeleted &&
+                it.syncStatus != SyncStatus.PENDING_DELETE.name &&
+                (!it.isDatabaseNotebook || it.driveFileId == null)
         }
-        trashed.forEach { deletePermanently(it.id) }
+        trashed.forEach { deletePermanently(it.id, keepCloudTombstone = true) }
     }
 
     private suspend fun deleteUnreferencedImages(candidates: Set<String>) = withContext(Dispatchers.IO) {

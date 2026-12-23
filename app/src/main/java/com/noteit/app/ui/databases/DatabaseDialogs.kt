@@ -84,6 +84,7 @@ import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RowModel
 import com.noteit.app.model.SavedDatabaseView
 import com.noteit.app.model.StatusGroup
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.planner.DueCountdownPill
 import com.noteit.app.ui.planner.NotionPill
@@ -236,6 +237,8 @@ fun RowDetailDialog(
     var newOptionForPropId by remember { mutableStateOf<String?>(null) }
     var newOptionText by remember { mutableStateOf("") }
     var deleted by remember(row.id) { mutableStateOf(false) }
+    var confirmDeleteRow by remember(row.id) { mutableStateOf(false) }
+    var confirmUnlinkProp by remember(row.id) { mutableStateOf<DatabaseProperty?>(null) }
 
     Dialog(
         onDismissRequest = {
@@ -264,11 +267,7 @@ fun RowDetailDialog(
                         shape = MaterialTheme.shapes.medium,
                         modifier = Modifier.weight(1f)
                     )
-                    IconButton(onClick = {
-                        deleted = true
-                        onDelete()
-                        onDismiss()
-                    }) {
+                    IconButton(onClick = { confirmDeleteRow = true }) {
                         Icon(Icons.Default.Delete, contentDescription = "Delete row", tint = MaterialTheme.colorScheme.error)
                     }
                     IconButton(onClick = {
@@ -492,10 +491,7 @@ fun RowDetailDialog(
                                             )
                                         }
                                         if (nbId != null) {
-                                            IconButton(onClick = {
-                                                props = props - prop.id
-                                                onUnlinkNotebook(prop.id)
-                                            }) {
+                                            IconButton(onClick = { confirmUnlinkProp = prop }) {
                                                 Icon(Icons.Default.LinkOff, contentDescription = "Unlink notebook")
                                             }
                                         }
@@ -567,6 +563,34 @@ fun RowDetailDialog(
             dismissButton = { TextButton(onClick = { newOptionForPropId = null }) { Text("Cancel") } }
         )
     }
+
+    if (confirmDeleteRow) {
+        ConfirmDeleteDialog(
+            title = "Delete Entry?",
+            message = "Delete \"${title.ifBlank { "Untitled" }}\"? This entry and its linked database data will be deleted.",
+            onConfirm = {
+                confirmDeleteRow = false
+                deleted = true
+                onDelete()
+                onDismiss()
+            },
+            onDismiss = { confirmDeleteRow = false }
+        )
+    }
+
+    confirmUnlinkProp?.let { prop ->
+        ConfirmDeleteDialog(
+            title = "Unlink Notebook?",
+            message = "Unlink the notebook from \"${prop.name}\"?",
+            confirmLabel = "Unlink",
+            onConfirm = {
+                props = props - prop.id
+                onUnlinkNotebook(prop.id)
+                confirmUnlinkProp = null
+            },
+            onDismiss = { confirmUnlinkProp = null }
+        )
+    }
 }
 
 @Composable
@@ -580,6 +604,7 @@ fun PropertyManagerDialog(
 ) {
     var editingProperty by remember { mutableStateOf<DatabaseProperty?>(null) }
     var showAddNew by remember { mutableStateOf(false) }
+    var confirmDeleteProp by remember { mutableStateOf<DatabaseProperty?>(null) }
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -628,7 +653,7 @@ fun PropertyManagerDialog(
                                     Icon(Icons.Default.Edit, contentDescription = "Edit property", modifier = Modifier.size(18.dp))
                                 }
                                 if (prop.type != PropertyType.TITLE) {
-                                    IconButton(onClick = { onDeleteProperty(prop.id) }) {
+                                    IconButton(onClick = { confirmDeleteProp = prop }) {
                                         Icon(Icons.Default.Delete, contentDescription = "Delete property", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
                                     }
                                 }
@@ -667,6 +692,18 @@ fun PropertyManagerDialog(
                 onUpdateProperty(prop)
                 editingProperty = null
             }
+        )
+    }
+
+    confirmDeleteProp?.let { prop ->
+        ConfirmDeleteDialog(
+            title = "Delete Property?",
+            message = "Delete property \"${prop.name}\"? Values stored in this column across all entries will be removed.",
+            onConfirm = {
+                onDeleteProperty(prop.id)
+                confirmDeleteProp = null
+            },
+            onDismiss = { confirmDeleteProp = null }
         )
     }
 }

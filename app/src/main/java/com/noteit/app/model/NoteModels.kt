@@ -139,7 +139,8 @@ enum class SyncStatus {
     LOCAL_ONLY,
     SYNCED,
     DIRTY,
-    CONFLICT
+    CONFLICT,
+    PENDING_DELETE
 }
 
 @Serializable

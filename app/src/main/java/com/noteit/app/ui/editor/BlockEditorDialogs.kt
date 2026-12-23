@@ -65,6 +65,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.model.BlockType
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.ColumnItem
@@ -318,6 +319,7 @@ fun BlockEditorDialog(
     var tabs by remember(block.id) { mutableStateOf(block.tabs) }
     var activeTabIndex by remember(block.id) { mutableIntStateOf(block.activeTabIndex) }
     var columns by remember(block.id) { mutableStateOf(block.columns) }
+    var confirmDeleteBlock by remember(block.id) { mutableStateOf(false) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -327,7 +329,7 @@ fun BlockEditorDialog(
                 IconButton(onClick = { onDuplicate(block.id); onDismiss() }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = { onDelete(block.id); onDismiss() }, modifier = Modifier.size(30.dp)) {
+                IconButton(onClick = { confirmDeleteBlock = true }, modifier = Modifier.size(30.dp)) {
                     Icon(
                         Icons.Default.Delete,
                         contentDescription = "Delete",
@@ -607,6 +609,19 @@ fun BlockEditorDialog(
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
     )
+
+    if (confirmDeleteBlock) {
+        ConfirmDeleteDialog(
+            title = "Delete Block?",
+            message = "Delete this ${block.blockType.displayName} block?",
+            onConfirm = {
+                confirmDeleteBlock = false
+                onDelete(block.id)
+                onDismiss()
+            },
+            onDismiss = { confirmDeleteBlock = false }
+        )
+    }
 }
 
 @Composable

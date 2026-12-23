@@ -143,6 +143,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncStatus
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.ui.theme.DriveBlue
@@ -198,6 +199,11 @@ fun LibraryScreen(
     var showBulkMoveDialog by remember { mutableStateOf(false) }
     var showBulkDeleteConfirm by remember { mutableStateOf(false) }
     var showBulkPermanentDeleteConfirm by remember { mutableStateOf(false) }
+    var confirmTrashNotebook by remember { mutableStateOf<NotebookEntity?>(null) }
+    var confirmDeleteForeverNotebook by remember { mutableStateOf<NotebookEntity?>(null) }
+    var confirmEmptyTrash by remember { mutableStateOf(false) }
+    var confirmDeleteFolder by remember { mutableStateOf<FolderEntity?>(null) }
+    var confirmDeleteDatabase by remember { mutableStateOf<UserDatabaseEntity?>(null) }
 
     fun exitSelectionMode() {
         selectionMode = false
@@ -295,10 +301,7 @@ fun LibraryScreen(
                 onEditDatabase = { editDatabaseTarget = it },
                 onToggleDatabaseCalendar = { viewModel.toggleDatabaseShowInCalendar(it.id, it.showInCalendar) },
                 onDeleteDatabase = { target ->
-                    if ((activeDestination as? WorkspaceDestination.Database)?.databaseId == target.id) {
-                        activeDestination = WorkspaceDestination.Notes
-                    }
-                    viewModel.deleteDatabase(target.id)
+                    confirmDeleteDatabase = target
                 },
                 onSelectFolder = {
                     activeDestination = WorkspaceDestination.Notes
@@ -318,7 +321,7 @@ fun LibraryScreen(
                     showNewFolderDialog = true
                 },
                 onRenameFolder = { renameFolderTarget = it },
-                onDeleteFolder = { viewModel.deleteFolder(it.id) },
+                onDeleteFolder = { confirmDeleteFolder = it },
                 onSyncNow = {
                     if (state.preferences.googleAccountEmail.isNullOrBlank()) {
                         onOpenSettings()
@@ -636,7 +639,7 @@ fun LibraryScreen(
                                         .height(52.dp)
                                 )
                                 if (state.filter == LibraryFilter.TRASH && state.notebooks.isNotEmpty()) {
-                                    OutlinedButton(onClick = { viewModel.emptyTrash() }) {
+                                    OutlinedButton(onClick = { confirmEmptyTrash = true }) {
                                         Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(Modifier.width(6.dp))
                                         Text("Empty")
@@ -778,7 +781,7 @@ fun LibraryScreen(
                                         },
                                         onRename = { renameFolderTarget = folder },
                                         onMove = { moveFolderTarget = folder },
-                                        onDelete = { viewModel.deleteFolder(folder.id) }
+                                        onDelete = { confirmDeleteFolder = folder }
                                     )
                                 }
                             }
@@ -810,9 +813,9 @@ fun LibraryScreen(
                                     onMove = { moveNotebookTarget = nb },
                                     onDuplicate = { viewModel.duplicateNotebook(nb.id) },
                                     onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
-                                    onTrash = { viewModel.moveToTrash(nb.id) },
+                                    onTrash = { confirmTrashNotebook = nb },
                                     onRestore = { viewModel.restoreFromTrash(nb.id) },
-                                    onDeleteForever = { viewModel.deletePermanently(nb.id) }
+                                    onDeleteForever = { confirmDeleteForeverNotebook = nb }
                                 )
                                 }
                             }
@@ -843,7 +846,7 @@ fun LibraryScreen(
                                         },
                                         onRename = { renameFolderTarget = folder },
                                         onMove = { moveFolderTarget = folder },
-                                        onDelete = { viewModel.deleteFolder(folder.id) }
+                                        onDelete = { confirmDeleteFolder = folder }
                                     )
                                 }
                             }
@@ -876,9 +879,9 @@ fun LibraryScreen(
                                     onMove = { moveNotebookTarget = nb },
                                     onDuplicate = { viewModel.duplicateNotebook(nb.id) },
                                     onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
-                                    onTrash = { viewModel.moveToTrash(nb.id) },
+                                    onTrash = { confirmTrashNotebook = nb },
                                     onRestore = { viewModel.restoreFromTrash(nb.id) },
-                                    onDeleteForever = { viewModel.deletePermanently(nb.id) }
+                                    onDeleteForever = { confirmDeleteForeverNotebook = nb }
                                 )
                             }
                         }
@@ -1078,40 +1081,98 @@ fun LibraryScreen(
                 append("$folderCount folder(s) will be removed (any unselected notes inside them will safely move to Home).")
             }
         }
-        AlertDialog(
-            onDismissRequest = { showBulkDeleteConfirm = false },
-            title = { Text("Delete Selected Items?") },
-            text = { Text(message) },
-            confirmButton = {
-                Button(onClick = {
-                    viewModel.trashSelectedItems(selectedNotebookIds, selectedFolderIds)
-                    showBulkDeleteConfirm = false
-                    exitSelectionMode()
-                }) { Text("Delete") }
+        ConfirmDeleteDialog(
+            title = "Delete Selected Items?",
+            message = message,
+            confirmLabel = "Delete",
+            onConfirm = {
+                viewModel.trashSelectedItems(selectedNotebookIds, selectedFolderIds)
+                showBulkDeleteConfirm = false
+                exitSelectionMode()
             },
-            dismissButton = {
-                TextButton(onClick = { showBulkDeleteConfirm = false }) { Text("Cancel") }
-            }
+            onDismiss = { showBulkDeleteConfirm = false }
         )
     }
 
     if (showBulkPermanentDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showBulkPermanentDeleteConfirm = false },
-            title = { Text("Delete Forever?") },
-            text = {
-                Text("Permanently delete ${selectedNotebookIds.size} notebook(s)? This cannot be undone.")
+        ConfirmDeleteDialog(
+            title = "Delete Forever?",
+            message = "Permanently delete ${selectedNotebookIds.size} notebook(s)? This cannot be undone.",
+            confirmLabel = "Delete Forever",
+            onConfirm = {
+                viewModel.deleteSelectedPermanently(selectedNotebookIds)
+                showBulkPermanentDeleteConfirm = false
+                exitSelectionMode()
             },
-            confirmButton = {
-                Button(onClick = {
-                    viewModel.deleteSelectedPermanently(selectedNotebookIds)
-                    showBulkPermanentDeleteConfirm = false
-                    exitSelectionMode()
-                }) { Text("Delete Forever") }
+            onDismiss = { showBulkPermanentDeleteConfirm = false }
+        )
+    }
+
+    confirmTrashNotebook?.let { nb ->
+        ConfirmDeleteDialog(
+            title = "Move to Trash?",
+            message = "Move \"${nb.title}\" to Trash?",
+            confirmLabel = "Move to Trash",
+            onConfirm = {
+                viewModel.moveToTrash(nb.id)
+                confirmTrashNotebook = null
             },
-            dismissButton = {
-                TextButton(onClick = { showBulkPermanentDeleteConfirm = false }) { Text("Cancel") }
-            }
+            onDismiss = { confirmTrashNotebook = null }
+        )
+    }
+
+    confirmDeleteForeverNotebook?.let { nb ->
+        ConfirmDeleteDialog(
+            title = "Delete Forever?",
+            message = "Permanently delete \"${nb.title}\"? This cannot be undone.",
+            confirmLabel = "Delete Forever",
+            onConfirm = {
+                viewModel.deletePermanently(nb.id)
+                confirmDeleteForeverNotebook = null
+            },
+            onDismiss = { confirmDeleteForeverNotebook = null }
+        )
+    }
+
+    if (confirmEmptyTrash) {
+        ConfirmDeleteDialog(
+            title = "Empty Trash?",
+            message = "Permanently delete all ${state.trashCount} notebook(s) in Trash? This cannot be undone.",
+            confirmLabel = "Empty Trash",
+            onConfirm = {
+                viewModel.emptyTrash()
+                confirmEmptyTrash = false
+            },
+            onDismiss = { confirmEmptyTrash = false }
+        )
+    }
+
+    confirmDeleteFolder?.let { folder ->
+        ConfirmDeleteDialog(
+            title = "Remove Folder?",
+            message = "Remove folder \"${folder.name}\"? Any notes inside it will safely move to Home.",
+            confirmLabel = "Remove",
+            onConfirm = {
+                viewModel.deleteFolder(folder.id)
+                confirmDeleteFolder = null
+            },
+            onDismiss = { confirmDeleteFolder = null }
+        )
+    }
+
+    confirmDeleteDatabase?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Delete Database?",
+            message = "Delete \"${target.name}\"? All entries and database notebooks inside it will be deleted.",
+            confirmLabel = "Delete",
+            onConfirm = {
+                if ((activeDestination as? WorkspaceDestination.Database)?.databaseId == target.id) {
+                    activeDestination = WorkspaceDestination.Notes
+                }
+                viewModel.deleteDatabase(target.id)
+                confirmDeleteDatabase = null
+            },
+            onDismiss = { confirmDeleteDatabase = null }
         )
     }
 }

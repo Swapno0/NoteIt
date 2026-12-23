@@ -79,6 +79,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import com.noteit.app.ui.calendar.CalendarEventEditorDialog
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import java.time.LocalDate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -177,6 +178,10 @@ fun EditorScreen(
     var showAddToCalendarDialog by remember { mutableStateOf(false) }
     var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
     var textEditRequest by remember { mutableStateOf<TextEditRequest?>(null) }
+    var confirmClearPage by remember { mutableStateOf(false) }
+    var confirmDeleteBlockId by remember { mutableStateOf<String?>(null) }
+    var confirmDeleteSelection by remember { mutableStateOf(false) }
+    var confirmDeleteImage by remember { mutableStateOf(false) }
     val uiScope = rememberCoroutineScope()
 
     // Floating toolbar drag offset
@@ -606,7 +611,7 @@ fun EditorScreen(
                                     onSetEraserMode = viewModel::setEraserMode,
                                     onSetEraserRadius = viewModel::setEraserRadius,
                                     onSetHighlighterOnly = viewModel::setEraseHighlighterOnly,
-                                    onClearPage = viewModel::clearCurrentPage,
+                                    onClearPage = { confirmClearPage = true },
                                     onSetShapeType = viewModel::setShapeType,
                                     onSetShapeFill = viewModel::setShapeFill,
                                     onSetShapeDashed = viewModel::setShapeDashed
@@ -674,7 +679,7 @@ fun EditorScreen(
                                         IconButton(onClick = { viewModel.duplicateBlock(selectedBlk.id) }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate block", modifier = Modifier.size(16.dp))
                                         }
-                                        IconButton(onClick = { viewModel.deleteBlock(selectedBlk.id) }, modifier = Modifier.size(32.dp)) {
+                                        IconButton(onClick = { confirmDeleteBlockId = selectedBlk.id }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete block", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         }
                                     }
@@ -736,7 +741,7 @@ fun EditorScreen(
                                         IconButton(onClick = viewModel::copySelection, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Description, contentDescription = "Copy", modifier = Modifier.size(16.dp))
                                         }
-                                        IconButton(onClick = viewModel::deleteSelection, modifier = Modifier.size(32.dp)) {
+                                        IconButton(onClick = { confirmDeleteSelection = true }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         }
                                     }
@@ -824,7 +829,7 @@ fun EditorScreen(
                                         TextButton(onClick = viewModel::duplicateSelectedImage) {
                                             Text("Duplicate")
                                         }
-                                        IconButton(onClick = viewModel::deleteSelectedImage, modifier = Modifier.size(32.dp)) {
+                                        IconButton(onClick = { confirmDeleteImage = true }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete image", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         }
                                         IconButton(onClick = { viewModel.selectImage(null) }, modifier = Modifier.size(32.dp)) {
@@ -1168,8 +1173,8 @@ fun EditorScreen(
                 showAddToCalendarDialog = true
             },
             onClearPage = {
-                viewModel.clearCurrentPage()
                 showMoreSheet = false
+                confirmClearPage = true
             }
         )
     }
@@ -1284,6 +1289,55 @@ fun EditorScreen(
                 viewModel.upsertTextBox(req.existing?.id, req.x, req.y, text, fontSize, colorArgb, bgArgb, bold, italic)
                 textEditRequest = null
             }
+        )
+    }
+
+    if (confirmClearPage) {
+        ConfirmDeleteDialog(
+            title = "Clear Current Page?",
+            message = "Clear all handwriting, shapes, text, images, and blocks on this page?",
+            confirmLabel = "Clear Page",
+            onConfirm = {
+                viewModel.clearCurrentPage()
+                confirmClearPage = false
+            },
+            onDismiss = { confirmClearPage = false }
+        )
+    }
+
+    confirmDeleteBlockId?.let { blkId ->
+        ConfirmDeleteDialog(
+            title = "Delete Block?",
+            message = "Delete this Notion block from the page?",
+            onConfirm = {
+                viewModel.deleteBlock(blkId)
+                confirmDeleteBlockId = null
+            },
+            onDismiss = { confirmDeleteBlockId = null }
+        )
+    }
+
+    if (confirmDeleteSelection) {
+        ConfirmDeleteDialog(
+            title = "Delete Selection?",
+            message = "Delete ${state.activeSelection.totalCount} selected item(s)?",
+            onConfirm = {
+                viewModel.deleteSelection()
+                confirmDeleteSelection = false
+            },
+            onDismiss = { confirmDeleteSelection = false }
+        )
+    }
+
+    if (confirmDeleteImage) {
+        ConfirmDeleteDialog(
+            title = "Delete Image?",
+            message = "Delete this image from the page?",
+            onConfirm = {
+                viewModel.deleteSelectedImage()
+                confirmDeleteImage = false
+            },
+            onDismiss = { confirmDeleteImage = false }
         )
     }
 }

@@ -64,6 +64,7 @@ import androidx.compose.ui.zIndex
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
+import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
 import kotlinx.coroutines.delay
 
@@ -90,6 +91,7 @@ fun PageOverviewDialog(
     var draggingIndex by remember { mutableStateOf<Int?>(null) }
     var dragOffset by remember { mutableStateOf(Offset.Zero) }
     var lastPointerY by remember { mutableFloatStateOf(0f) }
+    var confirmDeletePage by remember { mutableStateOf<Pair<Int, String>?>(null) }
 
     LaunchedEffect(pages, draggingPageId) {
         if (draggingPageId == null) {
@@ -358,7 +360,7 @@ fun PageOverviewDialog(
                                 }
                                 IconButton(
                                     enabled = draggingPageId == null && localPages.size > 1,
-                                    onClick = { onDeletePage(page.id) },
+                                    onClick = { confirmDeletePage = (idx + 1) to page.id },
                                     modifier = Modifier.size(30.dp)
                                 ) {
                                     Icon(Icons.Default.Delete, contentDescription = "Delete", modifier = Modifier.size(16.dp))
@@ -369,5 +371,17 @@ fun PageOverviewDialog(
                 }
             }
         }
+    }
+
+    confirmDeletePage?.let { (pageNum, pageId) ->
+        ConfirmDeleteDialog(
+            title = "Delete Page $pageNum?",
+            message = "Delete Page $pageNum? All handwriting, images, and blocks on this page will be removed.",
+            onConfirm = {
+                onDeletePage(pageId)
+                confirmDeletePage = null
+            },
+            onDismiss = { confirmDeletePage = null }
+        )
     }
 }
