@@ -106,8 +106,8 @@ class SyncedBlockMergerTest {
         val sourcePdf = RemoteDriveItem("drv-pdf", "book.source.pdf", DriveSyncPlanner.MIME_PDF, "root", 2000L, false, "nb-1", DriveSyncPlanner.KIND_SOURCE_PDF)
         val presets = RemoteDriveItem("drv-p", DriveSyncPlanner.PEN_PRESETS_FILE, DriveSyncPlanner.MIME_JSON, "root", 2000L, false, "account-pen-presets", DriveSyncPlanner.KIND_PEN_PRESETS)
 
-        val plan = DriveSyncPlanner.plan(listOf(localFolder), emptyList(), listOf(remoteFolder, sourcePdf, presets))
+        val plan = DriveSyncPlanner.planFolders(listOf(localFolder), listOf(remoteFolder, sourcePdf, presets))
         assertTrue(plan.actions.any { it is SyncAction.UpdateRemoteFolder && it.name == "Renamed Folder" && it.colorHex == "#10B981" })
-        assertFalse(plan.actions.any { it is SyncAction.DownloadNotebook })
+        assertTrue(DriveSyncPlanner.filterRemoteAppDataNotebooks(listOf(remoteFolder, sourcePdf, presets)).isEmpty())
     }
 }

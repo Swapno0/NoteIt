@@ -145,7 +145,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        (application as NoteItApplication).container.refreshTodayDate()
+        val container = (application as NoteItApplication).container
+        container.refreshTodayDate()
+        container.driveSyncManager.requestForegroundSync()
     }
 
     override fun onStop() {

@@ -228,8 +228,15 @@ object LassoGeometry {
         return x in badgeLeft..badgeRight && y in block.y..(block.y + 44f)
     }
 
-    fun computeSelectionBounds(content: PageContent, selection: SelectionSet): BoundingBox? {
-        if (selection.isEmpty) return null
+    fun hitTestText(boxes: List<CanvasTextBox>, x: Float, y: Float): CanvasTextBox? =
+        boxes.lastOrNull { tb ->
+            val height = max(60f, (1 + tb.text.count { it == '\n' }) * tb.fontSizeSp * 1.4f + 20f)
+            x in (tb.x - 16f)..(tb.x + tb.width + 16f) && y in (tb.y - 16f)..(tb.y + height)
+        }
+
+    /** A null selection measures the whole clipboard without building a set of all IDs. */
+    fun computeSelectionBounds(content: PageContent, selection: SelectionSet? = null): BoundingBox? {
+        if (selection?.isEmpty == true) return null
         var minX = Float.POSITIVE_INFINITY
         var minY = Float.POSITIVE_INFINITY
         var maxX = Float.NEGATIVE_INFINITY
@@ -242,27 +249,32 @@ object LassoGeometry {
             if (y > maxY) maxY = y
         }
 
-        content.strokes.filter { it.id in selection.strokeIds }.forEach { s ->
+        for (s in content.strokes) {
+            if (selection != null && s.id !in selection.strokeIds) continue
             val pad = s.strokeWidth * 0.5f + 4f
             s.points.forEach { p ->
                 expand(p.x - pad, p.y - pad)
                 expand(p.x + pad, p.y + pad)
             }
         }
-        content.shapes.filter { it.id in selection.shapeIds }.forEach { sh ->
+        for (sh in content.shapes) {
+            if (selection != null && sh.id !in selection.shapeIds) continue
             expand(min(sh.startX, sh.endX) - sh.strokeWidth, min(sh.startY, sh.endY) - sh.strokeWidth)
             expand(max(sh.startX, sh.endX) + sh.strokeWidth, max(sh.startY, sh.endY) + sh.strokeWidth)
         }
-        content.textBoxes.filter { it.id in selection.textBoxIds }.forEach { tb ->
+        for (tb in content.textBoxes) {
+            if (selection != null && tb.id !in selection.textBoxIds) continue
             val estimatedH = max(tb.fontSizeSp * 1.6f, tb.text.lines().size * tb.fontSizeSp * 1.35f)
             expand(tb.x, tb.y)
             expand(tb.x + tb.width, tb.y + estimatedH)
         }
-        content.images.filter { it.id in selection.imageIds }.forEach { img ->
+        for (img in content.images) {
+            if (selection != null && img.id !in selection.imageIds) continue
             expand(img.x, img.y)
             expand(img.x + img.width, img.y + img.height)
         }
-        content.blocks.filter { it.id in selection.blockIds }.forEach { b ->
+        for (b in content.blocks) {
+            if (selection != null && b.id !in selection.blockIds) continue
             expand(b.x, b.y)
             expand(b.x + b.width, b.y + effectiveBlockHeight(b))
         }

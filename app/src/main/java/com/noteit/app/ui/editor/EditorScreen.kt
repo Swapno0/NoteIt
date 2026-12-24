@@ -112,6 +112,7 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.PagePress
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.PageTemplateRenderer
 import com.noteit.app.model.CanvasBlock
@@ -242,12 +243,6 @@ fun EditorScreen(
         }
     }
 
-    val imagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) viewModel.insertImage(uri)
-    }
-
     val pdfPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -262,6 +257,9 @@ fun EditorScreen(
     }
 
     val currentPage = state.pages.getOrNull(state.currentPageIndex)
+    var pagePress by remember(viewModel, currentPage?.id, state.pageRead) { mutableStateOf<PagePress?>(null) }
+    val pickImage = rememberPageImagePicker(container.noteRepository, currentPage,
+        state.pageRead == PageRead.READY, viewModel::insertImage)
     val currentTemplate = currentPage?.let {
         runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
     } ?: PaperTemplate.RULED
@@ -464,7 +462,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { imagePicker.launch("image/*") },
+                        onPickImage = { pickImage(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )
@@ -492,7 +490,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { imagePicker.launch("image/*") },
+                        onPickImage = { pickImage(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )
@@ -547,6 +545,9 @@ fun EditorScreen(
                                 onStrokesCommittedToPage = viewModel::onStrokesCommittedToPage,
                                 onSelectionChanged = viewModel::setSelection,
                                 onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
+                                onPageHold = if (state.pageRead == PageRead.READY && !alignment.selecting) {
+                                    { press -> pagePress = press }
+                                } else null,
                                 onRequestTextInput = { px, py, existing ->
                                     textEditRequest = TextEditRequest(px, py, existing)
                                 },
@@ -577,6 +578,15 @@ fun EditorScreen(
                                 }
                             )
 
+                            if (currentPage != null) pagePress?.let { press ->
+                                PageContextMenu(
+                                    container, press, currentPage, state.currentContent, state.activeSelection,
+                                    onDismiss = { pagePress = null },
+                                    onText = { x, y, box -> textEditRequest = TextEditRequest(x, y, box) },
+                                    onImage = pickImage,
+                                    onChange = viewModel::applyPageAction
+                                )
+                            }
                             PageReadOverlay(state.pageRead, viewModel::retryPageRead)
                             if (alignment.selecting && currentPage != null) {
                                 AlignmentLassoHint(alignment, currentPage, state.currentContent, state.contentVersion,
@@ -635,7 +645,7 @@ fun EditorScreen(
                                     savedColors = preferences.savedInkColors,
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setToolWidth,
-                                    onPickImage = { imagePicker.launch("image/*") },
+                                    onPickImage = { pickImage(null) },
                                     hasClipboard = state.hasClipboard,
                                     onPasteClipboard = viewModel::pasteClipboard,
                                     onDragDelta = { dx, dy ->
@@ -1162,7 +1172,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { imagePicker.launch("image/*") },
+                        onPickImage = { pickImage(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )

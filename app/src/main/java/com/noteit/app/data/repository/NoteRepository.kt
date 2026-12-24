@@ -2,11 +2,14 @@ package com.noteit.app.data.repository
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.net.Uri
-import android.media.ExifInterface
 import androidx.room.withTransaction
+import com.noteit.app.data.local.NotebookEvent
+import com.noteit.app.data.local.NotebookBase
+import com.noteit.app.sync.NotebookHistory
+import com.noteit.app.sync.NotebookState
+import com.noteit.app.sync.dirty
+import kotlinx.coroutines.Job
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.data.local.NotebookEntity
@@ -142,7 +145,7 @@ class NoteRepository(
                 (target?.lastSyncedAt ?: 0L) + 1L
             )
             // Move child notebooks to root safely before soft-deleting folder
-            val notebooks = notebookDao.getAllIncludingDeleted().filter { it.folderId == id }
+            val notebooks = notebookDao.getAllIncludingDeleted().filter { it.folderId == id && it.syncStatus != RECOVERY }
             notebooks.forEach {
                 notebookDao.moveToFolder(it.id, null, SyncStatus.DIRTY.name, now)
             }
@@ -213,68 +216,11 @@ class NoteRepository(
         return notebook
     }
 
-    suspend fun duplicateNotebook(notebookId: String): NotebookEntity? {
-        val src = notebookDao.getById(notebookId) ?: return null
-        val srcPages = pageDao.getPages(notebookId)
-        val now = System.currentTimeMillis()
-        val newId = UUID.randomUUID().toString()
-        val newPdfName = if (src.pdfFileName != null) {
-            val srcFile = File(pdfDir, src.pdfFileName)
-            if (srcFile.exists()) {
-                val targetName = "$newId.pdf"
-                srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
-                targetName
-            } else null
-        } else null
-
-        val pagePdfMap = mutableMapOf<String, String>()
-        srcPages.mapNotNull { it.pdfFileName }.distinct().forEach { origName ->
-            if (origName == src.pdfFileName && newPdfName != null) {
-                pagePdfMap[origName] = newPdfName
-            } else {
-                val srcFile = File(pdfDir, origName)
-                if (srcFile.exists()) {
-                    val targetName = "${newId}_pdf_${UUID.randomUUID()}.pdf"
-                    srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
-                    pagePdfMap[origName] = targetName
-                }
-            }
-        }
-
-        val copy = src.copy(
-            id = newId,
-            title = "${src.title} (Copy)",
-            pdfFileName = newPdfName,
-            driveFileId = null,
-            drivePdfFileId = null,
-            syncStatus = SyncStatus.DIRTY.name,
-            createdAt = now,
-            updatedAt = now,
-            lastOpenedAt = now,
-            lastSyncedAt = 0L
-        )
-        notebookDao.upsert(copy)
-        pageDao.upsertAll(
-            srcPages.map { p ->
-                val newPageId = UUID.randomUUID().toString()
-                p.copy(
-                    id = newPageId,
-                    notebookId = newId,
-                    pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
-                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
-                    updatedAt = now
-                )
-            }
-        )
-        notifyChanged()
-        return copy
+    suspend fun duplicateNotebook(notebookId: String): NotebookEntity? = withContext(Dispatchers.IO) {
+        db.withTransaction { copyNotebook(notebookId, null) }.also { if (it != null) notifyChanged() }
     }
 
-    /**
-     * Creates a conflict copy without triggering `notifyChanged()` so an in-flight sync
-     * never gets cancelled or re-triggered by its own conflict resolution.
-     */
-    suspend fun createConflictCopySilent(notebookId: String, conflictTitle: String): NotebookEntity? {
+    private suspend fun copyNotebook(notebookId: String, title: String?, recovery: Boolean = false): NotebookEntity? {
         val src = notebookDao.getById(notebookId) ?: return null
         val srcPages = pageDao.getPages(notebookId)
         val now = System.currentTimeMillis()
@@ -302,14 +248,23 @@ class NoteRepository(
             }
         }
 
+        if (title != null) {
+            check(src.pdfFileName == null || newPdfName != null) { "Missing source PDF. Original kept." }
+            check(srcPages.all { it.pdfFileName == null || it.pdfFileName in pagePdfMap }) { "Missing inserted PDF. Original kept." }
+        }
         val copy = src.copy(
             id = newId,
-            title = conflictTitle.trim().ifEmpty { "${src.title} (Conflict)" },
+            title = title ?: "${src.title} (Copy)",
+            isDeleted = recovery,
+            isDatabaseNotebook = if (title != null) false else src.isDatabaseNotebook,
+            thumbnailPath = null,
+            localRevision = 0,
+            remoteRevision = null,
             pdfFileName = newPdfName,
             driveFileId = null,
             drivePdfFileId = null,
             driveSourcePdfFileId = null,
-            syncStatus = SyncStatus.DIRTY.name,
+            syncStatus = if (recovery) RECOVERY else SyncStatus.DIRTY.name,
             createdAt = now,
             updatedAt = now,
             lastOpenedAt = now,
@@ -323,49 +278,14 @@ class NoteRepository(
                     id = newPageId,
                     notebookId = newId,
                     pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
-                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId),
+                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId).also {
+                        check(it.isNotEmpty() || p.contentJson.isEmpty()) { "Could not copy page. Original kept." }
+                    },
                     updatedAt = now
                 )
             }
         )
         return copy
-    }
-
-    /**
-     * Removes unsynced accidental `(Conflict)` copies whose pages are 100% identical to an active original notebook.
-     */
-    suspend fun pruneIdenticalUnsyncedConflictCopies(): Int {
-        val active = notebookDao.getAllActive()
-        val originalsByTitle = active
-            .filterNot { it.title.endsWith(" (Conflict)") }
-            .groupBy { it.title }
-        val conflictCandidates = active.filter {
-            it.title.endsWith(" (Conflict)") && it.driveFileId == null
-        }
-        var removed = 0
-        for (nb in conflictCandidates) {
-            val baseTitle = nb.title.removeSuffix(" (Conflict)")
-            val matchingOriginals = originalsByTitle[baseTitle]?.filter { it.id != nb.id }.orEmpty()
-            if (matchingOriginals.isEmpty()) continue
-            val candidatePages = pageDao.getPages(nb.id).sortedBy { it.pageIndex }
-            val isExactDuplicate = matchingOriginals.any { orig ->
-                val origPages = pageDao.getPages(orig.id).sortedBy { it.pageIndex }
-                nb.coverColorHex == orig.coverColorHex && candidatePages.size == origPages.size && candidatePages.indices.all { i ->
-                    val a = candidatePages[i]
-                    val b = origPages[i]
-                    a.pageIndex == b.pageIndex &&
-                        a.template == b.template &&
-                        a.bookmarkLabel == b.bookmarkLabel && a.bookmarkColorHex == b.bookmarkColorHex &&
-                        a.paperColorHex == b.paperColorHex &&
-                        PageContentSerializer.decodeOrNull(a.contentJson)?.let { it == PageContentSerializer.decodeOrNull(b.contentJson) } == true
-                }
-            }
-            if (isExactDuplicate) {
-                deletePermanently(nb.id)
-                removed++
-            }
-        }
-        return removed
     }
 
     suspend fun moveNotebookToFolder(id: String, folderId: String?) {
@@ -378,72 +298,86 @@ class NoteRepository(
         notifyChanged()
     }
 
+    var onHistoryChanged: (() -> Unit)? = null
+
     suspend fun moveToTrash(id: String) {
-        val existing = notebookDao.getById(id)
-        val now = maxOf(
-            System.currentTimeMillis(),
-            (existing?.updatedAt ?: 0L) + 1L,
-            (existing?.lastSyncedAt ?: 0L) + 1L
-        )
-        notebookDao.moveToTrash(id, SyncStatus.DIRTY.name, now)
-        notifyChanged()
+        db.withTransaction {
+            val nb = notebookDao.getById(id) ?: return@withTransaction
+            if (nb.isDeleted) return@withTransaction
+            notebookDao.appendEvents(listOf(NotebookHistory.trash(id)))
+            notebookDao.setTrashed(id, true)
+        }
+        onHistoryChanged?.invoke()
     }
 
     suspend fun restoreFromTrash(id: String) {
-        val existing = notebookDao.getById(id)
-        val now = maxOf(
-            System.currentTimeMillis(),
-            (existing?.updatedAt ?: 0L) + 1L,
-            (existing?.lastSyncedAt ?: 0L) + 1L
-        )
-        notebookDao.restoreFromTrash(id, SyncStatus.DIRTY.name, now)
-        notifyChanged()
+        db.withTransaction {
+            val nb = notebookDao.getById(id) ?: return@withTransaction
+            val history = notebookDao.eventsFor(id)
+            if (!nb.isDeleted || NotebookHistory.state(history) == NotebookState.PURGED) return@withTransaction
+            val restores = NotebookHistory.outstanding(history).map { it.copy(operation = NotebookHistory.RESTORE) }
+            if (restores.isNotEmpty()) notebookDao.appendEvents(restores)
+            notebookDao.setTrashed(id, false)
+            if (nb.syncStatus == RECOVERY) notebookDao.markDirty(id, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        }
+        onHistoryChanged?.invoke()
     }
 
-    suspend fun deletePermanently(id: String, keepCloudTombstone: Boolean = false) {
-        val nb = notebookDao.getById(id)
-        val pdfsToDelete = mutableSetOf<String>()
-        nb?.pdfFileName?.let { pdfsToDelete.add(it) }
-        nb?.thumbnailPath?.let { File(it).delete() }
-        val candidateImageNames = mutableSetOf<String>()
-        runCatching {
-            pageDao.getPages(id).forEach { p ->
-                p.pdfFileName?.let { pdfsToDelete.add(it) }
-                runCatching {
-                    PageContentSerializer.decode(p.contentJson).images.forEach { img ->
-                        candidateImageNames.add(img.fileName)
-                    }
+    suspend fun notebookEvents() = notebookDao.events().toSet()
+    suspend fun notebookBase(id: String) = notebookDao.base(id)
+    suspend fun notebookIdsWithPages() = pageDao.notebookIdsWithPages().toSet()
+
+    /** Persist the union before applying it. Never overwrite a restore issued during a network wait. */
+    internal suspend fun applyHistory(events: Set<NotebookEvent>, canApply: () -> Boolean): Int {
+        val incoming = events - notebookEvents()
+        if (incoming.isEmpty()) return 0
+        var recovered = 0
+        for ((id, additions) in incoming.groupBy { it.notebookId }) {
+            db.withTransaction {
+                check(canApply()) { "Notebook sync deferred while editing." }
+                notebookDao.appendEvents(additions)
+                val state = NotebookHistory.state(notebookDao.eventsFor(id))
+                val nb = notebookDao.getById(id) ?: return@withTransaction
+                if ((state == NotebookState.PURGED || (state == NotebookState.TRASHED && !nb.isDeleted)) &&
+                    nb.dirty && pageDao.countPages(id) > 0) {
+                    copyNotebook(id, "${nb.title} (Offline edits)", recovery = true)
+                    // Fetch the shared version into Trash. The local edits have a separate identity.
+                    notebookDao.update(nb.copy(syncStatus = SyncStatus.SYNCED.name, remoteRevision = "recover"))
+                    recovered++
                 }
-                PageContentStorage.deleteExternalFile(p.contentJson)
+                notebookDao.setTrashed(id, state != NotebookState.ACTIVE)
             }
         }
-        pdfsToDelete.forEach { runCatching { File(pdfDir, it).delete() } }
-        pageDao.deleteByNotebookId(id)
-        val needsCloudDelete = keepCloudTombstone && nb != null && (
-            nb.driveFileId != null ||
-                nb.driveSourcePdfFileId != null ||
-                nb.drivePdfFileId != null ||
-                nb.lastSyncedAt > 0L
-            )
-        if (needsCloudDelete && nb != null) {
-            val now = maxOf(System.currentTimeMillis(), nb.updatedAt + 1L, nb.lastSyncedAt + 1L)
-            notebookDao.markPendingDelete(id, SyncStatus.PENDING_DELETE.name, now)
-            notifyChanged()
-        } else {
+        return recovered
+    }
+
+    suspend fun deletePermanently(id: String, keepCloudTombstone: Boolean = false) = withContext(Dispatchers.IO) {
+        val (nb, pages) = db.withTransaction {
+            val existing = notebookDao.getById(id) ?: return@withTransaction null
+            val pages = pageDao.getPages(id)
+            if (keepCloudTombstone && existing.syncStatus != RECOVERY) {
+                notebookDao.appendEvents(listOf(NotebookHistory.purge(id)))
+            }
+            notebookDao.deleteBase(id)
             notebookDao.hardDelete(id)
+            existing to pages
+        } ?: return@withContext
+        if (keepCloudTombstone) onHistoryChanged?.invoke()
+        val candidates = mutableSetOf<String>()
+        pages.forEach { p ->
+            PageContentSerializer.decodeOrNull(p.contentJson)?.images?.forEach { candidates.add(it.fileName) }
+            PageContentStorage.deleteExternalFile(p.contentJson)
         }
-        if (candidateImageNames.isNotEmpty()) {
-            deleteUnreferencedImages(candidateImageNames)
+        (pages.mapNotNull { it.pdfFileName } + listOfNotNull(nb.pdfFileName)).distinct().forEach {
+            File(pdfDir, it).delete()
         }
+        nb.thumbnailPath?.let { File(it).delete() }
+        if (candidates.isNotEmpty()) deleteUnreferencedImages(candidates)
     }
 
     suspend fun emptyTrash() {
-        val trashed = notebookDao.getAllIncludingDeleted().filter {
-            it.isDeleted &&
-                it.syncStatus != SyncStatus.PENDING_DELETE.name &&
-                (!it.isDatabaseNotebook || it.driveFileId == null)
-        }
-        trashed.forEach { deletePermanently(it.id, keepCloudTombstone = true) }
+        notebookDao.getAllIncludingDeleted().filter { it.isDeleted && it.syncStatus != SyncStatus.PENDING_DELETE.name }
+            .forEach { deletePermanently(it.id, keepCloudTombstone = true) }
     }
 
     private suspend fun deleteUnreferencedImages(candidates: Set<String>) = withContext(Dispatchers.IO) {
@@ -584,8 +518,10 @@ class NoteRepository(
     ): String = withContext(Dispatchers.IO) {
         val now = System.currentTimeMillis()
         val stored = PageContentStorage.writeIfLarge(pageId, encodedJson, now)
-        pageDao.updateContent(pageId, stored, strokeCount, now)
-        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        db.withTransaction {
+            pageDao.updateContent(pageId, stored, strokeCount, now)
+            notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        }
         stored
     }
 
@@ -614,8 +550,10 @@ class NoteRepository(
         paperColorHex: String
     ) {
         val now = System.currentTimeMillis()
-        pageDao.updateStyle(pageId, template.name, paperColorHex, now)
-        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        db.withTransaction {
+            pageDao.updateStyle(pageId, template.name, paperColorHex, now)
+            notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+        }
     }
 
     suspend fun addPage(
@@ -833,94 +771,8 @@ class NoteRepository(
         folderDao.getById("folder-getting-started")?.let { folderDao.hardDelete(it.id) }
     }
 
-    suspend fun importImageFromUri(uri: Uri, maxDimensionPx: Int = 2560): String? = withContext(Dispatchers.IO) {
-        runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, bounds)
-            } ?: return@runCatching null
-
-            val srcW = bounds.outWidth
-            val srcH = bounds.outHeight
-            if (srcW <= 0 || srcH <= 0) return@runCatching null
-
-            val orientation = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    ExifInterface(input).getAttributeInt(
-                        ExifInterface.TAG_ORIENTATION,
-                        ExifInterface.ORIENTATION_NORMAL
-                    )
-                } ?: ExifInterface.ORIENTATION_NORMAL
-            }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
-
-            // Small, upright images can be copied verbatim without re-encoding.
-            if (maxOf(srcW, srcH) <= maxDimensionPx && orientation == ExifInterface.ORIENTATION_NORMAL) {
-                val fileName = "img_${UUID.randomUUID()}.png"
-                val target = File(imageDir, fileName)
-                context.contentResolver.openInputStream(uri)?.use { input ->
-                    target.outputStream().use { output ->
-                        input.copyTo(output)
-                    }
-                } ?: return@runCatching null
-                return@runCatching fileName
-            }
-
-            var sampleSize = 1
-            val maxSrc = maxOf(srcW, srcH)
-            while ((maxSrc / sampleSize) > maxDimensionPx * 2) {
-                sampleSize *= 2
-            }
-
-            val decodeOpts = BitmapFactory.Options().apply {
-                inSampleSize = sampleSize
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val rawBitmap = context.contentResolver.openInputStream(uri)?.use { input ->
-                BitmapFactory.decodeStream(input, null, decodeOpts)
-            } ?: return@runCatching null
-
-            var working: Bitmap = rawBitmap
-            var finalBitmap: Bitmap = rawBitmap
-            try {
-                val matrix = Matrix()
-                when (orientation) {
-                    ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
-                    ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
-                    ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
-                    ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
-                    ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
-                }
-                val longest = maxOf(working.width, working.height)
-                if (longest > maxDimensionPx) {
-                    val scale = maxDimensionPx.toFloat() / longest.toFloat()
-                    matrix.postScale(scale, scale)
-                }
-                if (!matrix.isIdentity) {
-                    finalBitmap = Bitmap.createBitmap(working, 0, 0, working.width, working.height, matrix, true)
-                }
-                val hasAlpha = finalBitmap.hasAlpha()
-                val ext = if (hasAlpha) "png" else "jpg"
-                val fileName = "img_${UUID.randomUUID()}.$ext"
-                val target = File(imageDir, fileName)
-                target.outputStream().use { out ->
-                    val ok = if (hasAlpha) {
-                        finalBitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                    } else {
-                        finalBitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
-                    }
-                    if (!ok) return@runCatching null
-                }
-                fileName
-            } finally {
-                if (finalBitmap !== rawBitmap && !finalBitmap.isRecycled) {
-                    finalBitmap.recycle()
-                }
-                if (!rawBitmap.isRecycled) {
-                    rawBitmap.recycle()
-                }
-            }
-        }.getOrNull()
-    }
+    internal suspend fun importImageFromUri(uri: Uri) =
+        ImageImport.read(context.contentResolver, uri, imageDir)
 
     suspend fun saveBitmapAsImage(bitmap: Bitmap): String? = withContext(Dispatchers.IO) {
         runCatching {
@@ -959,27 +811,47 @@ class NoteRepository(
 
     suspend fun upsertSyncedFolder(folder: FolderEntity) = folderDao.upsert(folder)
     suspend fun hardDeleteFolder(id: String) = folderDao.hardDelete(id)
-    suspend fun upsertSyncedNotebook(notebook: NotebookEntity, pages: List<PageEntity>) {
-        notebookDao.upsert(notebook)
-        pageDao.deleteByNotebookId(notebook.id)
-        pageDao.upsertAll(pages)
+    suspend fun awaitPendingSaves() {
+        persistScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
     }
-    suspend fun updateNotebookSyncState(notebook: NotebookEntity) {
-        notebookDao.updateSyncMetadata(
-            id = notebook.id,
-            driveFileId = notebook.driveFileId,
-            drivePdfFileId = notebook.drivePdfFileId,
-            driveSourcePdfFileId = notebook.driveSourcePdfFileId,
-            syncStatus = notebook.syncStatus,
-            lastSyncedAt = notebook.lastSyncedAt
-        )
+
+    suspend fun commitSync(
+        expected: NotebookEntity?,
+        synced: NotebookEntity,
+        fingerprints: String,
+        pages: List<PageEntity>? = null,
+        conflict: Boolean = false,
+        canApply: () -> Boolean
+    ) = db.withTransaction {
+        val current = notebookDao.getById(synced.id)
+        check(canApply() && current?.localRevision == expected?.localRevision &&
+            current?.remoteRevision == expected?.remoteRevision &&
+            NotebookHistory.state(notebookDao.eventsFor(synced.id)) ==
+                (if (synced.isDeleted) NotebookState.TRASHED else NotebookState.ACTIVE)
+        ) { "Notebook changed during sync. Changes remain pending." }
+        if (conflict && current != null) {
+            if (current.isDeleted) copyNotebook(current.id, "${current.title} (Offline edits)", recovery = true)
+            else copyNotebook(current.id, "${current.title} (Conflict)")
+        }
+        notebookDao.upsert(synced.copy(
+            lastOpenedAt = current?.lastOpenedAt ?: synced.lastOpenedAt,
+            localRevision = (current?.localRevision ?: 0L) + 1
+        ))
+        if (pages != null) {
+            check(pages.isNotEmpty() && pages.all { it.notebookId == synced.id })
+            pageDao.deleteByNotebookId(synced.id)
+            pageDao.insertDownloaded(pages)
+        }
+        notebookDao.putBase(NotebookBase(synced.id, fingerprints))
     }
+
     suspend fun updateNotebookDrivePdfFileId(id: String, drivePdfFileId: String?) {
         notebookDao.updateDrivePdfFileId(id, drivePdfFileId)
     }
     suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
 
     companion object {
+        const val RECOVERY = "LOCAL_RECOVERY"
         fun canMoveFolder(
             folderId: String,
             targetParentId: String?,

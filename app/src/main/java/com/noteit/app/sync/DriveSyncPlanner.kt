@@ -1,5 +1,6 @@
 package com.noteit.app.sync
 
+import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.model.NotebookExportBundle
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.SyncStatus
@@ -48,7 +49,8 @@ data class RemoteDriveItem(
     val noteItId: String?,
     val itemKind: String?, // "folder", "notebook", "pdf_backup", "source_pdf", "pen_presets", "synced_blocks"
     val colorHex: String? = null,
-    val iconName: String? = null
+    val iconName: String? = null,
+    val version: String? = null
 )
 
 sealed interface SyncAction {
@@ -72,17 +74,6 @@ sealed interface SyncAction {
 
     data class PullRemoteFolder(val remote: RemoteDriveItem) : SyncAction
     data class TrashRemoteFolder(val remoteId: String, val localFolderId: String) : SyncAction
-    data class UploadNotebook(
-        val localNotebookId: String,
-        val targetLocalFolderId: String?,
-        val existingRemoteFileId: String?,
-        val currentRemoteParentId: String? = null
-    ) : SyncAction
-
-    data class DownloadNotebook(val remote: RemoteDriveItem, val existingLocalId: String?) : SyncAction
-    data class CreateConflictCopyAndDownload(val localNotebookId: String, val remote: RemoteDriveItem) : SyncAction
-    data class TrashRemoteNotebook(val remoteId: String, val localNotebookId: String) : SyncAction
-    data class DeleteLocalNotebook(val localNotebookId: String) : SyncAction
 }
 
 data class SyncPlan(
@@ -94,6 +85,30 @@ data class SyncPlan(
  * Uses topological parent-first ordering for folders and non-destructive conflict copies for notes.
  */
 object DriveSyncPlanner {
+    internal fun contentAction(
+        local: NotebookEntity?,
+        remote: RemoteDriveItem?,
+        state: NotebookState,
+        empty: Boolean = false
+    ): ContentAction {
+        if (state == NotebookState.PURGED || local?.syncStatus == SyncStatus.PENDING_DELETE.name) return ContentAction.SKIP
+        if (local == null) return if (remote == null) ContentAction.SKIP else ContentAction.DOWNLOAD
+        if (remote == null) return when {
+            local.driveFileId != null || local.lastSyncedAt > 0 || local.remoteRevision != null -> ContentAction.MISSING
+            empty -> ContentAction.SKIP
+            else -> ContentAction.UPLOAD
+        }
+        if (empty) return ContentAction.DOWNLOAD
+        val changed = local.remoteRevision?.let { it != remote.revision }
+            ?: (local.driveFileId != remote.id || remote.modifiedTimeMs > local.lastSyncedAt)
+        return when {
+            local.dirty && changed -> ContentAction.COMPARE
+            local.dirty -> ContentAction.UPLOAD
+            changed -> ContentAction.DOWNLOAD
+            else -> ContentAction.SKIP
+        }
+    }
+
     const val MIME_FOLDER = "application/vnd.google-apps.folder"
     const val MIME_JSON = "application/json"
     const val MIME_PDF = "application/pdf"
@@ -115,6 +130,7 @@ object DriveSyncPlanner {
     const val CALENDAR_EVENTS_GZ_FILE = "calendar_events.noteit.gz"
 
     private val SPECIAL_KINDS = setOf(
+        NotebookHistory.KIND,
         KIND_FOLDERS_INDEX,
         KIND_SOURCE_PDF,
         KIND_PDF_BACKUP,
@@ -237,22 +253,13 @@ object DriveSyncPlanner {
         return folders.sortedWith(compareBy({ depth(it, mutableSetOf()) }, { it.name.lowercase() }))
     }
 
-    fun plan(
+    fun planFolders(
         localFolders: List<LocalFolderSnapshot>,
-        localNotebooks: List<LocalNotebookSnapshot>,
         remoteItems: List<RemoteDriveItem>
     ): SyncPlan {
         val actions = mutableListOf<SyncAction>()
 
         val remoteFolders = remoteItems.filter { it.mimeType == MIME_FOLDER && !it.trashed }
-        val remoteNotebooks = remoteItems.filter { item ->
-            item.mimeType != MIME_FOLDER &&
-                item.itemKind !in SPECIAL_KINDS &&
-                item.name !in SPECIAL_FILES &&
-                !item.name.startsWith(DATABASE_GZ_PREFIX) &&
-                (item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_SUFFIX))
-        }
-
         val remoteFolderById = remoteFolders.associateBy { it.id }
         val remoteFolderByLocalId = remoteFolders.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
 
@@ -305,63 +312,6 @@ object DriveSyncPlanner {
         for (remoteFolder in remoteFolders) {
             if (remoteFolder.id !in matchedRemoteFolderIds) {
                 actions.add(SyncAction.PullRemoteFolder(remoteFolder))
-            }
-        }
-
-        // 2. Notebooks
-        val remoteNbById = remoteNotebooks.associateBy { it.id }
-        val remoteNbByLocalId = remoteNotebooks.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
-        val matchedRemoteNbIds = mutableSetOf<String>()
-
-        for (nb in localNotebooks) {
-            val remote = nb.driveFileId?.let { remoteNbById[it] }
-                ?: remoteNbByLocalId[nb.id]
-
-            if (remote != null) matchedRemoteNbIds.add(remote.id)
-
-            val localDirty = nb.syncStatus == SyncStatus.DIRTY ||
-                nb.syncStatus == SyncStatus.LOCAL_ONLY ||
-                nb.updatedAt > nb.lastSyncedAt
-
-            val remoteChanged = remote != null && remote.modifiedTimeMs > nb.lastSyncedAt + 2000L
-
-            when {
-                nb.isDeleted -> {
-                    if (remote != null && !remote.trashed) {
-                        actions.add(SyncAction.TrashRemoteNotebook(remote.id, nb.id))
-                    }
-                }
-                remote != null && !remote.trashed && nb.localPageCount == 0 -> {
-                    // Self-healing recovery: if local pages are missing (e.g., after the old REPLACE cascade bug),
-                    // always restore from Drive instead of overwriting Drive with an empty notebook.
-                    actions.add(SyncAction.DownloadNotebook(remote, nb.id))
-                }
-                remote == null -> {
-                    actions.add(SyncAction.UploadNotebook(nb.id, nb.folderId, null, null))
-                }
-                remote.trashed -> {
-                    if (localDirty) {
-                        actions.add(SyncAction.UploadNotebook(nb.id, nb.folderId, null, null))
-                    } else {
-                        actions.add(SyncAction.DeleteLocalNotebook(nb.id))
-                    }
-                }
-                localDirty && remoteChanged -> {
-                    actions.add(SyncAction.CreateConflictCopyAndDownload(nb.id, remote))
-                }
-                localDirty -> {
-                    actions.add(SyncAction.UploadNotebook(nb.id, nb.folderId, remote.id, remote.parentId))
-                }
-                remoteChanged -> {
-                    actions.add(SyncAction.DownloadNotebook(remote, nb.id))
-                }
-            }
-        }
-
-        // New notebooks discovered on Drive that don't exist locally
-        for (remoteNb in remoteNotebooks) {
-            if (remoteNb.id !in matchedRemoteNbIds && !remoteNb.trashed) {
-                actions.add(SyncAction.DownloadNotebook(remoteNb, null))
             }
         }
 

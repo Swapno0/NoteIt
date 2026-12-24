@@ -63,6 +63,7 @@ class AppContainer(context: Context) {
             pdfExportManager = pdfExportManager,
             pdfPageCache = pdfPageCache
         ).also { manager ->
+            noteRepository.onHistoryChanged = manager::requestHistorySync
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()
             }

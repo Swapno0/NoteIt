@@ -53,7 +53,6 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.UUID
-import java.util.concurrent.atomic.AtomicInteger
 
 internal fun computeContentFingerprint(raw: String): String {
     if (raw.isEmpty()) return "0:"
@@ -1487,12 +1486,8 @@ class EditorViewModel(
             }
         } else {
             if (trimmed.isEmpty()) return
-            prev.textBoxes + CanvasTextBox(
-                id = UUID.randomUUID().toString(),
-                x = x.coerceIn(20f, 920f),
-                y = y.coerceIn(20f, 1500f),
-                width = 460f,
-                text = trimmed,
+            val page = currentPage() ?: return
+            prev.textBoxes + page.newTextBox(x, y, trimmed).copy(
                 fontSizeSp = fontSizeSp,
                 colorArgb = colorArgb,
                 backgroundColorArgb = backgroundColorArgb,
@@ -1554,30 +1549,21 @@ class EditorViewModel(
         onContentMutated(prev, prev.copy(images = nextImages))
     }
 
-    fun insertImage(uri: Uri) {
-        viewModelScope.launch {
-            val fileName = repo.importImageFromUri(uri)
-            if (fileName == null) {
-                _state.value = _state.value.copy(statusMessage = "Could not insert image")
-                return@launch
-            }
-            val prev = _state.value.currentContent
-            val img = CanvasImage(
-                id = UUID.randomUUID().toString(),
-                fileName = fileName,
-                x = 240f,
-                y = 260f,
-                width = 520f,
-                height = 380f
-            )
-            _state.value = _state.value.copy(
-                selectedImageId = img.id,
-                selectedBlockId = null,
-                activeSelection = SelectionSet(),
-                statusMessage = "Image inserted — drag to move or resize"
-            )
-            onContentMutated(prev, prev.copy(images = prev.images + img))
-        }
+    fun insertImage(image: CanvasImage) {
+        val content = _state.value.currentContent
+        applyPageAction(content.copy(images = content.images + image), SelectionSet(imageIds = setOf(image.id)))
+    }
+
+    fun applyPageAction(updated: PageContent, selected: SelectionSet) {
+        val state = _state.value
+        if (state.pageRead != PageRead.READY || updated === state.currentContent) return
+        val imageId = selected.imageIds.singleOrNull()?.takeIf { selected.totalCount == 1 }
+        val lasso = if (imageId == null) selected else SelectionSet()
+        _state.value = state.copy(
+            selectedImageId = imageId, selectedBlockId = null, activeSelection = lasso,
+            toolConfig = if (lasso.isEmpty) state.toolConfig else state.toolConfig.copy(toolType = ToolType.LASSO)
+        )
+        onContentMutated(state.currentContent, updated)
     }
 
     // Flexcil-style Split / Popup Note controls
@@ -1724,7 +1710,7 @@ class EditorViewModel(
         }
     }
 
-    private fun flushAllDirtyPagesDetached(onLastComplete: (() -> Unit)? = null): Boolean {
+    private fun flushAllDirtyPagesDetached(): Boolean {
         val pendingIds = synchronized(dirtyPageIds) {
             val copy = dirtyPageIds.toList()
             dirtyPageIds.clear()
@@ -1734,7 +1720,6 @@ class EditorViewModel(
             pageContentCache.get(id)?.let { id to it }
         }
         if (toSave.isEmpty()) return false
-        val remaining = AtomicInteger(toSave.size)
         toSave.forEach { (id, content) ->
             synchronized(inFlightDetachedSaves) {
                 inFlightDetachedSaves[id] = (inFlightDetachedSaves[id] ?: 0) + 1
@@ -1753,9 +1738,6 @@ class EditorViewModel(
                             inFlightDetachedSaves[id] = next
                         }
                     }
-                    if (remaining.decrementAndGet() == 0) {
-                        onLastComplete?.invoke()
-                    }
                 }
             )
         }
@@ -1764,13 +1746,9 @@ class EditorViewModel(
 
     fun flushSaveImmediately(triggerSyncOnComplete: Boolean = false) {
         saveJob?.cancel()
-        val dispatched = flushAllDirtyPagesDetached {
-            if (triggerSyncOnComplete) {
-                container.driveSyncManager.requestSyncOnAppBackground(fromSaveFlush = true)
-            }
-        }
-        if (!dispatched && triggerSyncOnComplete) {
-            container.driveSyncManager.requestSyncOnAppBackground(fromSaveFlush = false)
+        if (flushAllDirtyPagesDetached() && triggerSyncOnComplete) {
+            // MainActivity.onStop releases the editor gate. Sync joins detached saves.
+            container.driveSyncManager.markEditedInEditor()
         }
     }
 
@@ -1794,12 +1772,8 @@ class EditorViewModel(
             _state.value.pages.forEach { p -> p.pdfFileName?.let { add(it) } }
         }
         pdfNames.forEach { container.pdfPageCache.evictNotebook(it) }
-        val dispatched = flushAllDirtyPagesDetached {
-            container.driveSyncManager.requestSyncAfterEditorExit()
-        }
-        if (!dispatched) {
-            container.driveSyncManager.requestSyncAfterEditorExit()
-        }
+        flushAllDirtyPagesDetached()
+        container.driveSyncManager.requestSyncAfterEditorExit()
         super.onCleared()
     }
 }

@@ -30,6 +30,7 @@ private data class DriveFileDto(
     val mimeType: String = "",
     val parents: List<String> = emptyList(),
     val modifiedTime: String? = null,
+    val version: String? = null,
     val trashed: Boolean = false,
     val appProperties: Map<String, String> = emptyMap()
 )
@@ -58,7 +59,7 @@ class GoogleDriveApiClient(
     companion object {
         private const val BASE_URL = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3"
-        private const val FIELDS = "id,name,mimeType,parents,modifiedTime,trashed,appProperties"
+        private const val FIELDS = "id,name,mimeType,parents,modifiedTime,version,trashed,appProperties"
         const val RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024 // 4 MiB (multiple of 256 KiB)
 
         /**
@@ -235,7 +236,9 @@ class GoogleDriveApiClient(
         parentId: String?,
         mimeType: String,
         file: File,
-        appProperties: Map<String, String>
+        appProperties: Map<String, String>,
+        expectedRevision: String? = null,
+        canContinue: () -> Boolean = { true }
     ): RemoteDriveItem = withContext(Dispatchers.IO) {
         val totalSize = file.length().coerceAtLeast(0L)
         val meta = DriveMetadataPayload(
@@ -255,6 +258,16 @@ class GoogleDriveApiClient(
             .header("Authorization", "Bearer $token")
             .header("X-Upload-Content-Type", mimeType)
             .header("X-Upload-Content-Length", totalSize.toString())
+        if (existingFileId != null && expectedRevision != null) {
+            val request = Request.Builder().url("$BASE_URL/files/$existingFileId?fields=$FIELDS")
+                .header("Authorization", "Bearer $token").build()
+            httpClient.newCall(request).execute().use { res ->
+                if (!res.isSuccessful) throw DriveApiException(res.code, "Could not verify remote revision")
+                val latest = json.decodeFromString<DriveFileDto>(res.body?.string().orEmpty()).toRemoteItem()
+                check(!latest.trashed && latest.revision == expectedRevision) { "Drive changed during sync. Retry to merge." }
+                res.header("ETag")?.let { initReqBuilder.header("If-Match", it) }
+            }
+        }
         val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
 
         val sessionUri = httpClient.newCall(initReq).execute().use { res ->
@@ -286,6 +299,7 @@ class GoogleDriveApiClient(
 
         RandomAccessFile(file, "r").use { raf ->
             while (offset < totalSize) {
+                check(canContinue()) { "Upload paused" }
                 raf.seek(offset)
                 val remaining = (totalSize - offset).coerceAtMost(buffer.size.toLong()).toInt()
                 var bytesRead = 0
@@ -307,7 +321,8 @@ class GoogleDriveApiClient(
                     when {
                         res.code == 308 -> {
                             val ackEnd = parseResumableRangeEnd(res.header("Range"))
-                            offset = if (ackEnd != null) ackEnd + 1L else offset + bytesRead
+                            check(ackEnd != null && ackEnd in offset..rangeEnd) { "Drive did not confirm the upload. Retry required." }
+                            offset = ackEnd + 1L
                             null
                         }
                         res.isSuccessful -> {
@@ -332,7 +347,9 @@ class GoogleDriveApiClient(
         name: String,
         mimeType: String,
         file: File,
-        appProperties: Map<String, String>
+        appProperties: Map<String, String>,
+        expectedRevision: String? = null,
+        canContinue: () -> Boolean = { true }
     ): RemoteDriveItem = uploadFileResumable(
         token = token,
         existingFileId = existingFileId,
@@ -340,10 +357,12 @@ class GoogleDriveApiClient(
         parentId = if (existingFileId == null) "appDataFolder" else null,
         mimeType = mimeType,
         file = file,
-        appProperties = appProperties
+        appProperties = appProperties,
+        expectedRevision = expectedRevision,
+        canContinue = canContinue
     )
 
-    suspend fun downloadFileToFile(token: String, fileId: String, destFile: File): Boolean = withContext(Dispatchers.IO) {
+    suspend fun downloadFileToFile(token: String, fileId: String, destFile: File, canContinue: () -> Boolean = { true }): Boolean = withContext(Dispatchers.IO) {
         val parent = destFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
         val tempFile = File(parent, "${destFile.name}.part")
@@ -362,7 +381,13 @@ class GoogleDriveApiClient(
                 val bodyStream = res.body?.byteStream() ?: return@withContext false
                 bodyStream.use { input ->
                     FileOutputStream(tempFile).use { output ->
-                        input.copyTo(output, bufferSize = 64 * 1024)
+                        val buffer = ByteArray(64 * 1024)
+                        while (true) {
+                            check(canContinue()) { "Download paused" }
+                            val n = input.read(buffer)
+                            if (n < 0) break
+                            output.write(buffer, 0, n)
+                        }
                         output.flush()
                     }
                 }
@@ -468,6 +493,10 @@ class GoogleDriveApiClient(
         val ignored = meta
     }
 
+    suspend fun listPdfBackups(token: String) = withContext(Dispatchers.IO) {
+        queryFiles(token, "trashed = false and appProperties has { key='noteit_kind' and value='pdf_backup' }")
+    }
+
     private fun queryFiles(token: String, query: String): List<RemoteDriveItem> {
         val results = mutableListOf<RemoteDriveItem>()
         var pageToken: String? = null
@@ -502,6 +531,7 @@ class GoogleDriveApiClient(
             mimeType = mimeType,
             parentId = parents.firstOrNull(),
             modifiedTimeMs = ts,
+            version = version,
             trashed = trashed,
             noteItId = appProperties["noteit_id"],
             itemKind = appProperties["noteit_kind"],

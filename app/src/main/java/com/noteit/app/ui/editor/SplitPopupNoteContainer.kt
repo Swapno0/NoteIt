@@ -1,8 +1,6 @@
 package com.noteit.app.ui.editor
 
 import android.util.LruCache
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -86,6 +84,7 @@ import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
 import com.noteit.app.ink.LassoGeometry
+import com.noteit.app.ink.PagePress
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
@@ -411,36 +410,6 @@ fun SecondaryNotePane(
         if (targetPageIndex != null && pages.isNotEmpty()) switchPage(targetPageIndex)
     }
 
-    val secondaryImagePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) {
-            scope.launch {
-                val fileName = repo.importImageFromUri(uri) ?: return@launch
-                if (pageRead != PageRead.READY) return@launch
-                val prev = currentContent
-                val img = CanvasImage(
-                    id = UUID.randomUUID().toString(),
-                    fileName = fileName,
-                    x = 180f,
-                    y = 220f,
-                    width = 500f,
-                    height = 360f
-                )
-                val updated = prev.copy(images = prev.images + img)
-                undoManager.record(prev)
-                canUndo = undoManager.canUndo
-                canRedo = undoManager.canRedo
-                currentContent = updated
-                selectedImageId = img.id
-                selectedBlockId = null
-                activeSelection = SelectionSet()
-                contentVersion++
-                saveAndPropagate(updated)
-            }
-        }
-    }
-
     fun applySecondaryMutation(updated: PageContent, prev: PageContent = currentContent) {
         if (pageRead != PageRead.READY) return
         undoManager.record(prev)
@@ -480,7 +449,20 @@ fun SecondaryNotePane(
         }
     }
 
+    fun applyPageAction(updated: PageContent, selected: SelectionSet) {
+        if (pageRead != PageRead.READY || updated === currentContent) return
+        selectedImageId = selected.imageIds.singleOrNull()?.takeIf { selected.totalCount == 1 }
+        selectedBlockId = null
+        activeSelection = if (selectedImageId == null) selected else SelectionSet()
+        if (!activeSelection.isEmpty) toolConfig = toolConfig.copy(toolType = ToolType.LASSO)
+        applySecondaryMutation(updated)
+    }
+
     val alignmentPage = pages.getOrNull(pageIndex)
+    var pagePress by remember(notebookId, alignmentPage?.id, pageRead) { mutableStateOf<PagePress?>(null) }
+    val pickImage = rememberPageImagePicker(repo, alignmentPage, pageRead == PageRead.READY) { image ->
+        applyPageAction(currentContent.copy(images = currentContent.images + image), SelectionSet(imageIds = setOf(image.id)))
+    }
     val alignment = remember(notebookId, alignmentPage?.id, pageRead, toolConfig.toolType) {
         AlignmentPicker()
     }
@@ -718,7 +700,7 @@ fun SecondaryNotePane(
                             .clip(MaterialTheme.shapes.small)
                             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .clickable {
-                                if (t == ToolType.IMAGE) secondaryImagePicker.launch("image/*")
+                                if (t == ToolType.IMAGE) pickImage(null)
                                 else selectSecondaryTool(t)
                             },
                         contentAlignment = Alignment.Center
@@ -978,6 +960,9 @@ fun SecondaryNotePane(
                     },
                     onSelectionChanged = { activeSelection = it },
                     onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
+                    onPageHold = if (pageRead == PageRead.READY && !alignment.selecting) {
+                        { press -> pagePress = press }
+                    } else null,
                     onRequestTextInput = { px, py, existing ->
                         textEditRequest = Triple(px, py, existing)
                     },
@@ -1203,6 +1188,15 @@ fun SecondaryNotePane(
                 if (alignment.selecting && alignmentPage != null) {
                     AlignmentLassoHint(alignment, alignmentPage, currentContent, contentVersion,
                         Modifier.align(Alignment.BottomCenter))
+                }
+                if (alignmentPage != null) pagePress?.let { press ->
+                    PageContextMenu(
+                        container, press, alignmentPage, currentContent, activeSelection,
+                        onDismiss = { pagePress = null },
+                        onText = { x, y, box -> textEditRequest = Triple(x, y, box) },
+                        onImage = pickImage,
+                        onChange = ::applyPageAction
+                    )
                 }
                 PageReadOverlay(pageRead) {
                     pages.getOrNull(pageIndex)?.let {
@@ -1613,12 +1607,8 @@ fun SecondaryNotePane(
                     }
                 } else {
                     if (trimmed.isEmpty()) currentContent.textBoxes
-                    else currentContent.textBoxes + CanvasTextBox(
-                        id = UUID.randomUUID().toString(),
-                        x = tx.coerceIn(20f, 920f),
-                        y = ty.coerceIn(20f, 1500f),
-                        width = 460f,
-                        text = trimmed,
+                    else if (alignmentPage == null) currentContent.textBoxes
+                    else currentContent.textBoxes + alignmentPage.newTextBox(tx, ty, trimmed).copy(
                         fontSizeSp = fontSize,
                         colorArgb = colorArgb,
                         backgroundColorArgb = bgArgb,

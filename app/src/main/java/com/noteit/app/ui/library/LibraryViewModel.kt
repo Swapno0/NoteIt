@@ -10,6 +10,7 @@ import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
 import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
@@ -57,6 +58,7 @@ data class LibraryUiState(
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
+    val hasOfflineEdits: Boolean = false,
     val homeCount: Int = 0,
     val allCount: Int = 0,
     val favCount: Int = 0,
@@ -82,9 +84,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     val updateState: StateFlow<UpdateCheckState> = container.appUpdateManager.state
 
     init {
-        viewModelScope.launch {
-            repo.pruneIdenticalUnsyncedConflictCopies()
-        }
         viewModelScope.launch {
             container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
         }
@@ -172,6 +171,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             notebooks = sorted,
             allNotebooks = allNotebooks,
             trashCount = trash.size,
+            hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY },
             homeCount = allNotebooks.count { it.folderId == null && !it.isHiddenFromHome() },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },

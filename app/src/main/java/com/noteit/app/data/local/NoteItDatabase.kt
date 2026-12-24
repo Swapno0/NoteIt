@@ -26,6 +26,8 @@ import kotlin.math.sin
     entities = [
         FolderEntity::class,
         NotebookEntity::class,
+        NotebookEvent::class,
+        NotebookBase::class,
         PageEntity::class,
         PenPresetEntity::class,
         SyncedBlockEntity::class,
@@ -33,7 +35,7 @@ import kotlin.math.sin
         DatabaseRowEntity::class,
         CalendarEventEntity::class
     ],
-    version = 6,
+    version = 7,
     exportSchema = false
 )
 abstract class NoteItDatabase : RoomDatabase() {
@@ -149,13 +151,25 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE notebooks ADD COLUMN localRevision INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE notebooks ADD COLUMN remoteRevision TEXT")
+                db.execSQL("CREATE TABLE notebook_bases (notebookId TEXT NOT NULL PRIMARY KEY, fingerprints TEXT NOT NULL)")
+                db.execSQL("CREATE TABLE notebook_events (notebookId TEXT NOT NULL, operation TEXT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY(notebookId, operation, tag))")
+                db.execSQL("""INSERT INTO notebook_events SELECT id,
+                    CASE WHEN syncStatus = 'PENDING_DELETE' THEN 'PURGE' ELSE 'TRASH' END,
+                    lower(hex(randomblob(16))) FROM notebooks WHERE isDeleted = 1""")
+            }
+        }
+
         fun getInstance(context: Context): NoteItDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NoteItDatabase::class.java,
                     "noteit.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -225,7 +239,8 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
 
             if (db.folderDao().getAllIncludingDeleted().isEmpty() &&
-                db.notebookDao().getAllIncludingDeleted().isEmpty()
+                db.notebookDao().getAllIncludingDeleted().isEmpty() &&
+                db.notebookDao().eventsFor("notebook-welcome").isEmpty()
             ) {
                 val now = System.currentTimeMillis()
                 val folderId = "folder-getting-started"

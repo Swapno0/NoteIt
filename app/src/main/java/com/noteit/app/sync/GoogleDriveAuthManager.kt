@@ -74,8 +74,9 @@ class GoogleDriveAuthManager(private val context: Context) {
         }
     }
 
-    suspend fun getAccessToken(): String? = withContext(Dispatchers.IO) {
+    suspend fun getAccessToken(expectedEmail: String): String? = withContext(Dispatchers.IO) {
         val account = getLastSignedInAccount()?.account ?: return@withContext null
+        if (!account.name.equals(expectedEmail, ignoreCase = true)) return@withContext null
         runCatching {
             GoogleAuthUtil.getToken(context, account, OAUTH_SCOPE_STRING)
         }.getOrNull()

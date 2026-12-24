@@ -53,6 +53,7 @@ data class UserPreferences(
 
 class UserPreferencesRepository(private val context: Context) {
     private object Keys {
+        val SYNC_OWNER = stringPreferencesKey("sync_owner")
         val THEME_MODE = stringPreferencesKey("theme_mode")
         val PALM_REJECTION = stringPreferencesKey("palm_rejection")
         val MOTION_PREDICTION = booleanPreferencesKey("motion_prediction")
@@ -168,8 +169,19 @@ class UserPreferencesRepository(private val context: Context) {
         context.dataStore.edit { it[Keys.DEFAULT_PAPER_COLOR] = hex }
     }
 
+    // The local library and its pending deletion records belong to a single account.
+    suspend fun bindSyncAccount(email: String): Boolean {
+        val prefs = context.dataStore.edit {
+            if (it[Keys.SYNC_OWNER] == null) it[Keys.SYNC_OWNER] = it[Keys.GOOGLE_EMAIL] ?: email
+        }
+        return prefs[Keys.SYNC_OWNER].equals(email, ignoreCase = true)
+    }
+
     suspend fun setGoogleAccountEmail(email: String?) {
         context.dataStore.edit {
+            if (it[Keys.SYNC_OWNER] == null) {
+                (it[Keys.GOOGLE_EMAIL] ?: email)?.let { owner -> it[Keys.SYNC_OWNER] = owner }
+            }
             if (email.isNullOrBlank()) {
                 it.remove(Keys.GOOGLE_EMAIL)
                 it.remove(Keys.DRIVE_ROOT_ID)

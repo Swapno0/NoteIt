@@ -44,7 +44,7 @@ interface FolderDao {
 
 @Dao
 interface NotebookDao {
-    @Query("UPDATE notebooks SET title = :title, coverColorHex = :color, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
+    @Query("UPDATE notebooks SET title = :title, coverColorHex = :color, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
     suspend fun setAppearance(id: String, title: String, color: String, status: String, now: Long)
 
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0 ORDER BY updatedAt DESC")
@@ -80,19 +80,23 @@ interface NotebookDao {
     @Upsert
     suspend fun upsert(notebook: NotebookEntity)
 
-    @Query(
-        "UPDATE notebooks SET driveFileId = :driveFileId, drivePdfFileId = :drivePdfFileId, " +
-            "driveSourcePdfFileId = :driveSourcePdfFileId, syncStatus = :syncStatus, " +
-            "lastSyncedAt = :lastSyncedAt WHERE id = :id"
-    )
-    suspend fun updateSyncMetadata(
-        id: String,
-        driveFileId: String?,
-        drivePdfFileId: String?,
-        driveSourcePdfFileId: String?,
-        syncStatus: String,
-        lastSyncedAt: Long
-    )
+    @Query("SELECT * FROM notebook_events")
+    suspend fun events(): List<NotebookEvent>
+
+    @Query("SELECT * FROM notebook_events WHERE notebookId = :id")
+    suspend fun eventsFor(id: String): List<NotebookEvent>
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun appendEvents(events: List<NotebookEvent>)
+
+    @Query("SELECT fingerprints FROM notebook_bases WHERE notebookId = :id")
+    suspend fun base(id: String): String?
+
+    @Upsert
+    suspend fun putBase(base: NotebookBase)
+
+    @Query("DELETE FROM notebook_bases WHERE notebookId = :id")
+    suspend fun deleteBase(id: String)
 
     @Query("UPDATE notebooks SET drivePdfFileId = :drivePdfFileId WHERE id = :id")
     suspend fun updateDrivePdfFileId(id: String, drivePdfFileId: String?)
@@ -100,31 +104,28 @@ interface NotebookDao {
     @Update
     suspend fun update(notebook: NotebookEntity)
 
-    @Query("UPDATE notebooks SET isDeleted = 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
-    suspend fun moveToTrash(id: String, status: String, now: Long)
+    @Query("UPDATE notebooks SET isDeleted = :deleted, localRevision = localRevision + 1 WHERE id = :id AND isDeleted != :deleted")
+    suspend fun setTrashed(id: String, deleted: Boolean)
 
-    @Query("UPDATE notebooks SET isDeleted = 0, syncStatus = :status, updatedAt = :now WHERE id = :id")
-    suspend fun restoreFromTrash(id: String, status: String, now: Long)
-
-    @Query("UPDATE notebooks SET isFavorite = :favorite, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    @Query("UPDATE notebooks SET isFavorite = :favorite, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
     suspend fun setFavorite(id: String, favorite: Boolean, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET folderId = :folderId, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    @Query("UPDATE notebooks SET folderId = :folderId, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun moveToFolder(id: String, folderId: String?, status: String, now: Long)
 
     @Query("UPDATE notebooks SET lastOpenedAt = :now WHERE id = :id")
     suspend fun touchLastOpened(id: String, now: Long)
 
-    @Query("UPDATE notebooks SET pageCount = :count, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    @Query("UPDATE notebooks SET pageCount = :count, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun updatePageCountAndDirty(id: String, count: Int, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET syncStatus = :status, updatedAt = :now WHERE id = :id")
+    @Query("UPDATE notebooks SET localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun markDirty(id: String, status: String, now: Long)
 
     @Query("UPDATE notebooks SET thumbnailPath = :path WHERE id = :id")
     suspend fun updateThumbnail(id: String, path: String?)
 
-    @Query("UPDATE notebooks SET isDeleted = 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
+    @Query("UPDATE notebooks SET isDeleted = 1, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
     suspend fun markPendingDelete(id: String, status: String, now: Long)
 
     @Query("DELETE FROM notebooks WHERE id = :id")
@@ -152,6 +153,15 @@ interface PageDao {
 
     @Query("SELECT * FROM pages WHERE id = :pageId LIMIT 1")
     suspend fun getById(pageId: String): PageEntity?
+
+    @Query("SELECT contentJson FROM pages WHERE contentJson LIKE '@file:sync-%'")
+    suspend fun stagedPageReferences(): List<String>
+
+    @Query("SELECT DISTINCT notebookId FROM pages")
+    suspend fun notebookIdsWithPages(): List<String>
+
+    @Insert
+    suspend fun insertDownloaded(pages: List<PageEntity>)
 
     @Query("SELECT COUNT(*) FROM pages WHERE notebookId = :notebookId")
     suspend fun countPages(notebookId: String): Int

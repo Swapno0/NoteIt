@@ -45,6 +45,8 @@ data class NotebookEntity(
     val driveFileId: String? = null,
     val drivePdfFileId: String? = null,
     val driveSourcePdfFileId: String? = null,
+    @androidx.room.ColumnInfo(defaultValue = "0") val localRevision: Long = 0,
+    val remoteRevision: String? = null,
     val syncStatus: String = SyncStatus.LOCAL_ONLY.name,
     val thumbnailPath: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
@@ -191,3 +193,10 @@ data class CalendarEventEntity(
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()
 )
+
+// Deliberately independent of notebook lifetime. A purge must survive deleting the row.
+@Entity(tableName = "notebook_events", primaryKeys = ["notebookId", "operation", "tag"])
+data class NotebookEvent(val notebookId: String, val operation: String, val tag: String)
+
+@Entity(tableName = "notebook_bases")
+data class NotebookBase(@PrimaryKey val notebookId: String, val fingerprints: String)

@@ -267,6 +267,12 @@ fun LibraryScreen(
         }
     }
 
+    LaunchedEffect(state.hasOfflineEdits) {
+        if (state.hasOfflineEdits) {
+            snackbarHostState.showSnackbar("Offline edits saved in Trash. Restore them to keep a separate notebook.")
+        }
+    }
+
     LaunchedEffect(statusMessage) {
         statusMessage?.let {
             snackbarHostState.showSnackbar(it)
@@ -1224,7 +1230,11 @@ fun LibraryScreen(
     if (confirmEmptyTrash) {
         ConfirmDeleteDialog(
             title = "Empty Trash?",
-            message = "Permanently delete all ${state.trashCount} notebook(s) in Trash? This cannot be undone.",
+            message = if (state.hasOfflineEdits) {
+                "Trash includes offline edits saved only on this device. Permanently delete all ${state.trashCount} notebooks?"
+            } else {
+                "Permanently delete all ${state.trashCount} notebook(s) in Trash? This cannot be undone."
+            },
             confirmLabel = "Empty Trash",
             onConfirm = {
                 viewModel.emptyTrash()

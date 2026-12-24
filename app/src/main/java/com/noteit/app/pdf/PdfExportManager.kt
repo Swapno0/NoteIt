@@ -27,11 +27,13 @@ class PdfExportManager(
     suspend fun exportToStream(
         notebook: NotebookEntity,
         pages: List<PageEntity>,
-        outputStream: OutputStream
+        outputStream: OutputStream,
+        canContinue: () -> Boolean = { true }
     ): Boolean = withContext(Dispatchers.IO) {
         val doc = PdfDocument()
         try {
             pages.sortedBy { it.pageIndex }.forEachIndexed { idx, page ->
+                if (!canContinue()) return@withContext false
                 val content = PageContentSerializer.decodeOrNull(page.contentJson) ?: return@withContext false
                 // Standard PDF points at 72dpi scaled down from logical 1200w canvas for clean print size
                 val pdfW = (page.widthPt * 0.5f).toInt().coerceAtLeast(300)
@@ -89,12 +91,12 @@ class PdfExportManager(
             if (ok && outFile.exists()) outFile else null
         }
 
-    suspend fun exportToTempFile(notebook: NotebookEntity, pages: List<PageEntity>): File? =
+    suspend fun exportToTempFile(notebook: NotebookEntity, pages: List<PageEntity>, canContinue: () -> Boolean = { true }): File? =
         withContext(Dispatchers.IO) {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
             val outFile = File(exportDir, "sync_${notebook.id}_${System.currentTimeMillis()}.pdf")
             val ok = try {
-                BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it) }
+                BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it, canContinue) }
             } catch (_: Throwable) {
                 false
             }

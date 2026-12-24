@@ -74,9 +74,9 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     fun signOut() {
         viewModelScope.launch {
+            syncManager.disconnect()
             authManager.signOut()
             prefsRepo.setGoogleAccountEmail(null)
-            syncManager.schedulePeriodicSync(false)
             _message.value = "Disconnected Google Drive"
         }
     }

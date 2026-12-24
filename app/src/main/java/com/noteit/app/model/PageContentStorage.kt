@@ -44,6 +44,28 @@ object PageContentStorage {
         }
     }
 
+    // A download must never replace the bytes referenced by a committed Room row.
+    fun stage(raw: String): String {
+        if (raw.length < EXTERNALIZE_THRESHOLD_CHARS) return raw
+        val name = "sync-${java.util.UUID.randomUUID()}.json.gz"
+        val file = File(checkNotNull(pagesDir), name)
+        file.outputStream().buffered().use { out ->
+            java.util.zip.GZIPOutputStream(out).writer(Charsets.UTF_8).use { it.write(raw) }
+        }
+        return "$FILE_PREFIX$name"
+    }
+
+    // Only collect files created by stage(). Normal page files have a different lifecycle.
+    internal suspend fun collectStagedFiles(liveRefs: suspend () -> List<String>) {
+        val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
+        val candidates = pagesDir?.listFiles { file ->
+            file.name.startsWith("sync-") && file.name.endsWith(".json.gz") && file.lastModified() < cutoff
+        } ?: return
+        if (candidates.isEmpty()) return
+        val live = liveRefs().mapTo(hashSetOf(), ::fileNameFromRef)
+        candidates.filterNot { it.name in live }.forEach { it.delete() }
+    }
+
     fun writeIfLarge(
         pageId: String,
         rawJson: String,

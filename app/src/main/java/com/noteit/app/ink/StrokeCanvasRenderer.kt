@@ -64,7 +64,7 @@ object StrokeCanvasRenderer {
     private const val DEFAULT_IMAGE_CACHE_KB = 32 * 1024 // 32 MB
     private const val DEFAULT_MAX_IMAGE_DIM_PX = 2560
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val imageDecodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val imageDecodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     private val inFlightImages = ConcurrentHashMap.newKeySet<String>()
     private val imageLoadedListeners = CopyOnWriteArraySet<() -> Unit>()
 

@@ -35,6 +35,7 @@ class NoteItApplication : Application() {
         appScope.launch {
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
+            PageContentStorage.collectStagedFiles { container.database.pageDao().stagedPageReferences() }
             container.noteRepository.cleanupOrphanedImages()
             NoteItDatabase.seedIfNeeded(container.database)
             val prefs = container.preferencesRepository.current()

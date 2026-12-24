@@ -229,6 +229,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private class StrokeChunkNode(
         val node: RenderNode,
         var recordedStrokes: List<InkStroke> = emptyList(),
+        var verifiedGeneration: Long = -1L,
         var recordedDark: Boolean = false,
         var recordedScale: Float = -1f,
         var recordedWidth: Int = -1,
@@ -402,6 +403,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val textLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         RenderNode("NoteItText")
     } else null
+    // Page edits replace the stroke list. Reuse the two ordered layers between edits.
+    private var partitionedStrokes: List<InkStroke>? = null
+    private var strokeGeneration = 0L
+    private val highlighters = ArrayList<InkStroke>()
+    private val regularInk = ArrayList<InkStroke>()
     private val highlighterChunkNodes = mutableListOf<StrokeChunkNode>()
     private val inkChunkNodes = mutableListOf<StrokeChunkNode>()
     private var recordedBgWidth = -1
@@ -885,6 +891,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val indexJumped = index != currentPageIndex
         val jumped = indexJumped || (currentPageId != null && sheet.pageId != currentPageId)
         if (jumped) {
+            cancelPagePress()
             finalizeOrCancelPageTransientWorkBeforeSwitch()
             flushWetStrokesBeforeTransform()
             contentVersion = -1L
@@ -1224,11 +1231,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         // 2. Partition strokes preserving relative order (highlighters beneath shapes & ink)
         val allStrokes = pageContent.strokes
-        val highlighters = ArrayList<InkStroke>()
-        val regularInk = ArrayList<InkStroke>(allStrokes.size)
-        for (i in allStrokes.indices) {
-            val s = allStrokes[i]
-            if (s.toolType == ToolType.HIGHLIGHTER) highlighters.add(s) else regularInk.add(s)
+        if (partitionedStrokes !== allStrokes) {
+            highlighters.clear()
+            regularInk.clear()
+            regularInk.ensureCapacity(allStrokes.size)
+            for (i in allStrokes.indices) {
+                val s = allStrokes[i]
+                if (s.toolType == ToolType.HIGHLIGHTER) highlighters.add(s) else regularInk.add(s)
+            }
+            partitionedStrokes = allStrokes
+            strokeGeneration++
         }
         syncAndDrawStrokeChunks(canvas, highlighterChunkNodes, highlighters, isDarkPaper, totalScale, w, h, "NoteItHl")
 
@@ -1312,7 +1324,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 entry.recordedWidth == w &&
                 entry.recordedHeight == h &&
                 entry.recordedStrokes.size == sliceSize &&
-                (0 until sliceSize).all { k -> entry.recordedStrokes[k] === strokes[start + k] }
+                (entry.verifiedGeneration == strokeGeneration ||
+                    (0 until sliceSize).all { k -> entry.recordedStrokes[k] === strokes[start + k] })
 
             if (!matches) {
                 val slice = strokes.subList(start, end).toList()
@@ -1339,6 +1352,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 entry.recordedWidth = w
                 entry.recordedHeight = h
             }
+            entry.verifiedGeneration = strokeGeneration
             canvas.drawRenderNode(entry.node)
         }
     }
@@ -1875,8 +1889,54 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     @SuppressLint("ClickableViewAccessibility")
+    var onPageHold: ((PagePress) -> Unit)? = null
+    private var pendingPagePress: PagePress? = null
+    private var consumedPagePress = false
+    private val openPageMenu = Runnable {
+        val press = pendingPagePress ?: return@Runnable
+        pendingPagePress = null
+        val show = onPageHold ?: return@Runnable
+        if (!isAttachedToWindow || !hasWindowFocus() || currentPageId != press.pageId ||
+            isMultiTouchGesture || fingerMovedSignificantly && isFingerSwipingPage ||
+            fingerControllingImage && (imageGestureMoved || imageResizeCorner >= 0)) return@Runnable
+        consumedPagePress = true
+        isFingerSwipingPage = false
+        velocityTracker?.recycle()
+        velocityTracker = null
+        if (fingerControllingImage) {
+            cancelFloatingBlockAndImageDrags()
+            pendingEraseSnapshot = null
+        }
+        performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        show(press)
+    }
+
+    private fun cancelPagePress() {
+        if (pendingPagePress == null) return
+        pendingPagePress = null
+        removeCallbacks(openPageMenu)
+    }
+
+    private fun schedulePagePress(event: MotionEvent, x: Float, y: Float) {
+        val id = currentPageId ?: return
+        if (onPageHold == null || x !in 0f..pageWidth || y !in 0f..pageHeight) return
+        val scale = (baseFitScale * viewScale).coerceAtLeast(0.01f)
+        pendingPagePress = PagePress(id, x, y, event.x, event.y, 6f * resources.displayMetrics.density / scale)
+        postDelayed(openPageMenu, ViewConfiguration.getLongPressTimeout().toLong())
+    }
+
     override fun onTouchEvent(event: MotionEvent): Boolean {
         val action = event.actionMasked
+
+        if (action == MotionEvent.ACTION_DOWN) consumedPagePress = false
+        pendingPagePress?.let { press ->
+            if (action != MotionEvent.ACTION_MOVE || event.pointerCount != 1 ||
+                event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
+                hypot(event.x - press.viewX, event.y - press.viewY) > viewConfig.scaledTouchSlop ||
+                event.getTouchMajor(0) > PALM_TOUCH_MAJOR_DP * resources.displayMetrics.density) {
+                cancelPagePress()
+            }
+        }
 
         // Immediately claim touch stream & enable unbuffered low-latency dispatch on first contact!
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
@@ -1967,6 +2027,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
+        // The up event after a menu must not trigger a tap, fling or deselection.
+        if (consumedPagePress) return true
+
         // Priority 2: Multi-touch pan and pinch-to-zoom
         if (event.pointerCount >= 2 || isMultiTouchGesture) {
             handleMultiTouch(event)
@@ -2004,6 +2067,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
                 fingerDraggingCapturedRegion = !fingerControllingBlock && isPointInCapturedRegion(px, py)
                 fingerControllingImage = !fingerControllingBlock && !fingerDraggingCapturedRegion && isPointOnSelectedImageOrHandle(px, py)
+                if (!fingerControllingBlock && !fingerDraggingCapturedRegion && pointerToolType == MotionEvent.TOOL_TYPE_FINGER) {
+                    schedulePagePress(event, px, py)
+                }
             }
             if (fingerControllingBlock) {
                 // Tap interacts immediately, drag scrolls page, long-press + drag moves block (including across pages)!
@@ -3528,10 +3594,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun handleTextTool(action: Int, px: Float, py: Float) {
         if (action == MotionEvent.ACTION_UP) {
-            val existing = pageContent.textBoxes.lastOrNull { tb ->
-                val estH = max(60f, tb.text.lines().size * tb.fontSizeSp * 1.4f + 20f)
-                px in (tb.x - 16f)..(tb.x + tb.width + 16f) && py in (tb.y - 16f)..(tb.y + estH)
-            }
+            val existing = LassoGeometry.hitTestText(pageContent.textBoxes, px, py)
             onRequestTextInput?.invoke(px, py, existing)
         }
     }
@@ -3667,6 +3730,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
+            cancelPagePress()
             clearStylusHover()
         }
     }
@@ -3677,6 +3741,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        cancelPagePress()
         StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
         clearStylusHover()
         snapHandler.removeCallbacks(snapRunnable)
@@ -3696,6 +3761,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             textLayerNode?.discardDisplayList()
             highlighterChunkNodes.forEach { it.node.discardDisplayList() }
             highlighterChunkNodes.clear()
+            partitionedStrokes = null
+            highlighters.clear()
+            regularInk.clear()
             inkChunkNodes.forEach { it.node.discardDisplayList() }
             inkChunkNodes.clear()
         }
@@ -3789,6 +3857,7 @@ fun HandwritingCanvas(
     onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
     onCaptureDragCancel: () -> Unit = {},
     enableFrontBuffer: Boolean = true,
+    onPageHold: ((PagePress) -> Unit)? = null,
 ) {
     AndroidView(
         modifier = modifier,
@@ -3810,6 +3879,7 @@ fun HandwritingCanvas(
             view.setSelectedImageId(selectedImageId)
             view.onSelectionChanged = onSelectionChanged
             view.onAlignmentLasso = onAlignmentLasso
+            view.onPageHold = onPageHold
             view.onRequestTextInput = onRequestTextInput
             view.onZoomChanged = onZoomChanged
             view.onBlockSelected = onBlockSelected
