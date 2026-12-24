@@ -8,6 +8,7 @@ import com.noteit.app.model.AppClipboardItem
 import com.noteit.app.model.CanvasImage
 import com.noteit.app.model.CanvasTextBox
 import com.noteit.app.model.PageContent
+import com.noteit.app.ui.editor.PageClipboardFormats
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -40,6 +41,19 @@ class PageActionsTest {
         val image = press.paste(PageContent(), clip, 600f, 800f).first.images.single()
         assertEquals(2f, image.width / image.height, 0.001f)
         assertTrue(image.x >= 0 && image.y >= 0 && image.x + image.width <= 600 && image.y + image.height <= 800)
+    }
+
+    @Test fun clipboardImageAndGenericUriEnableImagePasteWithoutText() {
+        for (type in listOf("image/png", "image/jpeg", "image/webp", "image/*", "text/uri-list", "application/octet-stream")) {
+            assertEquals(PageClipboardFormats(image = true), PageClipboardFormats.from(listOf(type)))
+        }
+    }
+
+    @Test fun mixedClipboardKeepsBothChoicesAndPlainTextStaysText() {
+        assertEquals(PageClipboardFormats(image = true, text = true),
+            PageClipboardFormats.from(listOf("text/plain", "text/uri-list", "image/png")))
+        assertEquals(PageClipboardFormats(text = true), PageClipboardFormats.from(listOf("text/plain", "text/html")))
+        assertEquals(PageClipboardFormats(), PageClipboardFormats.from(emptyList()))
     }
 
     @Test fun largeImagesAreSampledBeforePixelAllocation() {

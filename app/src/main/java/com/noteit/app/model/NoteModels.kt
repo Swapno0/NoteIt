@@ -372,7 +372,8 @@ data class FolderSyncRecord(
 @Serializable
 data class FoldersIndexPayload(
     val updatedAt: Long,
-    val folders: List<FolderSyncRecord>
+    val folders: List<FolderSyncRecord>,
+    val orders: List<FolderOrder> = emptyList()
 )
 
 @Serializable

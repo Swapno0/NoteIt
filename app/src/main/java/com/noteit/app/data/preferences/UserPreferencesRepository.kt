@@ -48,10 +48,13 @@ data class UserPreferences(
     val calendarEventsLastSyncedAtMs: Long = 0L,
     val syncedBlocksLastSyncedAtMs: Long = 0L,
     val penPresetsLastSyncedAtMs: Long = 0L,
-    val legacyDriveMigrationDone: Boolean = false
+    val legacyDriveMigrationDone: Boolean = false,
+    val splitSidesSwapped: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
+    val library = LibraryPreferences(context)
+
     private object Keys {
         val SYNC_OWNER = stringPreferencesKey("sync_owner")
         val THEME_MODE = stringPreferencesKey("theme_mode")
@@ -61,6 +64,7 @@ class UserPreferencesRepository(private val context: Context) {
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
         val TOOLBAR_CONFIG_JSON = stringPreferencesKey("toolbar_config_json")
         val SAVED_INK_COLORS = stringSetPreferencesKey("saved_ink_colors")
+        val SPLIT_SIDES_SWAPPED = booleanPreferencesKey("split_sides_swapped")
         val PAGE_SCROLL_DIR = stringPreferencesKey("page_scroll_direction")
         val DEFAULT_TEMPLATE = stringPreferencesKey("default_template")
         val DEFAULT_PAPER_COLOR = stringPreferencesKey("default_paper_color")
@@ -94,6 +98,7 @@ class UserPreferencesRepository(private val context: Context) {
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
             toolbarConfig = toolbarConfig,
             savedInkColors = p[Keys.SAVED_INK_COLORS].orEmpty().mapNotNull(InkColorPalette::parseHex).sorted(),
+            splitSidesSwapped = p[Keys.SPLIT_SIDES_SWAPPED] ?: false,
             pageScrollDirection = parseEnum(p[Keys.PAGE_SCROLL_DIR], PageScrollDirection.VERTICAL),
             defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
             defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
@@ -155,6 +160,12 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setEditorTabs(state: EditorTabsState) {
         val encoded = PageContentSerializer.json.encodeToString(state)
         context.dataStore.edit { it[Keys.EDITOR_TABS_JSON] = encoded }
+    }
+
+    suspend fun swapSplitSides() {
+        context.dataStore.edit { prefs ->
+            prefs[Keys.SPLIT_SIDES_SWAPPED] = !(prefs[Keys.SPLIT_SIDES_SWAPPED] ?: false)
+        }
     }
 
     suspend fun setPageScrollDirection(direction: PageScrollDirection) {

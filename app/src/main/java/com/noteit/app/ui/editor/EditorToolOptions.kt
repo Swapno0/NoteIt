@@ -1,6 +1,7 @@
 package com.noteit.app.ui.editor
 
 import com.noteit.app.ink.CanvasToolConfig
+import com.noteit.app.ink.DEFAULT_ERASER_WIDTH_PT
 import com.noteit.app.model.ToolType
 
 internal object SecondaryTools {
@@ -25,7 +26,7 @@ internal fun CanvasToolConfig.withToolWidth(width: Float): CanvasToolConfig =
     else copy(strokeWidth = width)
 
 internal fun quickWidths(tool: ToolType): List<Float> = when (tool) {
-    ToolType.ERASER -> listOf(12f, 52f, 100f)
+    ToolType.ERASER -> listOf(12f, DEFAULT_ERASER_WIDTH_PT, 100f)
     ToolType.HIGHLIGHTER -> listOf(18f, 28f, 42f)
     else -> listOf(2.5f, 5f, 9.5f)
 }

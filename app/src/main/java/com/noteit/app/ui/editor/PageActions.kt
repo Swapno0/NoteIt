@@ -1,6 +1,7 @@
 package com.noteit.app.ui.editor
 
 import android.content.ClipboardManager
+import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +29,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
+import com.noteit.app.data.repository.ImportedImage
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.PagePress
@@ -43,14 +45,19 @@ import kotlinx.coroutines.withContext
 import java.util.UUID
 import kotlin.math.roundToInt
 
-/** Only the target ID and coordinates survive the picker. Never hold a bitmap in Compose state. */
+internal class PageImageActions(
+    val pick: (PagePress?) -> Unit,
+    val paste: (PagePress, List<Uri>) -> Unit
+)
+
+/** Use the editor scope so dismissing the popup does not cancel an image import. */
 @Composable
-internal fun rememberPageImagePicker(
+internal fun rememberPageImageActions(
     repo: NoteRepository,
     page: PageEntity?,
     ready: Boolean,
     onInsert: (CanvasImage) -> Unit
-): (PagePress?) -> Unit {
+): PageImageActions {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
     val currentPage by rememberUpdatedState(page)
@@ -60,38 +67,53 @@ internal fun rememberPageImagePicker(
     var x by rememberSaveable { mutableFloatStateOf(0f) }
     var y by rememberSaveable { mutableFloatStateOf(0f) }
     fun notify(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        val id = target
-        val cx = x
-        val cy = y
-        target = null
-        if (uri != null && id != null) {
-            scope.launch {
-                val result = repo.importImageFromUri(uri)
-                val destination = currentPage
-                if (result == null) {
-                    notify("Couldn’t open this image. Try a different file.")
-                } else if (destination?.id != id || !canInsert) {
-                    withContext(Dispatchers.IO) { repo.imageFile(result.fileName).delete() }
-                    notify("The original page is unavailable. Open it and insert the image again.")
-                } else {
-                    val bounds = LassoGeometry.fitCapturedImageBounds(
-                        result.width.toFloat(), result.height.toFloat(), destination.widthPt, destination.heightPt, cx, cy
-                    )
-                    insert(CanvasImage(UUID.randomUUID().toString(), result.fileName,
-                        bounds.left, bounds.top, bounds.width, bounds.height))
-                }
+
+    fun importAt(id: String, cx: Float, cy: Float, failure: String, load: suspend () -> ImportedImage?) {
+        scope.launch {
+            val result = load()
+            val destination = currentPage
+            if (result == null) {
+                notify(failure)
+            } else if (destination?.id != id || !canInsert) {
+                withContext(Dispatchers.IO) { repo.imageFile(result.fileName).delete() }
+                notify("The original page is unavailable. Open it and insert the image again.")
+            } else {
+                val bounds = LassoGeometry.fitCapturedImageBounds(
+                    result.width.toFloat(), result.height.toFloat(), destination.widthPt, destination.heightPt, cx, cy
+                )
+                insert(CanvasImage(UUID.randomUUID().toString(), result.fileName,
+                    bounds.left, bounds.top, bounds.width, bounds.height))
             }
         }
     }
-    return { press ->
-        if (page != null && ready && (press == null || press.pageId == page.id)) {
-            target = page.id
-            x = press?.let { it.x / page.widthPt } ?: 0.5f
-            y = press?.let { it.y / page.heightPt } ?: 0.42f
-            picker.launch("image/*")
-        } else notify("Wait for the page to load before inserting an image.")
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        val id = target
+        target = null
+        if (uri != null && id != null) {
+            importAt(id, x, y, "Couldn’t open this image. Try a different file.") {
+                repo.importImageFromUri(uri)
+            }
+        }
     }
+    return PageImageActions(
+        pick = { press ->
+            if (page != null && ready && (press == null || press.pageId == page.id)) {
+                target = page.id
+                x = press?.let { it.x / page.widthPt } ?: 0.5f
+                y = press?.let { it.y / page.heightPt } ?: 0.42f
+                picker.launch("image/*")
+            } else notify("Wait for the page to load before inserting an image.")
+        },
+        paste = { press, uris ->
+            if (page != null && ready && press.pageId == page.id) {
+                importAt(page.id, press.x / page.widthPt, press.y / page.heightPt,
+                    "Couldn’t read the clipboard image. Copy it again or use Insert image.") {
+                    repo.importClipboardImage(uris)
+                }
+            } else notify("Wait for the page to load before pasting.")
+        }
+    )
 }
 
 private class PressPosition(val press: PagePress, val gap: Int) : PopupPositionProvider {
@@ -117,14 +139,14 @@ internal fun PageContextMenu(
     selection: SelectionSet,
     onDismiss: () -> Unit,
     onText: (Float, Float, CanvasTextBox?) -> Unit,
-    onImage: (PagePress?) -> Unit,
+    images: PageImageActions,
     onChange: (PageContent, SelectionSet) -> Unit
 ) {
     if (press.pageId != page.id) return
     val target = remember(press, selection) { press.selection(content, selection) }
     val clip by container.clipboard.collectAsState()
     val system = LocalContext.current.getSystemService(ClipboardManager::class.java)
-    val hasText = remember(press) { system?.primaryClipDescription?.hasMimeType("text/*") == true }
+    val formats = remember(press) { system?.pageFormats() ?: PageClipboardFormats() }
     val editing = if (target.totalCount == 1) content.textBoxes.firstOrNull { it.id in target.textBoxIds } else null
     fun copy() {
         container.clipboard.value = AppClipboardItem.Selection(LassoGeometry.extractClipboard(content, target))
@@ -148,7 +170,7 @@ internal fun PageContextMenu(
                 }
                 if (target.isEmpty) {
                     Action("Text box", Icons.Default.TextFields) { onText(press.x, press.y, null) }
-                    Action("Insert image", Icons.Default.Image) { onImage(press) }
+                    Action("Insert image", Icons.Default.Image) { images.pick(press) }
                 } else {
                     if (editing != null) Action("Edit text", Icons.Default.Edit) { onText(editing.x, editing.y, editing) }
                     Action("Cut", Icons.Default.ContentCut) { copy(); delete() }
@@ -158,13 +180,21 @@ internal fun PageContextMenu(
                         onChange(updated, selected)
                     }
                 }
-                Action("Paste", Icons.Default.ContentPaste, clip != null) {
-                    val item = clip ?: return@Action
-                    val (updated, selected) = press.paste(content, item, page.widthPt, page.heightPt)
-                    onChange(updated, selected)
+                if (formats.image) {
+                    Action("Paste image", Icons.Default.ContentPaste) {
+                        images.paste(press, system?.imageUris().orEmpty())
+                    }
                 }
-                if (hasText) Action("Paste text", Icons.Default.TextSnippet) {
-                    val value = system?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+                if (clip != null || (!formats.image && !formats.text)) {
+                    val label = if (formats.image) "Paste from NoteIt" else "Paste"
+                    Action(label, Icons.Default.ContentPaste, clip != null) {
+                        val item = clip ?: return@Action
+                        val (updated, selected) = press.paste(content, item, page.widthPt, page.heightPt)
+                        onChange(updated, selected)
+                    }
+                }
+                if (formats.text) Action("Paste text", Icons.Default.TextSnippet) {
+                    val value = system?.plainText()
                     if (!value.isNullOrBlank()) {
                         val box = page.newTextBox(press.x, press.y, value)
                         onChange(content.copy(textBoxes = content.textBoxes + box), SelectionSet(textBoxIds = setOf(box.id)))

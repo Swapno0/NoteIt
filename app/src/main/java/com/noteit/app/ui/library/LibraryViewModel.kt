@@ -9,6 +9,7 @@ import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
 import com.noteit.app.data.local.isHiddenFromHome
+import com.noteit.app.data.preferences.SidebarPreferences
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.model.CoverStyle
@@ -19,6 +20,8 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
 import com.noteit.app.update.UpdateCheckState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -90,12 +93,31 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     private val plannerRepo = container.plannerRepository
+    private val library = prefsRepo.library
+    val sidebar = library.sidebar.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SidebarPreferences())
+
+    fun toggleSidebar() {
+        viewModelScope.launch { library.toggleSidebar() }
+    }
+
+    fun setHiddenSidebarItems(items: Set<String>) {
+        viewModelScope.launch { library.setHidden(items) }
+    }
+
+    fun reorderFolder(parentId: String?, from: String, to: String) {
+        val siblings = uiState.value.folders.filter { it.parentFolderId == parentId }
+        val ids = reorderedIds(siblings, from, to) ?: return
+        viewModelScope.launch {
+            library.reorder(parentId, ids)
+            syncManager.requestDebouncedSync()
+        }
+    }
 
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(_filter, _selectedFolderId, _searchQuery, _sortOption, _isGridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
         },
-        repo.observeFolders(),
+        combine(repo.observeFolders(), library.orders, ::orderedFolders).flowOn(Dispatchers.Default),
         repo.observeNotebooks(),
         repo.observeTrash(),
         plannerRepo.observeDatabases(),

@@ -37,7 +37,9 @@ class EditorToolOptionsTest {
         for (mode in EraserMode.entries) {
             val eraser = CanvasToolConfig(toolType = ToolType.ERASER, eraserMode = mode,
                 strokeWidth = 7.5f, eraseHighlighterOnly = true)
-            assertEquals(52f, eraser.toolWidth, 0f)
+            assertEquals(30f, eraser.toolWidth, 0f)
+            assertEquals(15f, eraser.eraserRadius, 0f)
+            assertEquals(eraser.toolWidth, quickWidths(ToolType.ERASER)[1], 0f)
             for (width in quickWidths(ToolType.ERASER) + listOf(4f, 35f, 140f)) {
                 val updated = eraser.withToolWidth(width)
                 assertEquals(eraser.copy(eraserRadius = width / 2), updated)

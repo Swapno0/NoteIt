@@ -774,6 +774,10 @@ class NoteRepository(
     internal suspend fun importImageFromUri(uri: Uri) =
         ImageImport.read(context.contentResolver, uri, imageDir)
 
+    internal suspend fun importClipboardImage(uris: List<Uri>) = withContext(Dispatchers.IO) {
+        ImageImport.readClipboard(context.contentResolver, uris, context.cacheDir, imageDir)
+    }
+
     suspend fun saveBitmapAsImage(bitmap: Bitmap): String? = withContext(Dispatchers.IO) {
         runCatching {
             val fileName = "capture_${UUID.randomUUID()}.png"

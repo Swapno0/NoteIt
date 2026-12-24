@@ -60,6 +60,8 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 
+internal const val DEFAULT_ERASER_WIDTH_PT = 30f
+
 data class CanvasToolConfig(
     val toolType: ToolType = ToolType.FOUNTAIN,
     val colorArgb: Long = 0xFF1E293B,
@@ -68,7 +70,7 @@ data class CanvasToolConfig(
     val pressureSensitivity: Float = 0.72f,
     val smoothing: Float = 0.42f,
     val eraserMode: EraserMode = EraserMode.STROKE,
-    val eraserRadius: Float = 26f,
+    val eraserRadius: Float = DEFAULT_ERASER_WIDTH_PT / 2f,
     val eraseHighlighterOnly: Boolean = false,
     val shapeType: ShapeType = ShapeType.RECTANGLE,
     val shapeFillEnabled: Boolean = false,

@@ -5,7 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -28,57 +27,40 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
-import androidx.compose.material.icons.automirrored.filled.ViewList
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Checklist
-import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.CloudDone
-import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
-import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material.icons.filled.Folder
-import androidx.compose.material.icons.filled.FolderOpen
-import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
-import androidx.compose.material.icons.filled.NoteAdd
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RestoreFromTrash
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.Sort
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarOutline
-import androidx.compose.material.icons.filled.Tab
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -108,20 +90,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.res.painterResource
-import com.noteit.app.R
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -134,7 +113,6 @@ import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
 import com.noteit.app.data.local.isCalendarDailyNote
-import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.ui.databases.CreateDatabaseDialog
 import com.noteit.app.model.CoverColorPalette
@@ -148,7 +126,6 @@ import com.noteit.app.model.SyncStatus
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
-import com.noteit.app.ui.theme.DriveBlue
 import com.noteit.app.ui.theme.SuccessGreen
 import com.noteit.app.ui.theme.WarningAmber
 import com.noteit.app.update.UpdateCheckState
@@ -194,7 +171,9 @@ fun LibraryScreen(
     var moveNotebookTarget by remember { mutableStateOf<NotebookEntity?>(null) }
     var renameFolderTarget by remember { mutableStateOf<FolderEntity?>(null) }
     var moveFolderTarget by remember { mutableStateOf<FolderEntity?>(null) }
-    var showSortMenu by remember { mutableStateOf(false) }
+    val sidebar by viewModel.sidebar.collectAsState()
+    var customizeSidebar by remember { mutableStateOf(false) }
+    var manageFolders by remember { mutableStateOf(false) }
     var dismissRestoreBanner by remember { mutableStateOf(false) }
 
     val haptic = LocalHapticFeedback.current
@@ -293,10 +272,18 @@ fun LibraryScreen(
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWideScreen = maxWidth >= 720.dp
 
+        val toggleSidebar: () -> Unit = {
+            if (isWideScreen) viewModel.toggleSidebar()
+            else scope.launch { if (drawerState.isOpen) drawerState.close() else drawerState.open() }
+        }
         val sidebarContent: @Composable () -> Unit = {
             LibrarySidebar(
                 state = state,
                 activeDestination = activeDestination,
+                hidden = sidebar.hidden,
+                onCollapse = toggleSidebar,
+                onCustomize = { customizeSidebar = true },
+                onManage = { manageFolders = true },
                 onSelectFilter = {
                     activeDestination = WorkspaceDestination.Notes
                     viewModel.selectFilter(it)
@@ -487,8 +474,7 @@ fun LibraryScreen(
                 ) {
                     // Header / Toolbar (switches to contextual multi-select bar when selectionMode is active)
                     Surface(
-                        color = if (selectionMode) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-                        shadowElevation = 1.dp
+                        color = if (selectionMode) MaterialTheme.colorScheme.primaryContainer else Color.Transparent
                     ) {
                         if (selectionMode) {
                             Row(
@@ -531,160 +517,26 @@ fun LibraryScreen(
                                 }
                             }
                         } else {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 12.dp)
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                if (!isWideScreen) {
-                                    IconButton(onClick = { scope.launch { drawerState.open() } }) {
-                                        Icon(Icons.Default.Menu, contentDescription = "Menu")
-                                    }
-                                }
-                                // Breadcrumb / Title
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .horizontalScroll(rememberScrollState()),
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    Text(
-                                        text = if (state.breadcrumbs.isEmpty()) state.filter.label else "Home",
-                                        style = if (state.breadcrumbs.isEmpty()) MaterialTheme.typography.headlineSmall
-                                        else MaterialTheme.typography.titleMedium,
-                                        color = if (state.breadcrumbs.isEmpty()) MaterialTheme.colorScheme.onSurface
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        modifier = Modifier.clickable {
-                                            viewModel.selectFolder(null)
-                                        }
-                                    )
-                                    state.breadcrumbs.forEachIndexed { idx, folder ->
-                                        Icon(
-                                            Icons.Default.ChevronRight,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        val isLast = idx == state.breadcrumbs.lastIndex
-                                        Text(
-                                            text = folder.name,
-                                            style = if (isLast) MaterialTheme.typography.headlineSmall
-                                            else MaterialTheme.typography.titleMedium,
-                                            color = if (isLast) MaterialTheme.colorScheme.onSurface
-                                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            modifier = Modifier.clickable { viewModel.selectFolder(folder.id) }
-                                        )
-                                    }
-                                }
-
-                                // Quick actions
-                                if (openTabCount > 0) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.primaryContainer,
-                                        modifier = Modifier
-                                            .padding(end = 6.dp)
-                                            .clickable { onResumeTabs() }
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(
-                                                Icons.Default.Tab,
-                                                contentDescription = null,
-                                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                                                modifier = Modifier.size(16.dp)
-                                            )
-                                            Spacer(Modifier.width(5.dp))
-                                            Text(
-                                                "Tabs ($openTabCount)",
-                                                style = MaterialTheme.typography.labelMedium,
-                                                fontWeight = FontWeight.SemiBold,
-                                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                                            )
-                                        }
-                                    }
-                                }
-                                if (state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()) {
-                                    IconButton(onClick = { selectionMode = true }) {
-                                        Icon(Icons.Default.Checklist, contentDescription = "Select multiple")
-                                    }
-                                }
-                                IconButton(onClick = {
+                            LibraryTopBar(
+                                state = state,
+                                openTabCount = openTabCount,
+                                onResumeTabs = onResumeTabs,
+                                onToggleSidebar = toggleSidebar,
+                                onSelectFolder = viewModel::selectFolder,
+                                onQuery = viewModel::setSearchQuery,
+                                onSelect = { selectionMode = true },
+                                onNewFolder = {
                                     newFolderParentId = state.selectedFolderId
                                     showNewFolderDialog = true
-                                }) {
-                                    Icon(Icons.Default.CreateNewFolder, contentDescription = "New Folder")
-                                }
-                                IconButton(onClick = { pdfLauncher.launch(arrayOf("application/pdf")) }) {
-                                    Icon(Icons.Default.UploadFile, contentDescription = "Import PDF")
-                                }
-                                Box {
-                                    IconButton(onClick = { showSortMenu = true }) {
-                                        Icon(Icons.Default.Sort, contentDescription = "Sort")
-                                    }
-                                    DropdownMenu(
-                                        expanded = showSortMenu,
-                                        onDismissRequest = { showSortMenu = false }
-                                    ) {
-                                        SortOption.entries.forEach { opt ->
-                                            DropdownMenuItem(
-                                                text = {
-                                                    Text(
-                                                        opt.label,
-                                                        fontWeight = if (opt == state.sortOption) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                },
-                                                onClick = {
-                                                    viewModel.setSortOption(opt)
-                                                    showSortMenu = false
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                                IconButton(onClick = { viewModel.toggleViewMode() }) {
-                                    Icon(
-                                        if (state.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                                        contentDescription = "Toggle Grid/List"
-                                    )
-                                }
-                                IconButton(onClick = onOpenSettings) {
-                                    Icon(Icons.Default.Settings, contentDescription = "Settings")
-                                }
-                            }
-
-                            Spacer(Modifier.height(10.dp))
-
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                OutlinedTextField(
-                                    value = state.searchQuery,
-                                    onValueChange = { viewModel.setSearchQuery(it) },
-                                    placeholder = { Text("Search notes, PDFs and databases…") },
-                                    leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
-                                    singleLine = true,
-                                    shape = MaterialTheme.shapes.medium,
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(52.dp)
-                                )
-                                if (state.filter == LibraryFilter.TRASH && state.notebooks.isNotEmpty()) {
-                                    OutlinedButton(onClick = { confirmEmptyTrash = true }) {
-                                        Icon(Icons.Default.DeleteForever, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Empty")
-                                    }
-                                }
-                            }
-                        }
+                                },
+                                onManageFolders = { manageFolders = true },
+                                onCustomize = { customizeSidebar = true },
+                                onImport = { pdfLauncher.launch(arrayOf("application/pdf")) },
+                                onSort = viewModel::setSortOption,
+                                onToggleView = viewModel::toggleViewMode,
+                                onSettings = onOpenSettings,
+                                onEmptyTrash = { confirmEmptyTrash = true }
+                            )
                         }
                     }
 
@@ -800,7 +652,11 @@ fun LibraryScreen(
                             onCreateNotebook = { showNewNotebookDialog = true },
                             onImportPdf = { pdfLauncher.launch(arrayOf("application/pdf")) }
                         )
-                    } else if (state.isGridView) {
+                    } else {
+                        val gridView = state.isGridView
+                        val counts = remember(state.allNotebooks) {
+                            state.allNotebooks.groupingBy { it.folderId }.eachCount()
+                        }
                         LazyVerticalGrid(
                             columns = GridCells.Adaptive(minSize = 165.dp),
                             contentPadding = PaddingValues(16.dp),
@@ -815,7 +671,7 @@ fun LibraryScreen(
                                 items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
                                     FolderGridCard(
                                         folder = folder,
-                                        noteCount = state.allNotebooks.count { it.folderId == folder.id },
+                                        noteCount = counts[folder.id] ?: 0,
                                         selectionMode = selectionMode,
                                         isSelected = folder.id in selectedFolderIds,
                                         onClick = {
@@ -841,111 +697,39 @@ fun LibraryScreen(
                                         topSpacing = state.childFolders.isNotEmpty()
                                     )
                                 }
-                                items(state.notebooks, key = { "nb-${it.id}" }) { nb ->
-                                NotebookGridCard(
-                                    notebook = nb,
-                                    isTrash = state.filter == LibraryFilter.TRASH,
-                                    selectionMode = selectionMode,
-                                    isSelected = nb.id in selectedNotebookIds,
-                                    onClick = {
-                                        if (selectionMode) toggleNotebookSelection(nb.id)
-                                        else if (state.filter != LibraryFilter.TRASH) onOpenNotebook(nb.id)
-                                    },
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (!selectionMode) selectionMode = true
-                                        toggleNotebookSelection(nb.id)
-                                    },
-                                    onFavorite = { viewModel.toggleFavorite(nb) },
-                                    onRename = { renameNotebookTarget = nb },
-                                    onMove = { moveNotebookTarget = nb },
-                                    onDuplicate = { viewModel.duplicateNotebook(nb.id) },
-                                    onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
-                                    onTrash = { confirmTrashNotebook = nb },
-                                    onRestore = { viewModel.restoreFromTrash(nb.id) },
-                                    onDeleteForever = { confirmDeleteForeverNotebook = nb }
-                                )
-                                }
-                            }
-                            if (state.childDatabases.isNotEmpty() && !selectionMode) {
-                                item(key = "hdr-databases", span = { GridItemSpan(maxLineSpan) }) {
-                                    ShelfSectionHeader(
-                                        title = "Databases",
-                                        count = state.childDatabases.size,
-                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()
-                                    )
-                                }
-                                items(state.childDatabases, key = { "database-${it.id}" }) { database ->
-                                    databaseItem(database)
-                                }
-                            }
-                        }
-                    } else {
-                        LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(8.dp),
-                            modifier = Modifier.fillMaxSize()
-                        ) {
-                            if (state.childFolders.isNotEmpty()) {
-                                item(key = "hdr-folders") {
-                                    ShelfSectionHeader(title = "Folders", count = state.childFolders.size)
-                                }
-                                items(state.childFolders, key = { "folder-${it.id}" }) { folder ->
-                                    FolderListRow(
-                                        folder = folder,
+                                items(
+                                    state.notebooks,
+                                    key = { "nb-${it.id}" },
+                                    span = { GridItemSpan(if (gridView) 1 else maxLineSpan) }
+                                ) { nb ->
+                                    NotebookShelfItem(
+                                        grid = gridView,
+                                        notebook = nb,
+                                        isTrash = state.filter == LibraryFilter.TRASH,
                                         selectionMode = selectionMode,
-                                        isSelected = folder.id in selectedFolderIds,
+                                        isSelected = nb.id in selectedNotebookIds,
                                         onClick = {
-                                            if (selectionMode) toggleFolderSelection(folder.id)
-                                            else viewModel.selectFolder(folder.id)
+                                            if (selectionMode) toggleNotebookSelection(nb.id)
+                                            else if (state.filter != LibraryFilter.TRASH) onOpenNotebook(nb.id)
                                         },
                                         onLongClick = {
                                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                             if (!selectionMode) selectionMode = true
-                                            toggleFolderSelection(folder.id)
+                                            toggleNotebookSelection(nb.id)
                                         },
-                                        onRename = { renameFolderTarget = folder },
-                                        onMove = { moveFolderTarget = folder },
-                                        onDelete = { confirmDeleteFolder = folder }
+                                        onFavorite = { viewModel.toggleFavorite(nb) },
+                                        onRename = { renameNotebookTarget = nb },
+                                        onMove = { moveNotebookTarget = nb },
+                                        onDuplicate = { viewModel.duplicateNotebook(nb.id) },
+                                        onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
+                                        onTrash = { confirmTrashNotebook = nb },
+                                        onRestore = { viewModel.restoreFromTrash(nb.id) },
+                                        onDeleteForever = { confirmDeleteForeverNotebook = nb }
                                     )
                                 }
-                            }
-                            if (state.notebooks.isNotEmpty()) {
-                                item(key = "hdr-notebooks") {
-                                    ShelfSectionHeader(
-                                        title = if (state.filter == LibraryFilter.TRASH) "Trash" else "Notebooks",
-                                        count = state.notebooks.size,
-                                        topSpacing = state.childFolders.isNotEmpty()
-                                    )
-                                }
-                            }
-                            items(state.notebooks, key = { "nb-${it.id}" }) { nb ->
-                                NotebookListRow(
-                                    notebook = nb,
-                                    isTrash = state.filter == LibraryFilter.TRASH,
-                                    selectionMode = selectionMode,
-                                    isSelected = nb.id in selectedNotebookIds,
-                                    onClick = {
-                                        if (selectionMode) toggleNotebookSelection(nb.id)
-                                        else if (state.filter != LibraryFilter.TRASH) onOpenNotebook(nb.id)
-                                    },
-                                    onLongClick = {
-                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        if (!selectionMode) selectionMode = true
-                                        toggleNotebookSelection(nb.id)
-                                    },
-                                    onFavorite = { viewModel.toggleFavorite(nb) },
-                                    onRename = { renameNotebookTarget = nb },
-                                    onMove = { moveNotebookTarget = nb },
-                                    onDuplicate = { viewModel.duplicateNotebook(nb.id) },
-                                    onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
-                                    onTrash = { confirmTrashNotebook = nb },
-                                    onRestore = { viewModel.restoreFromTrash(nb.id) },
-                                    onDeleteForever = { confirmDeleteForeverNotebook = nb }
-                                )
                             }
                             if (state.childDatabases.isNotEmpty() && !selectionMode) {
-                                item(key = "hdr-databases") {
+                                item(key = "hdr-databases", span = { GridItemSpan(maxLineSpan) }) {
                                     ShelfSectionHeader(
                                         title = "Databases",
                                         count = state.childDatabases.size,
@@ -975,7 +759,7 @@ fun LibraryScreen(
 
         if (isWideScreen) {
             Row(modifier = Modifier.fillMaxSize()) {
-                Surface(
+                if (!sidebar.collapsed) Surface(
                     color = MaterialTheme.colorScheme.surface,
                     modifier = Modifier
                         .width(268.dp)
@@ -991,6 +775,12 @@ fun LibraryScreen(
                     ) {
                         sidebarContent()
                     }
+                }
+                if (sidebar.collapsed && activeDestination != WorkspaceDestination.Notes) {
+                    IconButton(
+                        onClick = toggleSidebar,
+                        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                    ) { Icon(Icons.Default.Menu, "Show sidebar") }
                 }
                 Box(modifier = Modifier.weight(1f).fillMaxHeight()) {
                     activeBody()
@@ -1008,6 +798,32 @@ fun LibraryScreen(
                 activeBody()
             }
         }
+    }
+
+    if (customizeSidebar) {
+        CustomizeSidebarDialog(
+            hidden = sidebar.hidden,
+            onDismiss = { customizeSidebar = false },
+            onSave = {
+                viewModel.setHiddenSidebarItems(it)
+                customizeSidebar = false
+            }
+        )
+    }
+
+    if (manageFolders) {
+        ManageFoldersDialog(
+            folders = state.folders,
+            onDismiss = { manageFolders = false },
+            onCreate = { parentId ->
+                newFolderParentId = parentId
+                showNewFolderDialog = true
+            },
+            onRename = { renameFolderTarget = it },
+            onMove = { moveFolderTarget = it },
+            onDelete = { confirmDeleteFolder = it },
+            onReorder = viewModel::reorderFolder
+        )
     }
 
     if (showNewDatabaseDialog) {
@@ -1275,349 +1091,6 @@ fun LibraryScreen(
 }
 
 @Composable
-private fun LibrarySidebar(
-    state: LibraryUiState,
-    activeDestination: WorkspaceDestination,
-    onSelectFilter: (LibraryFilter) -> Unit,
-    onSelectCalendar: () -> Unit,
-    onSelectDatabase: (String) -> Unit,
-    onNewDatabase: () -> Unit,
-    onEditDatabase: (UserDatabaseEntity) -> Unit,
-    onMoveDatabase: (UserDatabaseEntity) -> Unit,
-    onToggleDatabaseCalendar: (UserDatabaseEntity) -> Unit,
-    onDeleteDatabase: (UserDatabaseEntity) -> Unit,
-    onSelectFolder: (String?) -> Unit,
-    onOpenNotebook: (String) -> Unit,
-    onNewFolder: () -> Unit,
-    onNewSubfolder: (String) -> Unit,
-    onRenameFolder: (FolderEntity) -> Unit,
-    onDeleteFolder: (FolderEntity) -> Unit,
-    onSyncNow: () -> Unit,
-    onOpenSettings: () -> Unit
-) {
-    var expandedFolderIds by remember { mutableStateOf(setOf<String>()) }
-
-    LaunchedEffect(state.selectedFolderId, state.breadcrumbs) {
-        if (state.breadcrumbs.isNotEmpty()) {
-            expandedFolderIds = expandedFolderIds + state.breadcrumbs.map { it.id }
-        }
-    }
-
-    val foldersByParent = remember(state.folders) {
-        state.folders.groupBy { it.parentFolderId }
-            .mapValues { (_, list) -> list.sortedBy { it.name.lowercase() } }
-    }
-    val databasesByFolder = remember(state.databases) { state.databases.groupBy { it.folderId } }
-    val notebooksByFolder = remember(state.allNotebooks) {
-        state.allNotebooks
-            .filterNot { it.isHiddenFromHome() }
-            .groupBy { it.folderId }
-            .mapValues { (_, list) -> list.sortedBy { it.title.lowercase() } }
-    }
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(horizontal = 12.dp, vertical = 16.dp)
-    ) {
-        // Brand header
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(Color(0xFF10213E)),
-                contentAlignment = Alignment.Center
-            ) {
-                Image(
-                    painter = painterResource(R.drawable.ic_launcher_foreground),
-                    contentDescription = null,
-                    modifier = Modifier.requiredSize(52.dp)
-                )
-            }
-            Spacer(Modifier.width(10.dp))
-            Column {
-                Text("NoteIt", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text("Handwritten Notes", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-
-        val isNotes = activeDestination is WorkspaceDestination.Notes
-        SidebarFilterItem(
-            label = "Home",
-            icon = Icons.Default.Home,
-            count = state.homeCount,
-            selected = isNotes && state.filter == LibraryFilter.HOME && state.selectedFolderId == null,
-            onClick = { onSelectFilter(LibraryFilter.HOME) }
-        )
-        SidebarFilterItem(
-            label = "All Notes",
-            icon = Icons.Default.Description,
-            count = state.allCount,
-            selected = isNotes && state.filter == LibraryFilter.ALL_NOTES,
-            onClick = { onSelectFilter(LibraryFilter.ALL_NOTES) }
-        )
-        SidebarFilterItem(
-            label = "Favorites",
-            icon = Icons.Default.Star,
-            count = state.favCount,
-            selected = isNotes && state.filter == LibraryFilter.FAVORITES,
-            onClick = { onSelectFilter(LibraryFilter.FAVORITES) }
-        )
-        SidebarFilterItem(
-            label = "Recent",
-            icon = Icons.Default.Schedule,
-            count = null,
-            selected = isNotes && state.filter == LibraryFilter.RECENT,
-            onClick = { onSelectFilter(LibraryFilter.RECENT) }
-        )
-        SidebarFilterItem(
-            label = "PDFs",
-            icon = Icons.Default.PictureAsPdf,
-            count = state.pdfCount,
-            selected = isNotes && state.filter == LibraryFilter.PDFS,
-            onClick = { onSelectFilter(LibraryFilter.PDFS) }
-        )
-        SidebarFilterItem(
-            label = "Trash",
-            icon = Icons.Default.Delete,
-            count = state.trashCount.takeIf { it > 0 },
-            selected = isNotes && state.filter == LibraryFilter.TRASH,
-            onClick = { onSelectFilter(LibraryFilter.TRASH) }
-        )
-        Spacer(Modifier.height(6.dp))
-        SidebarFilterItem(
-            label = "Calendar",
-            icon = Icons.Default.CalendarMonth,
-            count = remember { java.time.LocalDate.now().dayOfMonth },
-            selected = activeDestination is WorkspaceDestination.Calendar,
-            onClick = onSelectCalendar
-        )
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(Modifier.height(8.dp))
-
-        Column(
-            modifier = Modifier
-                .weight(1f)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                "DATABASES",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.SemiBold
-            )
-            IconButton(onClick = onNewDatabase, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.Default.Add, contentDescription = "Add database", modifier = Modifier.size(18.dp))
-            }
-        }
-        if (state.databases.isEmpty()) {
-            Text(
-                "Tap + to add a database",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-            )
-        } else {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                state.databases.forEach { db ->
-                    val selected = (activeDestination as? WorkspaceDestination.Database)?.databaseId == db.id
-                    var menuOpen by remember { mutableStateOf(false) }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(MaterialTheme.shapes.small)
-                            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                            .clickable { onSelectDatabase(db.id) }
-                            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp)
-                    ) {
-                        Text(db.icon, fontSize = 15.sp)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            db.name,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Box {
-                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
-                                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(15.dp))
-                            }
-                            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                                DropdownMenuItem(
-                                    text = { Text("Rename / Style") },
-                                    onClick = { menuOpen = false; onEditDatabase(db) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Move to folder") },
-                                    onClick = { menuOpen = false; onMoveDatabase(db) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(if (db.showInCalendar) "Hide from Calendar" else "Show on Calendar") },
-                                    onClick = { menuOpen = false; onToggleDatabaseCalendar(db) }
-                                )
-                                DropdownMenuItem(
-                                    text = { Text("Delete") },
-                                    onClick = { menuOpen = false; onDeleteDatabase(db) }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(Modifier.height(8.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            Text(
-                "FOLDERS",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = FontWeight.SemiBold
-            )
-            IconButton(onClick = onNewFolder, modifier = Modifier.size(28.dp)) {
-                Icon(Icons.Default.Add, contentDescription = "Add folder", modifier = Modifier.size(18.dp))
-            }
-        }
-
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            if (state.folders.isEmpty()) {
-                Text(
-                    "No folders yet",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
-                )
-            } else {
-                val rootFolders = foldersByParent[null].orEmpty()
-                rootFolders.forEach { folder ->
-                    SidebarFolderTreeNode(
-                        folder = folder,
-                        depth = 0,
-                        selectedFolderId = state.selectedFolderId,
-                        expandedFolderIds = expandedFolderIds,
-                        foldersByParent = foldersByParent,
-                        notebooksByFolder = notebooksByFolder,
-                        databasesByFolder = databasesByFolder,
-                        onSelectDatabase = onSelectDatabase,
-                        visited = emptySet(),
-                        onToggleExpand = { id ->
-                            expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
-                        },
-                        onSelectFolder = onSelectFolder,
-                        onOpenNotebook = onOpenNotebook,
-                        onNewSubfolder = onNewSubfolder,
-                        onRenameFolder = onRenameFolder,
-                        onDeleteFolder = onDeleteFolder
-                    )
-                }
-            }
-        }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Google Drive Sync status card
-        val connected = !state.preferences.googleAccountEmail.isNullOrBlank()
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = MaterialTheme.shapes.medium,
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenSettings() }
-        ) {
-            Column(modifier = Modifier.padding(12.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(
-                        imageVector = when {
-                            state.syncState.isSyncing -> Icons.Default.CloudSync
-                            connected -> Icons.Default.CloudDone
-                            else -> Icons.Default.CloudOff
-                        },
-                        contentDescription = null,
-                        tint = when {
-                            state.syncState.isSyncing -> DriveBlue
-                            connected -> SuccessGreen
-                            else -> MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(20.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (connected) "Google Drive" else "Connect Drive",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    if (state.syncState.isSyncing) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    }
-                }
-                Spacer(Modifier.height(4.dp))
-                val syncError = state.syncState.lastError
-                Text(
-                    text = when {
-                        !connected -> "Sync folders & notes directly to Drive"
-                        state.syncState.isSyncing -> state.syncState.progressMessage.ifBlank { "Syncing…" }
-                        syncError != null -> syncError
-                        else -> "My Drive / NoteIt • ${formatRelativeTime(state.preferences.lastSyncTimestampMs)}"
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (connected && !state.syncState.isSyncing && syncError != null) {
-                        MaterialTheme.colorScheme.error
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
-                    },
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedButton(
-                    enabled = !connected || !state.syncState.isSyncing,
-                    onClick = onSyncNow,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.fillMaxWidth().height(34.dp)
-                ) {
-                    Text(
-                        if (connected) (if (state.syncState.isSyncing) "Syncing…" else "Sync Now") else "Set Up",
-                        style = MaterialTheme.typography.labelMedium
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
 private fun ShelfSectionHeader(
     title: String,
     count: Int,
@@ -1646,208 +1119,6 @@ private fun ShelfSectionHeader(
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun SidebarFolderTreeNode(
-    folder: FolderEntity,
-    depth: Int,
-    selectedFolderId: String?,
-    expandedFolderIds: Set<String>,
-    foldersByParent: Map<String?, List<FolderEntity>>,
-    notebooksByFolder: Map<String?, List<NotebookEntity>>,
-    databasesByFolder: Map<String?, List<UserDatabaseEntity>>,
-    onSelectDatabase: (String) -> Unit,
-    visited: Set<String>,
-    onToggleExpand: (String) -> Unit,
-    onSelectFolder: (String?) -> Unit,
-    onOpenNotebook: (String) -> Unit,
-    onNewSubfolder: (String) -> Unit,
-    onRenameFolder: (FolderEntity) -> Unit,
-    onDeleteFolder: (FolderEntity) -> Unit
-) {
-    if (folder.id in visited) return
-    val nextVisited = visited + folder.id
-    val childFolders = foldersByParent[folder.id].orEmpty()
-    val childNotebooks = notebooksByFolder[folder.id].orEmpty()
-    val childDatabases = databasesByFolder[folder.id].orEmpty()
-    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty() || childDatabases.isNotEmpty()
-    val isExpanded = folder.id in expandedFolderIds
-    val selected = selectedFolderId == folder.id
-    var menuOpen by remember { mutableStateOf(false) }
-    val indentDp = (depth.coerceAtMost(5) * 14).dp
-    val tint = parseHexColor(folder.colorHex)
-
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-            .clickable { onSelectFolder(folder.id) }
-            .padding(start = indentDp + 2.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
-    ) {
-        IconButton(
-            onClick = { onToggleExpand(folder.id) },
-            modifier = Modifier.size(24.dp)
-        ) {
-            Icon(
-                imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
-                contentDescription = if (isExpanded) "Collapse folder" else "Expand folder",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (hasChildren) 1f else 0.38f),
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        Icon(
-            imageVector = if (isExpanded) Icons.Default.FolderOpen else Icons.Default.Folder,
-            contentDescription = null,
-            tint = tint,
-            modifier = Modifier.size(18.dp)
-        )
-        Spacer(Modifier.width(7.dp))
-        Text(
-            folder.name,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f)
-        )
-        if (hasChildren) {
-            Text(
-                "${childFolders.size + childNotebooks.size}",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(end = 2.dp)
-            )
-        }
-        Box {
-            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
-                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(15.dp))
-            }
-            DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
-                DropdownMenuItem(
-                    text = { Text("New Subfolder") },
-                    onClick = { menuOpen = false; onNewSubfolder(folder.id) }
-                )
-                DropdownMenuItem(
-                    text = { Text("Rename / Color") },
-                    onClick = { menuOpen = false; onRenameFolder(folder) }
-                )
-                DropdownMenuItem(
-                    text = { Text("Delete") },
-                    onClick = { menuOpen = false; onDeleteFolder(folder) }
-                )
-            }
-        }
-    }
-
-    if (isExpanded) {
-        if (!hasChildren) {
-            Text(
-                "Empty",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.65f),
-                modifier = Modifier.padding(start = indentDp + 44.dp, top = 3.dp, bottom = 5.dp)
-            )
-        } else {
-            childFolders.forEach { child ->
-                SidebarFolderTreeNode(
-                    folder = child,
-                    depth = depth + 1,
-                    selectedFolderId = selectedFolderId,
-                    expandedFolderIds = expandedFolderIds,
-                    foldersByParent = foldersByParent,
-                    notebooksByFolder = notebooksByFolder,
-                    databasesByFolder = databasesByFolder,
-                    onSelectDatabase = onSelectDatabase,
-                    visited = nextVisited,
-                    onToggleExpand = onToggleExpand,
-                    onSelectFolder = onSelectFolder,
-                    onOpenNotebook = onOpenNotebook,
-                    onNewSubfolder = onNewSubfolder,
-                    onRenameFolder = onRenameFolder,
-                    onDeleteFolder = onDeleteFolder
-                )
-            }
-            childDatabases.forEach { db ->
-                Text(
-                    "${db.icon}  ${db.name}",
-                    style = MaterialTheme.typography.bodySmall,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.fillMaxWidth().clickable { onSelectDatabase(db.id) }
-                        .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
-                )
-            }
-            childNotebooks.forEach { nb ->
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.small)
-                        .clickable { onOpenNotebook(nb.id) }
-                        .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
-                ) {
-                    Icon(
-                        imageVector = if (nb.pdfFileName != null) Icons.Default.PictureAsPdf else Icons.Default.Description,
-                        contentDescription = null,
-                        tint = if (nb.pdfFileName != null) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(15.dp)
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        nb.title,
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SidebarFilterItem(
-    label: String,
-    icon: ImageVector,
-    count: Int?,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(MaterialTheme.shapes.small)
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp)
-    ) {
-        Icon(
-            icon,
-            contentDescription = null,
-            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(19.dp)
-        )
-        Spacer(Modifier.width(12.dp))
-        Text(
-            label,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
-            modifier = Modifier.weight(1f)
-        )
-        if (count != null) {
-            Text(
-                "$count",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -1884,15 +1155,7 @@ private fun FolderGridCard(
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Box(
-                    modifier = Modifier
-                        .size(44.dp)
-                        .clip(MaterialTheme.shapes.medium)
-                        .background(tint.copy(alpha = 0.14f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Folder, contentDescription = null, tint = tint, modifier = Modifier.size(26.dp))
-                }
+                LibraryFolderIcon(tint, Modifier.size(52.dp))
                 Spacer(Modifier.weight(1f))
                 if (selectionMode) {
                     Icon(
@@ -1932,7 +1195,8 @@ private fun FolderGridCard(
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun NotebookGridCard(
+private fun NotebookShelfItem(
+    grid: Boolean,
     notebook: NotebookEntity,
     isTrash: Boolean,
     selectionMode: Boolean = false,
@@ -1948,7 +1212,57 @@ private fun NotebookGridCard(
     onRestore: () -> Unit,
     onDeleteForever: () -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
+    val actions: @Composable () -> Unit = {
+        if (!selectionMode) {
+            var menuExpanded by remember { mutableStateOf(false) }
+            val button = Modifier.size(if (grid) 28.dp else 48.dp)
+            val icon = Modifier.size(if (grid) 18.dp else 24.dp)
+            if (!isTrash) {
+                IconButton(onClick = onFavorite, modifier = button) {
+                    Icon(
+                        if (notebook.isFavorite) Icons.Default.Star else Icons.Default.StarOutline,
+                        contentDescription = "Favorite",
+                        tint = if (notebook.isFavorite) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = icon
+                    )
+                }
+            }
+            Box {
+                IconButton(onClick = { menuExpanded = true }, modifier = button) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "More", modifier = icon)
+                }
+                NotebookMenu(
+                    expanded = menuExpanded,
+                    isTrash = isTrash,
+                    onDismiss = { menuExpanded = false },
+                    onRename = onRename,
+                    onMove = onMove,
+                    onDuplicate = onDuplicate,
+                    onExportPdf = onExportPdf,
+                    onTrash = onTrash,
+                    onRestore = onRestore,
+                    onDeleteForever = onDeleteForever
+                )
+            }
+        }
+    }
+    if (grid) {
+        NotebookGridCard(notebook, selectionMode, isSelected, onClick, onLongClick, actions)
+    } else {
+        NotebookListRow(notebook, selectionMode, isSelected, onClick, onLongClick, actions)
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NotebookGridCard(
+    notebook: NotebookEntity,
+    selectionMode: Boolean,
+    isSelected: Boolean,
+    onClick: () -> Unit,
+    onLongClick: () -> Unit,
+    actions: @Composable () -> Unit
+) {
     val coverColor = parseHexColor(notebook.coverColorHex)
     val coverStyle = runCatching { CoverStyle.valueOf(notebook.coverStyle) }.getOrDefault(CoverStyle.MINIMAL)
 
@@ -2098,95 +1412,7 @@ private fun NotebookGridCard(
                 )
             }
 
-            if (!selectionMode) {
-                if (!isTrash) {
-                    IconButton(onClick = onFavorite, modifier = Modifier.size(28.dp)) {
-                        Icon(
-                            if (notebook.isFavorite) Icons.Default.Star else Icons.Default.StarOutline,
-                            contentDescription = "Favorite",
-                            tint = if (notebook.isFavorite) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    }
-                }
-
-                Box {
-                    IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(28.dp)) {
-                        Icon(Icons.Default.MoreVert, contentDescription = "More", modifier = Modifier.size(18.dp))
-                    }
-                    NotebookMenu(
-                        expanded = menuExpanded,
-                        isTrash = isTrash,
-                        onDismiss = { menuExpanded = false },
-                        onRename = onRename,
-                        onMove = onMove,
-                        onDuplicate = onDuplicate,
-                        onExportPdf = onExportPdf,
-                        onTrash = onTrash,
-                        onRestore = onRestore,
-                        onDeleteForever = onDeleteForever
-                    )
-                }
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun FolderListRow(
-    folder: FolderEntity,
-    selectionMode: Boolean = false,
-    isSelected: Boolean = false,
-    onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
-    onRename: () -> Unit,
-    onMove: () -> Unit,
-    onDelete: () -> Unit
-) {
-    var menuExpanded by remember { mutableStateOf(false) }
-    val tint = parseHexColor(folder.colorHex)
-    Surface(
-        shape = MaterialTheme.shapes.medium,
-        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surface,
-        modifier = Modifier
-            .fillMaxWidth()
-            .border(
-                width = if (isSelected) 2.dp else 1.dp,
-                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                shape = MaterialTheme.shapes.medium
-            )
-            .clip(MaterialTheme.shapes.medium)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            if (selectionMode) {
-                Icon(
-                    imageVector = if (isSelected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
-                    contentDescription = null,
-                    tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-            Icon(Icons.Default.Folder, contentDescription = null, tint = tint)
-            Spacer(Modifier.width(12.dp))
-            Text(folder.name, style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f))
-            if (!selectionMode) {
-                Box {
-                    IconButton(onClick = { menuExpanded = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = null)
-                    }
-                    DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                        DropdownMenuItem(text = { Text("Rename / Color") }, onClick = { menuExpanded = false; onRename() })
-                        DropdownMenuItem(text = { Text("Move") }, onClick = { menuExpanded = false; onMove() })
-                        DropdownMenuItem(text = { Text("Delete") }, onClick = { menuExpanded = false; onDelete() })
-                    }
-                }
-            }
+            actions()
         }
     }
 }
@@ -2195,32 +1421,18 @@ private fun FolderListRow(
 @Composable
 private fun NotebookListRow(
     notebook: NotebookEntity,
-    isTrash: Boolean,
-    selectionMode: Boolean = false,
-    isSelected: Boolean = false,
+    selectionMode: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
-    onLongClick: () -> Unit = {},
-    onFavorite: () -> Unit,
-    onRename: () -> Unit,
-    onMove: () -> Unit,
-    onDuplicate: () -> Unit,
-    onExportPdf: () -> Unit,
-    onTrash: () -> Unit,
-    onRestore: () -> Unit,
-    onDeleteForever: () -> Unit
+    onLongClick: () -> Unit,
+    actions: @Composable () -> Unit
 ) {
-    var menuExpanded by remember { mutableStateOf(false) }
     val coverColor = parseHexColor(notebook.coverColorHex)
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else MaterialTheme.colorScheme.surface,
+        color = if (isSelected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f) else Color.Transparent,
         modifier = Modifier
             .fillMaxWidth()
-            .border(
-                width = if (isSelected) 2.dp else 1.dp,
-                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
-                shape = MaterialTheme.shapes.medium
-            )
             .clip(MaterialTheme.shapes.medium)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick)
     ) {
@@ -2294,34 +1506,7 @@ private fun NotebookListRow(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            if (!selectionMode) {
-                if (!isTrash) {
-                    IconButton(onClick = onFavorite) {
-                        Icon(
-                            if (notebook.isFavorite) Icons.Default.Star else Icons.Default.StarOutline,
-                            contentDescription = "Favorite",
-                            tint = if (notebook.isFavorite) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-                Box {
-                    IconButton(onClick = { menuExpanded = true }) {
-                        Icon(Icons.Default.MoreVert, contentDescription = null)
-                    }
-                    NotebookMenu(
-                        expanded = menuExpanded,
-                        isTrash = isTrash,
-                        onDismiss = { menuExpanded = false },
-                        onRename = onRename,
-                        onMove = onMove,
-                        onDuplicate = onDuplicate,
-                        onExportPdf = onExportPdf,
-                        onTrash = onTrash,
-                        onRestore = onRestore,
-                        onDeleteForever = onDeleteForever
-                    )
-                }
-            }
+            actions()
         }
     }
 }
@@ -2397,7 +1582,7 @@ private fun EmptyShelfState(
         verticalArrangement = Arrangement.Center
     ) {
         Icon(
-            Icons.Default.NoteAdd,
+            Icons.AutoMirrored.Filled.NoteAdd,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.65f),
             modifier = Modifier.size(64.dp)
@@ -2669,27 +1854,29 @@ private fun MoveToFolderDialog(
     onSelect: (String?) -> Unit
 ) {
     val visibleFolders = remember(folders, excludedFolderIds) {
-        if (excludedFolderIds.isEmpty()) folders else folders.filterNot { it.id in excludedFolderIds }
+        folderRows(folders.groupBy { it.parentFolderId }).filterNot { it.folder.id in excludedFolderIds }
     }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(dialogTitle) },
         text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(MaterialTheme.shapes.small)
-                        .background(if (currentFolderId == null) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                        .clickable { onSelect(null) }
-                        .padding(12.dp)
-                ) {
-                    Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(20.dp))
-                    Spacer(Modifier.width(12.dp))
-                    Text("Home (Root)")
+            LazyColumn {
+                item {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(MaterialTheme.shapes.small)
+                            .background(if (currentFolderId == null) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                            .clickable { onSelect(null) }
+                            .padding(12.dp)
+                    ) {
+                        Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(20.dp))
+                        Spacer(Modifier.width(12.dp))
+                        Text("Home (Root)")
+                    }
                 }
-                visibleFolders.forEach { folder ->
+                items(visibleFolders, key = { it.folder.id }) { (folder, depth) ->
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
@@ -2698,8 +1885,9 @@ private fun MoveToFolderDialog(
                             .background(if (currentFolderId == folder.id) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .clickable { onSelect(folder.id) }
                             .padding(12.dp)
+                            .padding(start = (depth.coerceAtMost(6) * 14).dp)
                     ) {
-                        Icon(Icons.Default.Folder, contentDescription = null, tint = parseHexColor(folder.colorHex), modifier = Modifier.size(20.dp))
+                        LibraryFolderIcon(parseHexColor(folder.colorHex), Modifier.size(24.dp))
                         Spacer(Modifier.width(12.dp))
                         Text(folder.name)
                     }

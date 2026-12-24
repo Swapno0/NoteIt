@@ -584,16 +584,14 @@ class DriveSyncManager(
         val remoteMeta = appDataItems.firstOrNull {
             !it.trashed && (it.itemKind == KIND_FOLDERS_INDEX || it.name == FOLDERS_INDEX_FILE)
         }
-        val remoteRecords = if (remoteMeta != null) {
-            val rawBytes = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id))
-            PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(rawBytes.toString(Charsets.UTF_8)).folders
-        } else {
-            emptyList()
+        val remote = remoteMeta?.let {
+            val bytes = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, it.id))
+            PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(bytes.toString(Charsets.UTF_8))
         }
 
         // Re-read fresh local folders AFTER the network download so concurrent local deletions are never overwritten.
         val freshLocalFolders = repository.getAllFoldersIncludingDeleted()
-        val merged = mergeFolderSyncRecords(freshLocalFolders, remoteRecords)
+        val merged = mergeFolderSyncRecords(freshLocalFolders, remote?.folders.orEmpty())
         if (merged.isEmpty()) return 0
 
         val now = System.currentTimeMillis()
@@ -634,7 +632,8 @@ class DriveSyncManager(
             }
         }
 
-        val payload = FoldersIndexPayload(updatedAt = now, folders = merged.values.toList())
+        val orders = prefsRepo.library.mergeOrders(remote?.orders.orEmpty())
+        val payload = FoldersIndexPayload(updatedAt = now, folders = merged.values.toList(), orders = orders)
         val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
         val uploadSucceeded = runCatching {
             apiClient.uploadAppDataFile(

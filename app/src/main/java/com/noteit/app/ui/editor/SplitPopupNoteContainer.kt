@@ -460,7 +460,7 @@ fun SecondaryNotePane(
 
     val alignmentPage = pages.getOrNull(pageIndex)
     var pagePress by remember(notebookId, alignmentPage?.id, pageRead) { mutableStateOf<PagePress?>(null) }
-    val pickImage = rememberPageImagePicker(repo, alignmentPage, pageRead == PageRead.READY) { image ->
+    val pageImages = rememberPageImageActions(repo, alignmentPage, pageRead == PageRead.READY) { image ->
         applyPageAction(currentContent.copy(images = currentContent.images + image), SelectionSet(imageIds = setOf(image.id)))
     }
     val alignment = remember(notebookId, alignmentPage?.id, pageRead, toolConfig.toolType) {
@@ -700,7 +700,7 @@ fun SecondaryNotePane(
                             .clip(MaterialTheme.shapes.small)
                             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
                             .clickable {
-                                if (t == ToolType.IMAGE) pickImage(null)
+                                if (t == ToolType.IMAGE) pageImages.pick(null)
                                 else selectSecondaryTool(t)
                             },
                         contentAlignment = Alignment.Center
@@ -1194,7 +1194,7 @@ fun SecondaryNotePane(
                         container, press, alignmentPage, currentContent, activeSelection,
                         onDismiss = { pagePress = null },
                         onText = { x, y, box -> textEditRequest = Triple(x, y, box) },
-                        onImage = pickImage,
+                        images = pageImages,
                         onChange = ::applyPageAction
                     )
                 }

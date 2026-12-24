@@ -8,8 +8,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -90,7 +88,6 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -110,6 +107,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
 import com.noteit.app.ink.PagePress
@@ -152,7 +150,7 @@ fun EditorScreen(
     val tabsState by container.tabsManager.state.collectAsState()
     val cachedPageVersion by key(viewModel) { viewModel.cachedPageVersion.collectAsState() }
     val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
-    val preferences by key(viewModel) { viewModel.preferences.collectAsState() }
+    val preferences by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
     val context = LocalContext.current
@@ -199,7 +197,6 @@ fun EditorScreen(
     // Split resize & Region Capture cross-pane drag state
     val density = LocalDensity.current
     var splitRatio by remember { mutableFloatStateOf(0.54f) }
-    var isDraggingSplit by remember { mutableStateOf(false) }
     var primaryCapturedRegion by remember(viewModel) { mutableStateOf<CapturedRegion?>(null) }
     var primaryClearCaptureToken by remember(viewModel) { mutableIntStateOf(0) }
     var secondaryClearCaptureToken by remember { mutableIntStateOf(0) }
@@ -258,7 +255,7 @@ fun EditorScreen(
 
     val currentPage = state.pages.getOrNull(state.currentPageIndex)
     var pagePress by remember(viewModel, currentPage?.id, state.pageRead) { mutableStateOf<PagePress?>(null) }
-    val pickImage = rememberPageImagePicker(container.noteRepository, currentPage,
+    val pageImages = rememberPageImageActions(container.noteRepository, currentPage,
         state.pageRead == PageRead.READY, viewModel::insertImage)
     val currentTemplate = currentPage?.let {
         runCatching { PaperTemplate.valueOf(it.template) }.getOrDefault(PaperTemplate.RULED)
@@ -462,7 +459,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { pickImage(null) },
+                        onPickImage = { pageImages.pick(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )
@@ -490,7 +487,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { pickImage(null) },
+                        onPickImage = { pageImages.pick(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )
@@ -583,7 +580,7 @@ fun EditorScreen(
                                     container, press, currentPage, state.currentContent, state.activeSelection,
                                     onDismiss = { pagePress = null },
                                     onText = { x, y, box -> textEditRequest = TextEditRequest(x, y, box) },
-                                    onImage = pickImage,
+                                    images = pageImages,
                                     onChange = viewModel::applyPageAction
                                 )
                             }
@@ -645,7 +642,7 @@ fun EditorScreen(
                                     savedColors = preferences.savedInkColors,
                                     onSelectColor = viewModel::setInkColor,
                                     onSelectThickness = viewModel::setToolWidth,
-                                    onPickImage = { pickImage(null) },
+                                    onPickImage = { pageImages.pick(null) },
                                     hasClipboard = state.hasClipboard,
                                     onPasteClipboard = viewModel::pasteClipboard,
                                     onDragDelta = { dx, dy ->
@@ -972,45 +969,16 @@ fun EditorScreen(
 
                     val secId = state.secondaryNotebookId
                     if (secId != null && state.isSecondarySplitMode) {
-                        Row(modifier = Modifier.fillMaxSize()) {
+                        val order = if (preferences.splitSidesSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
+                        Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = order) {
                             key(viewModel) { primaryContent(Modifier.weight(splitRatio).fillMaxHeight()) }
-                            // Resizable split divider (drag horizontally, double-tap to reset to 50/50)
-                            Box(
-                                modifier = Modifier
-                                    .width(16.dp)
-                                    .fillMaxHeight()
-                                    .background(
-                                        if (isDraggingSplit) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
-                                        else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f)
-                                    )
-                                    .pointerInput(Unit) {
-                                        detectTapGestures(onDoubleTap = { splitRatio = 0.5f })
-                                    }
-                                    .pointerInput(workspaceWidthPx) {
-                                        detectHorizontalDragGestures(
-                                            onDragStart = { isDraggingSplit = true },
-                                            onDragEnd = { isDraggingSplit = false },
-                                            onDragCancel = { isDraggingSplit = false },
-                                            onHorizontalDrag = { change, dragAmount ->
-                                                change.consume()
-                                                val totalW = workspaceWidthPx.coerceAtLeast(1f)
-                                                splitRatio = (splitRatio + dragAmount / totalW).coerceIn(0.25f, 0.75f)
-                                            }
-                                        )
-                                    },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(4.dp)
-                                        .height(48.dp)
-                                        .clip(CircleShape)
-                                        .background(
-                                            if (isDraggingSplit) MaterialTheme.colorScheme.primary
-                                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
-                                        )
-                                )
-                            }
+                            SplitDivider(
+                                order = order,
+                                workspaceWidthPx = workspaceWidthPx,
+                                onSwap = { uiScope.launch { container.preferencesRepository.swapSplitSides() } },
+                                onReset = { splitRatio = 0.5f },
+                                onResize = { delta -> splitRatio = (splitRatio + delta).coerceIn(0.25f, 0.75f) }
+                            )
                             SecondaryNotePane(
                                 container = container,
                                 notebookId = secId,
@@ -1172,7 +1140,7 @@ fun EditorScreen(
                         savedColors = preferences.savedInkColors,
                         onSelectColor = viewModel::setInkColor,
                         onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { pickImage(null) },
+                        onPickImage = { pageImages.pick(null) },
                         hasClipboard = state.hasClipboard,
                         onPasteClipboard = viewModel::pasteClipboard
                     )

@@ -8,7 +8,6 @@ import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.PenPresetEntity
-import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.InkStrokeBridge
@@ -166,9 +165,6 @@ class EditorViewModel(
 
     val allNotebooks: StateFlow<List<NotebookEntity>> = repo.observeNotebooks()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val preferences: StateFlow<UserPreferences> = prefsRepo.preferencesFlow
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), UserPreferences())
 
     val imageDir: File get() = repo.imageDir
 
