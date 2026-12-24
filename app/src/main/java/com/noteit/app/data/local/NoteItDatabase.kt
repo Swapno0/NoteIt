@@ -33,7 +33,7 @@ import kotlin.math.sin
         DatabaseRowEntity::class,
         CalendarEventEntity::class
     ],
-    version = 5,
+    version = 6,
     exportSchema = false
 )
 abstract class NoteItDatabase : RoomDatabase() {
@@ -141,13 +141,21 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE user_databases ADD COLUMN folderId TEXT")
+                db.execSQL("ALTER TABLE pages ADD COLUMN bookmarkLabel TEXT")
+                db.execSQL("ALTER TABLE pages ADD COLUMN bookmarkColorHex TEXT")
+            }
+        }
+
         fun getInstance(context: Context): NoteItDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NoteItDatabase::class.java,
                     "noteit.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .build()
                     .also { INSTANCE = it }
             }

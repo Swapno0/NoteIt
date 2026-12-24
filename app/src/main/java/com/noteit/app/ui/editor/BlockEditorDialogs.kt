@@ -67,6 +67,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.model.BlockType
+import com.noteit.app.model.BlockCommand
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.ColumnItem
 import com.noteit.app.model.NotionColor
@@ -87,7 +88,7 @@ private data class BlockInsertOption(
 @Composable
 fun InsertBlockAndTemplateDialog(
     onDismiss: () -> Unit,
-    onInsertBlock: (type: BlockType, color: NotionColor, columnCount: Int) -> Unit,
+    onInsertBlock: (type: BlockType, color: NotionColor, columnCount: Int, prefix: String?) -> Unit,
     onApplyTemplateToCurrentPage: (NotionPageTemplate) -> Unit,
     onNewPageFromTemplate: (NotionPageTemplate) -> Unit
 ) {
@@ -159,8 +160,20 @@ fun InsertBlockAndTemplateDialog(
                 Spacer(Modifier.height(14.dp))
 
                 if (selectedTab == 0) {
+                    var shortcut by remember { mutableStateOf("") }
+                    BlockShortcutField(
+                        value = shortcut,
+                        onValueChange = { shortcut = it.take(32) },
+                        label = { Text("Type / for commands or # and a space") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { command ->
+                        onInsertBlock(command.type, selectedColor, command.columns, command.prefix)
+                        onDismiss()
+                    }
+                    Spacer(Modifier.height(10.dp))
                     Text(
-                        "Choose background color:",
+                        "Choose background color",
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -193,7 +206,7 @@ fun InsertBlockAndTemplateDialog(
                                         modifier = Modifier
                                             .weight(1f)
                                             .clickable {
-                                                onInsertBlock(opt.type, selectedColor, opt.columnCount)
+                                                onInsertBlock(opt.type, selectedColor, opt.columnCount, null)
                                                 onDismiss()
                                             }
                                     ) {
@@ -311,6 +324,10 @@ fun BlockEditorDialog(
     onDuplicate: (String) -> Unit,
     onDelete: (String) -> Unit
 ) {
+    var type by remember(block.id) { mutableStateOf(block.blockType) }
+    val applyCommand: (BlockCommand) -> Unit = { command ->
+        if (command.prefix == null) type = command.type
+    }
     var title by remember(block.id) { mutableStateOf(block.title) }
     var body by remember(block.id) { mutableStateOf(block.body) }
     var icon by remember(block.id) { mutableStateOf(block.icon) }
@@ -325,7 +342,7 @@ fun BlockEditorDialog(
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("Edit ${block.blockType.displayName}", modifier = Modifier.weight(1f))
+                Text("Edit ${type.displayName}", modifier = Modifier.weight(1f))
                 IconButton(onClick = { onDuplicate(block.id); onDismiss() }, modifier = Modifier.size(30.dp)) {
                     Icon(Icons.Default.ContentCopy, contentDescription = "Duplicate", modifier = Modifier.size(18.dp))
                 }
@@ -349,7 +366,11 @@ fun BlockEditorDialog(
                 Text("Background Color", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 NotionColorSwatchRow(selected = color, onSelect = { color = it })
 
-                when (block.blockType) {
+                Text(
+                    "Start a field with / for commands. Use # for headings, - for bullets or [] for tasks, followed by a space. Use **bold**, *italic* or ~~strike~~.",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                when (type) {
                     BlockType.CALLOUT, BlockType.HEADER_1, BlockType.HEADER_2, BlockType.HEADER_3 -> {
                         Text("Icon", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -366,17 +387,21 @@ fun BlockEditorDialog(
                                 )
                             }
                         }
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = title,
                             onValueChange = { title = it },
                             label = { Text("Title") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = body,
                             onValueChange = { body = it },
-                            label = { Text(if (block.blockType == BlockType.CALLOUT) "Message" else "Subtitle (optional)") },
+                            label = { Text(if (type == BlockType.CALLOUT) "Message" else "Subtitle (optional)") },
                             minLines = 2,
                             maxLines = 5,
                             modifier = Modifier.fillMaxWidth()
@@ -384,7 +409,9 @@ fun BlockEditorDialog(
                     }
 
                     BlockType.QUOTE -> {
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = body,
                             onValueChange = { body = it },
                             label = { Text("Quote text") },
@@ -392,7 +419,9 @@ fun BlockEditorDialog(
                             maxLines = 6,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = title,
                             onValueChange = { title = it },
                             label = { Text("Attribution (e.g. — Author)") },
@@ -448,7 +477,9 @@ fun BlockEditorDialog(
                                             }
                                         }
                                     }
-                                    OutlinedTextField(
+                                    BlockShortcutField(
+                                        editing = type,
+                                        onCommand = applyCommand,
                                         value = tab.title,
                                         onValueChange = { v ->
                                             tabs = tabs.mapIndexed { i, t -> if (i == idx) t.copy(title = v) else t }
@@ -457,7 +488,9 @@ fun BlockEditorDialog(
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
-                                    OutlinedTextField(
+                                    BlockShortcutField(
+                                        editing = type,
+                                        onCommand = applyCommand,
                                         value = tab.body,
                                         onValueChange = { v ->
                                             tabs = tabs.mapIndexed { i, t -> if (i == idx) t.copy(body = v) else t }
@@ -522,7 +555,9 @@ fun BlockEditorDialog(
                                             }
                                         }
                                     )
-                                    OutlinedTextField(
+                                    BlockShortcutField(
+                                        editing = type,
+                                        onCommand = applyCommand,
                                         value = col.header,
                                         onValueChange = { v ->
                                             columns = columns.mapIndexed { i, c -> if (i == idx) c.copy(header = v) else c }
@@ -531,7 +566,9 @@ fun BlockEditorDialog(
                                         singleLine = true,
                                         modifier = Modifier.fillMaxWidth()
                                     )
-                                    OutlinedTextField(
+                                    BlockShortcutField(
+                                        editing = type,
+                                        onCommand = applyCommand,
                                         value = col.body,
                                         onValueChange = { v ->
                                             columns = columns.mapIndexed { i, c -> if (i == idx) c.copy(body = v) else c }
@@ -547,14 +584,18 @@ fun BlockEditorDialog(
                     }
 
                     BlockType.TOGGLE -> {
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = title,
                             onValueChange = { title = it },
                             label = { Text("Toggle Header") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = body,
                             onValueChange = { body = it },
                             label = { Text("Hidden Content") },
@@ -569,14 +610,18 @@ fun BlockEditorDialog(
                     }
 
                     BlockType.COLOR_SECTION -> {
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = title,
                             onValueChange = { title = it },
                             label = { Text("Label (optional)") },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth()
                         )
-                        OutlinedTextField(
+                        BlockShortcutField(
+                            editing = type,
+                            onCommand = applyCommand,
                             value = body,
                             onValueChange = { body = it },
                             label = { Text("Text (optional)") },
@@ -592,6 +637,9 @@ fun BlockEditorDialog(
             Button(onClick = {
                 onSave(
                     block.copy(
+                        blockType = type,
+                        height = if (type == block.blockType) block.height else
+                            maxOf(block.height, NotionTemplates.createSingleBlock(type).height),
                         title = title,
                         body = body,
                         icon = icon,
@@ -613,7 +661,7 @@ fun BlockEditorDialog(
     if (confirmDeleteBlock) {
         ConfirmDeleteDialog(
             title = "Delete Block?",
-            message = "Delete this ${block.blockType.displayName} block?",
+            message = "Delete this ${type.displayName} block?",
             onConfirm = {
                 confirmDeleteBlock = false
                 onDelete(block.id)

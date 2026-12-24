@@ -48,7 +48,8 @@ object NotionTemplates {
         color: NotionColor = NotionColor.BLUE,
         x: Float = 80f,
         y: Float = 140f,
-        columnCount: Int = 2
+        columnCount: Int = 2,
+        prefix: String? = null
     ): CanvasBlock {
         val id = UUID.randomUUID().toString()
         return when (type) {
@@ -172,8 +173,8 @@ object NotionTemplates {
                 y = y,
                 width = 1040f,
                 height = 320f,
-                title = "NOTES AREA",
-                body = "",
+                title = if (prefix == null) "NOTES AREA" else "",
+                body = prefix.orEmpty(),
                 color = color
             )
         }

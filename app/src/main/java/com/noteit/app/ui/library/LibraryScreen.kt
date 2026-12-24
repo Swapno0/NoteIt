@@ -138,6 +138,8 @@ import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.ui.databases.CreateDatabaseDialog
 import com.noteit.app.model.CoverColorPalette
+import com.noteit.app.model.InkColorPalette
+import com.noteit.app.ui.editor.InkPalettePicker
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PaperColorPalette
@@ -179,6 +181,9 @@ fun LibraryScreen(
     val snackbarHostState = remember { SnackbarHostState() }
 
     var activeDestination by remember { mutableStateOf<WorkspaceDestination>(WorkspaceDestination.Notes) }
+    var newDatabaseFolderId by remember { mutableStateOf<String?>(null) }
+    var moveDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
+    var showCreateMenu by remember { mutableStateOf(false) }
     var showNewDatabaseDialog by remember { mutableStateOf(false) }
     var editDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
 
@@ -217,6 +222,10 @@ fun LibraryScreen(
 
     fun toggleFolderSelection(id: String) {
         selectedFolderIds = if (id in selectedFolderIds) selectedFolderIds - id else selectedFolderIds + id
+    }
+
+    BackHandler(enabled = activeDestination is WorkspaceDestination.Database && drawerState.isClosed) {
+        activeDestination = WorkspaceDestination.Notes
     }
 
     BackHandler(enabled = selectionMode) {
@@ -296,9 +305,11 @@ fun LibraryScreen(
                     if (!isWideScreen) scope.launch { drawerState.close() }
                 },
                 onNewDatabase = {
+                    newDatabaseFolderId = state.selectedFolderId
                     showNewDatabaseDialog = true
                 },
                 onEditDatabase = { editDatabaseTarget = it },
+                onMoveDatabase = { moveDatabaseTarget = it },
                 onToggleDatabaseCalendar = { viewModel.toggleDatabaseShowInCalendar(it.id, it.showInCalendar) },
                 onDeleteDatabase = { target ->
                     confirmDeleteDatabase = target
@@ -350,12 +361,33 @@ fun LibraryScreen(
                 snackbarHost = { SnackbarHost(snackbarHostState) },
                 floatingActionButton = {
                     if (state.filter != LibraryFilter.TRASH && !selectionMode) {
-                        FloatingActionButton(
-                            onClick = { showNewNotebookDialog = true },
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
-                        ) {
-                            Icon(Icons.Default.Add, contentDescription = "New Notebook")
+                        Box {
+                            FloatingActionButton(
+                                onClick = {
+                                    if (state.filter == LibraryFilter.HOME) showCreateMenu = true
+                                    else showNewNotebookDialog = true
+                                },
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = "Create")
+                            }
+                            DropdownMenu(expanded = showCreateMenu, onDismissRequest = { showCreateMenu = false }) {
+                                DropdownMenuItem(text = { Text("New folder") }, onClick = {
+                                    showCreateMenu = false
+                                    newFolderParentId = state.selectedFolderId
+                                    showNewFolderDialog = true
+                                })
+                                DropdownMenuItem(text = { Text("New notebook") }, onClick = {
+                                    showCreateMenu = false
+                                    showNewNotebookDialog = true
+                                })
+                                DropdownMenuItem(text = { Text("New database") }, onClick = {
+                                    showCreateMenu = false
+                                    newDatabaseFolderId = state.selectedFolderId
+                                    showNewDatabaseDialog = true
+                                })
+                            }
                         }
                     }
                 },
@@ -630,7 +662,7 @@ fun LibraryScreen(
                                 OutlinedTextField(
                                     value = state.searchQuery,
                                     onValueChange = { viewModel.setSearchQuery(it) },
-                                    placeholder = { Text("Search notebooks & PDFs…") },
+                                    placeholder = { Text("Search notes, PDFs and databases…") },
                                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                                     singleLine = true,
                                     shape = MaterialTheme.shapes.medium,
@@ -744,8 +776,18 @@ fun LibraryScreen(
                         }
                     }
 
+                    val databaseItem: @Composable (UserDatabaseEntity) -> Unit = { database ->
+                        DatabaseShelfItem(
+                            database = database,
+                            onOpen = { activeDestination = WorkspaceDestination.Database(database.id) },
+                            onEdit = { editDatabaseTarget = database },
+                            onMove = { moveDatabaseTarget = database },
+                            onDelete = { confirmDeleteDatabase = database }
+                        )
+                    }
+
                     // Main shelf area
-                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty()) {
+                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty() && state.childDatabases.isEmpty()) {
                         EmptyShelfState(
                             filter = state.filter,
                             hasSearch = state.searchQuery.isNotBlank(),
@@ -819,6 +861,18 @@ fun LibraryScreen(
                                 )
                                 }
                             }
+                            if (state.childDatabases.isNotEmpty() && !selectionMode) {
+                                item(key = "hdr-databases", span = { GridItemSpan(maxLineSpan) }) {
+                                    ShelfSectionHeader(
+                                        title = "Databases",
+                                        count = state.childDatabases.size,
+                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()
+                                    )
+                                }
+                                items(state.childDatabases, key = { "database-${it.id}" }) { database ->
+                                    databaseItem(database)
+                                }
+                            }
                         }
                     } else {
                         LazyColumn(
@@ -884,6 +938,18 @@ fun LibraryScreen(
                                     onDeleteForever = { confirmDeleteForeverNotebook = nb }
                                 )
                             }
+                            if (state.childDatabases.isNotEmpty() && !selectionMode) {
+                                item(key = "hdr-databases") {
+                                    ShelfSectionHeader(
+                                        title = "Databases",
+                                        count = state.childDatabases.size,
+                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()
+                                    )
+                                }
+                                items(state.childDatabases, key = { "database-${it.id}" }) { database ->
+                                    databaseItem(database)
+                                }
+                            }
                         }
                     }
                 }
@@ -943,7 +1009,7 @@ fun LibraryScreen(
             onDismiss = { showNewDatabaseDialog = false },
             onConfirm = { name, icon, colorHex, template ->
                 showNewDatabaseDialog = false
-                viewModel.createDatabase(name, icon, colorHex, template) { dbId ->
+                viewModel.createDatabase(name, icon, colorHex, template, newDatabaseFolderId) { dbId ->
                     activeDestination = WorkspaceDestination.Database(dbId)
                     if (drawerState.isOpen) scope.launch { drawerState.close() }
                 }
@@ -981,7 +1047,9 @@ fun LibraryScreen(
     }
 
     if (showNewFolderDialog) {
-        FolderEditorDialog(
+        AppearanceDialog(
+            savedColors = state.preferences.savedInkColors,
+            onSetSaved = viewModel::setSavedColor,
             dialogTitle = if (newFolderParentId != null) "New Subfolder" else "New Folder",
             initialName = "",
             initialColor = "#4F46E5",
@@ -999,25 +1067,44 @@ fun LibraryScreen(
     }
 
     renameFolderTarget?.let { target ->
-        RenameDialog(
-            title = "Rename Folder",
-            initial = target.name,
+        AppearanceDialog(
+            savedColors = state.preferences.savedInkColors,
+            onSetSaved = viewModel::setSavedColor,
+            dialogTitle = "Edit Folder",
+            initialName = target.name,
+            initialColor = target.colorHex,
             onDismiss = { renameFolderTarget = null },
-            onConfirm = { newName ->
-                viewModel.renameFolder(target.id, newName)
+            onConfirm = { newName, color ->
+                viewModel.updateFolderAppearance(target.id, newName, color)
                 renameFolderTarget = null
             }
         )
     }
 
     renameNotebookTarget?.let { target ->
-        RenameDialog(
-            title = "Rename Notebook",
-            initial = target.title,
+        AppearanceDialog(
+            savedColors = state.preferences.savedInkColors,
+            onSetSaved = viewModel::setSavedColor,
+            dialogTitle = "Edit Notebook",
+            initialName = target.title,
+            initialColor = target.coverColorHex,
             onDismiss = { renameNotebookTarget = null },
-            onConfirm = { newName ->
-                viewModel.renameNotebook(target.id, newName)
+            onConfirm = { newName, color ->
+                viewModel.updateNotebookAppearance(target.id, newName, color)
                 renameNotebookTarget = null
+            }
+        )
+    }
+
+    moveDatabaseTarget?.let { target ->
+        MoveToFolderDialog(
+            dialogTitle = "Move Database",
+            folders = state.folders,
+            currentFolderId = target.folderId,
+            onDismiss = { moveDatabaseTarget = null },
+            onSelect = { folderId ->
+                viewModel.moveDatabase(target.id, folderId)
+                moveDatabaseTarget = null
             }
         )
     }
@@ -1078,7 +1165,7 @@ fun LibraryScreen(
             if (nbCount > 0) append("$nbCount notebook(s) will be moved to Trash.")
             if (nbCount > 0 && folderCount > 0) append("\n")
             if (folderCount > 0) {
-                append("$folderCount folder(s) will be removed (any unselected notes inside them will safely move to Home).")
+                append("$folderCount folder(s) will be removed (unselected notes, databases and subfolders inside them will safely move to Home).")
             }
         }
         ConfirmDeleteDialog(
@@ -1150,7 +1237,7 @@ fun LibraryScreen(
     confirmDeleteFolder?.let { folder ->
         ConfirmDeleteDialog(
             title = "Remove Folder?",
-            message = "Remove folder \"${folder.name}\"? Any notes inside it will safely move to Home.",
+            message = "Remove folder \"${folder.name}\"? Any notes, databases and subfolders inside it will safely move to Home.",
             confirmLabel = "Remove",
             onConfirm = {
                 viewModel.deleteFolder(folder.id)
@@ -1186,6 +1273,7 @@ private fun LibrarySidebar(
     onSelectDatabase: (String) -> Unit,
     onNewDatabase: () -> Unit,
     onEditDatabase: (UserDatabaseEntity) -> Unit,
+    onMoveDatabase: (UserDatabaseEntity) -> Unit,
     onToggleDatabaseCalendar: (UserDatabaseEntity) -> Unit,
     onDeleteDatabase: (UserDatabaseEntity) -> Unit,
     onSelectFolder: (String?) -> Unit,
@@ -1209,6 +1297,7 @@ private fun LibrarySidebar(
         state.folders.groupBy { it.parentFolderId }
             .mapValues { (_, list) -> list.sortedBy { it.name.lowercase() } }
     }
+    val databasesByFolder = remember(state.databases) { state.databases.groupBy { it.folderId } }
     val notebooksByFolder = remember(state.allNotebooks) {
         state.allNotebooks
             .filterNot { it.isHiddenFromHome() }
@@ -1367,6 +1456,10 @@ private fun LibrarySidebar(
                                     onClick = { menuOpen = false; onEditDatabase(db) }
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Move to folder") },
+                                    onClick = { menuOpen = false; onMoveDatabase(db) }
+                                )
+                                DropdownMenuItem(
                                     text = { Text(if (db.showInCalendar) "Hide from Calendar" else "Show on Calendar") },
                                     onClick = { menuOpen = false; onToggleDatabaseCalendar(db) }
                                 )
@@ -1424,6 +1517,8 @@ private fun LibrarySidebar(
                         expandedFolderIds = expandedFolderIds,
                         foldersByParent = foldersByParent,
                         notebooksByFolder = notebooksByFolder,
+                        databasesByFolder = databasesByFolder,
+                        onSelectDatabase = onSelectDatabase,
                         visited = emptySet(),
                         onToggleExpand = { id ->
                             expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
@@ -1554,6 +1649,8 @@ private fun SidebarFolderTreeNode(
     expandedFolderIds: Set<String>,
     foldersByParent: Map<String?, List<FolderEntity>>,
     notebooksByFolder: Map<String?, List<NotebookEntity>>,
+    databasesByFolder: Map<String?, List<UserDatabaseEntity>>,
+    onSelectDatabase: (String) -> Unit,
     visited: Set<String>,
     onToggleExpand: (String) -> Unit,
     onSelectFolder: (String?) -> Unit,
@@ -1566,7 +1663,8 @@ private fun SidebarFolderTreeNode(
     val nextVisited = visited + folder.id
     val childFolders = foldersByParent[folder.id].orEmpty()
     val childNotebooks = notebooksByFolder[folder.id].orEmpty()
-    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty()
+    val childDatabases = databasesByFolder[folder.id].orEmpty()
+    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty() || childDatabases.isNotEmpty()
     val isExpanded = folder.id in expandedFolderIds
     val selected = selectedFolderId == folder.id
     var menuOpen by remember { mutableStateOf(false) }
@@ -1626,7 +1724,7 @@ private fun SidebarFolderTreeNode(
                     onClick = { menuOpen = false; onNewSubfolder(folder.id) }
                 )
                 DropdownMenuItem(
-                    text = { Text("Rename") },
+                    text = { Text("Rename / Color") },
                     onClick = { menuOpen = false; onRenameFolder(folder) }
                 )
                 DropdownMenuItem(
@@ -1654,6 +1752,8 @@ private fun SidebarFolderTreeNode(
                     expandedFolderIds = expandedFolderIds,
                     foldersByParent = foldersByParent,
                     notebooksByFolder = notebooksByFolder,
+                    databasesByFolder = databasesByFolder,
+                    onSelectDatabase = onSelectDatabase,
                     visited = nextVisited,
                     onToggleExpand = onToggleExpand,
                     onSelectFolder = onSelectFolder,
@@ -1661,6 +1761,16 @@ private fun SidebarFolderTreeNode(
                     onNewSubfolder = onNewSubfolder,
                     onRenameFolder = onRenameFolder,
                     onDeleteFolder = onDeleteFolder
+                )
+            }
+            childDatabases.forEach { db ->
+                Text(
+                    "${db.icon}  ${db.name}",
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.fillMaxWidth().clickable { onSelectDatabase(db.id) }
+                        .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
                 )
             }
             childNotebooks.forEach { nb ->
@@ -1787,7 +1897,7 @@ private fun FolderGridCard(
                             Icon(Icons.Default.MoreVert, contentDescription = "Options", modifier = Modifier.size(18.dp))
                         }
                         DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                            DropdownMenuItem(text = { Text("Rename") }, onClick = { menuExpanded = false; onRename() })
+                            DropdownMenuItem(text = { Text("Rename / Color") }, onClick = { menuExpanded = false; onRename() })
                             DropdownMenuItem(text = { Text("Move") }, onClick = { menuExpanded = false; onMove() })
                             DropdownMenuItem(text = { Text("Delete") }, onClick = { menuExpanded = false; onDelete() })
                         }
@@ -2061,7 +2171,7 @@ private fun FolderListRow(
                         Icon(Icons.Default.MoreVert, contentDescription = null)
                     }
                     DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
-                        DropdownMenuItem(text = { Text("Rename") }, onClick = { menuExpanded = false; onRename() })
+                        DropdownMenuItem(text = { Text("Rename / Color") }, onClick = { menuExpanded = false; onRename() })
                         DropdownMenuItem(text = { Text("Move") }, onClick = { menuExpanded = false; onMove() })
                         DropdownMenuItem(text = { Text("Delete") }, onClick = { menuExpanded = false; onDelete() })
                     }
@@ -2233,7 +2343,7 @@ private fun NotebookMenu(
             )
         } else {
             DropdownMenuItem(
-                text = { Text("Rename") },
+                text = { Text("Rename / Color") },
                 leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null) },
                 onClick = { onDismiss(); onRename() }
             )
@@ -2464,9 +2574,11 @@ private fun NewNotebookDialog(
 }
 
 @Composable
-private fun FolderEditorDialog(
+private fun AppearanceDialog(
     dialogTitle: String,
     initialName: String,
+    savedColors: List<Long>,
+    onSetSaved: (Long, Boolean) -> Unit,
     initialColor: String,
     onDismiss: () -> Unit,
     onConfirm: (String, String) -> Unit
@@ -2474,6 +2586,18 @@ private fun FolderEditorDialog(
     var name by remember { mutableStateOf(initialName) }
     var colorHex by remember { mutableStateOf(initialColor) }
 
+    var showSpectrum by remember { mutableStateOf(false) }
+    if (showSpectrum) {
+        InkPalettePicker(
+            title = "Cover color",
+            allowPageSampling = false,
+            initialColor = InkColorPalette.parseHex(colorHex) ?: 0xFF4F46E5,
+            savedColors = savedColors,
+            onSetSaved = onSetSaved,
+            onApply = { colorHex = "#" + InkColorPalette.hex(it) },
+            onDismiss = { showSpectrum = false }
+        )
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(dialogTitle) },
@@ -2482,10 +2606,15 @@ private fun FolderEditorDialog(
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
-                    label = { Text("Folder name") },
+                    label = { Text("Name") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
+                OutlinedButton(onClick = { showSpectrum = true }, modifier = Modifier.fillMaxWidth()) {
+                    Box(Modifier.size(22.dp).clip(CircleShape).background(parseHexColor(colorHex)))
+                    Spacer(Modifier.width(10.dp))
+                    Text("Color spectrum  $colorHex")
+                }
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.horizontalScroll(rememberScrollState())
@@ -2513,34 +2642,6 @@ private fun FolderEditorDialog(
                 enabled = name.isNotBlank(),
                 onClick = { onConfirm(name.trim(), colorHex) }
             ) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-private fun RenameDialog(
-    title: String,
-    initial: String,
-    onDismiss: () -> Unit,
-    onConfirm: (String) -> Unit
-) {
-    var text by remember { mutableStateOf(initial) }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(title) },
-        text = {
-            OutlinedTextField(
-                value = text,
-                onValueChange = { text = it },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth()
-            )
-        },
-        confirmButton = {
-            Button(enabled = text.isNotBlank(), onClick = { onConfirm(text.trim()) }) { Text("Save") }
         },
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
@@ -2598,4 +2699,39 @@ private fun MoveToFolderDialog(
         confirmButton = {},
         dismissButton = { TextButton(onClick = onDismiss) { Text("Close") } }
     )
+}
+
+
+@Composable
+private fun DatabaseShelfItem(
+    database: UserDatabaseEntity,
+    onOpen: () -> Unit,
+    onEdit: () -> Unit,
+    onMove: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    val color = parseHexColor(database.colorHex)
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = color.copy(alpha = 0.10f),
+        modifier = Modifier.fillMaxWidth().clip(MaterialTheme.shapes.large).clickable(onClick = onOpen)
+    ) {
+        Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(database.icon, fontSize = 20.sp)
+            Spacer(Modifier.width(10.dp))
+            Text(database.name, style = MaterialTheme.typography.titleSmall, maxLines = 2,
+                overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            Box {
+                IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(32.dp)) {
+                    Icon(Icons.Default.MoreVert, contentDescription = "Database options")
+                }
+                DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                    DropdownMenuItem(text = { Text("Rename / Style") }, onClick = { menuOpen = false; onEdit() })
+                    DropdownMenuItem(text = { Text("Move to folder") }, onClick = { menuOpen = false; onMove() })
+                    DropdownMenuItem(text = { Text("Delete") }, onClick = { menuOpen = false; onDelete() })
+                }
+            }
+        }
+    }
 }

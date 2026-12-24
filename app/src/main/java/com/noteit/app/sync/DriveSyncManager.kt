@@ -549,14 +549,15 @@ class DriveSyncManager(
                 localDirty && remoteChanged -> {
                     val remoteBundle = fetchNotebookBundle(token, remote.id)
                     val localPageSnapshots = pages.map {
-                        LocalPageSnapshot(it.pageIndex, it.template, it.paperColorHex, it.contentJson)
+                        LocalPageSnapshot(it.pageIndex, it.template, it.paperColorHex, it.contentJson, it.bookmarkLabel, it.bookmarkColorHex)
                     }
                     when {
                         remoteBundle == null -> {
                             uploadNotebookCompressedToAppData(token, nb, pages, remote.id, remoteSourcePdfsByNoteId[nb.id]?.id, remoteSourcePdfsByName)
                             uploadedNotebookIds.add(nb.id)
                         }
-                        DriveSyncPlanner.hasIdenticalNotebookContent(nb.title, localPageSnapshots, remoteBundle) -> {
+                        nb.coverColorHex == remoteBundle.coverColorHex &&
+                            DriveSyncPlanner.hasIdenticalNotebookContent(nb.title, localPageSnapshots, remoteBundle) -> {
                             // Content is identical — skip creating a duplicate conflict copy and anchor lastSyncedAt
                             val fresh = repository.getNotebookById(nb.id)
                             if (fresh != null && !fresh.isDeleted) {
@@ -864,6 +865,8 @@ class DriveSyncManager(
                 heightPt = p.heightPt,
                 template = p.template,
                 paperColorHex = p.paperColorHex,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex,
                 pdfPageIndex = p.pdfPageIndex,
                 pdfFileName = p.pdfFileName,
                 content = content,
@@ -1088,6 +1091,8 @@ class DriveSyncManager(
                 heightPt = p.heightPt,
                 template = p.template,
                 paperColorHex = p.paperColorHex,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex,
                 pdfFileName = p.pdfFileName,
                 pdfPageIndex = p.pdfPageIndex,
                 contentJson = PageContentStorage.writeIfLarge(p.id, PageContentSerializer.encode(p.content), now),
@@ -1417,6 +1422,7 @@ class DriveSyncManager(
                         name = merged.name,
                         icon = merged.icon,
                         colorHex = merged.colorHex,
+                        folderId = merged.folderId,
                         schema = merged.schema,
                         views = merged.views,
                         showInCalendar = merged.showInCalendar,

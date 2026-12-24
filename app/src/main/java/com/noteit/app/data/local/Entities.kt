@@ -86,6 +86,8 @@ data class PageEntity(
     val pdfPageIndex: Int? = null,
     val contentJson: String = "",
     val strokeCount: Int = 0,
+    val bookmarkLabel: String? = null,
+    val bookmarkColorHex: String? = null,
     val updatedAt: Long = System.currentTimeMillis()
 )
 
@@ -121,6 +123,7 @@ data class UserDatabaseEntity(
     val name: String,
     val icon: String = "📋",
     val colorHex: String = "#4F46E5",
+    val folderId: String? = null,
     val schemaJson: String,
     val viewsJson: String,
     val showInCalendar: Boolean = true,

@@ -95,11 +95,27 @@ data class EditorUiState(
     val isSecondarySplitMode: Boolean = false,
     val isSecondaryMinimized: Boolean = false,
     val statusMessage: String? = null
-)
+) {
+    // Carry only workspace settings. The primary page, ink and selection belong to the old tab.
+    fun forPrimaryTab(pageIndex: Int) = EditorUiState(
+        currentPageIndex = pageIndex,
+        toolbarDock = toolbarDock,
+        toolbarConfig = toolbarConfig,
+        isFullscreen = isFullscreen,
+        toolConfig = CanvasToolConfig(pageScrollDirection = toolConfig.pageScrollDirection),
+        secondaryNotebookId = secondaryNotebookId,
+        secondaryCurrentPageIndex = secondaryCurrentPageIndex,
+        secondaryTargetPageIndex = secondaryTargetPageIndex,
+        secondaryJumpToken = secondaryJumpToken,
+        isSecondarySplitMode = isSecondarySplitMode,
+        isSecondaryMinimized = isSecondaryMinimized
+    )
+}
 
 class EditorViewModel(
     private val container: AppContainer,
-    private val notebookId: String
+    private val notebookId: String,
+    initialState: EditorUiState? = null
 ) : ViewModel() {
 
     companion object {
@@ -139,7 +155,7 @@ class EditorViewModel(
     private var versionCounter = 1L
 
     private val _state = MutableStateFlow(
-        EditorUiState(currentPageIndex = container.tabsManager.pageIndexFor(notebookId))
+        initialState ?: EditorUiState(currentPageIndex = container.tabsManager.pageIndexFor(notebookId))
     )
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
@@ -198,7 +214,7 @@ class EditorViewModel(
 
         viewModelScope.launch {
             // Recover any page whose inline JSON grew past SQLite's ~2 MB CursorWindow limit
-            repo.externalizeOversizedPageRows()
+            if (initialState == null) repo.externalizeOversizedPageRows()
             combine(repo.observePages(notebookId), repo.observeSyncedBlocks()) { pages, syncedMap ->
                 pages to syncedMap
             }.collect { (pages, syncedMap) ->
@@ -728,10 +744,10 @@ class EditorViewModel(
         )
     }
 
-    fun insertBlock(type: BlockType, color: NotionColor, columnCount: Int = 2) {
+    fun insertBlock(type: BlockType, color: NotionColor, columnCount: Int = 2, prefix: String? = null) {
         val prev = _state.value.currentContent
         val yOffset = (90f + prev.blocks.size * 52f).coerceAtMost(1120f)
-        val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = columnCount)
+        val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = columnCount, prefix = prefix)
         _state.value = _state.value.copy(
             selectedBlockId = created.id,
             toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK)
@@ -1568,6 +1584,7 @@ class EditorViewModel(
     fun openSecondaryNote(secondaryId: String, splitMode: Boolean = false, targetPageIndex: Int? = null) {
         _state.value = _state.value.copy(
             secondaryNotebookId = secondaryId,
+            secondaryCurrentPageIndex = if (secondaryId == _state.value.secondaryNotebookId) _state.value.secondaryCurrentPageIndex else 0,
             secondaryTargetPageIndex = targetPageIndex,
             secondaryJumpToken = if (targetPageIndex != null) _state.value.secondaryJumpToken + 1 else _state.value.secondaryJumpToken,
             isSecondarySplitMode = splitMode,
@@ -1636,6 +1653,8 @@ class EditorViewModel(
     fun closeSecondaryNote() {
         _state.value = _state.value.copy(
             secondaryNotebookId = null,
+            secondaryCurrentPageIndex = 0,
+            secondaryTargetPageIndex = null,
             isSecondarySplitMode = false,
             isSecondaryMinimized = false
         )
@@ -1755,8 +1774,21 @@ class EditorViewModel(
         }
     }
 
+    private var switchingTabs = false
+
+    fun prepareTabSwitch() {
+        switchingTabs = true
+        flushSaveImmediately()
+    }
+
     override fun onCleared() {
         saveJob?.cancel()
+        if (switchingTabs) {
+            // Shared PDF cache stays bounded and the workspace is still actively editing.
+            // In particular, don't schedule a Drive sync between tabs.
+            super.onCleared()
+            return
+        }
         val pdfNames = buildSet {
             _state.value.notebook?.pdfFileName?.let { add(it) }
             _state.value.pages.forEach { p -> p.pdfFileName?.let { add(it) } }

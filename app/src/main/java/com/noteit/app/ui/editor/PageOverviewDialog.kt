@@ -149,6 +149,10 @@ fun PageOverviewDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    BookmarkListButton(pages, container.noteRepository) { index ->
+                        onSelectPage(index)
+                        onDismiss()
+                    }
                     OutlinedButton(
                         onClick = onInsertPdf,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
@@ -351,6 +355,7 @@ fun PageOverviewDialog(
                                 horizontalArrangement = Arrangement.Center,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                PageBookmarkButton(page, container.noteRepository, Modifier.size(30.dp))
                                 IconButton(
                                     enabled = draggingPageId == null,
                                     onClick = { onDuplicatePage(page.id) },

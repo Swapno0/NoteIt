@@ -69,6 +69,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -146,12 +147,12 @@ fun EditorScreen(
     onSwitchTab: (String) -> Unit = {},
     onCloseTab: (String) -> Unit = {}
 ) {
-    val state by viewModel.state.collectAsState()
+    val state by key(viewModel) { viewModel.state.collectAsState() }
     val tabsState by container.tabsManager.state.collectAsState()
-    val cachedPageVersion by viewModel.cachedPageVersion.collectAsState()
-    val presets by viewModel.penPresets.collectAsState()
-    val preferences by viewModel.preferences.collectAsState()
-    val allNotebooks by viewModel.allNotebooks.collectAsState()
+    val cachedPageVersion by key(viewModel) { viewModel.cachedPageVersion.collectAsState() }
+    val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
+    val preferences by key(viewModel) { viewModel.preferences.collectAsState() }
+    val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -169,8 +170,8 @@ fun EditorScreen(
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    var showAddPage by remember { mutableStateOf(false) }
-    var showPageOverview by remember { mutableStateOf(false) }
+    var showAddPage by remember(viewModel) { mutableStateOf(false) }
+    var showPageOverview by remember(viewModel) { mutableStateOf(false) }
     var showMoreSheet by remember { mutableStateOf(false) }
     var showPalette by remember(viewModel) { mutableStateOf(false) }
     val openPalette = {
@@ -180,14 +181,14 @@ fun EditorScreen(
     var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
     var showOpenTabPicker by remember { mutableStateOf(false) }
-    var showInsertBlockDialog by remember { mutableStateOf(false) }
+    var showInsertBlockDialog by remember(viewModel) { mutableStateOf(false) }
     var showAddToCalendarDialog by remember { mutableStateOf(false) }
-    var editingBlock by remember { mutableStateOf<CanvasBlock?>(null) }
-    var textEditRequest by remember { mutableStateOf<TextEditRequest?>(null) }
-    var confirmClearPage by remember { mutableStateOf(false) }
-    var confirmDeleteBlockId by remember { mutableStateOf<String?>(null) }
-    var confirmDeleteSelection by remember { mutableStateOf(false) }
-    var confirmDeleteImage by remember { mutableStateOf(false) }
+    var editingBlock by remember(viewModel) { mutableStateOf<CanvasBlock?>(null) }
+    var textEditRequest by remember(viewModel) { mutableStateOf<TextEditRequest?>(null) }
+    var confirmClearPage by remember(viewModel) { mutableStateOf(false) }
+    var confirmDeleteBlockId by remember(viewModel) { mutableStateOf<String?>(null) }
+    var confirmDeleteSelection by remember(viewModel) { mutableStateOf(false) }
+    var confirmDeleteImage by remember(viewModel) { mutableStateOf(false) }
     val uiScope = rememberCoroutineScope()
 
     // Floating toolbar drag offset
@@ -198,13 +199,13 @@ fun EditorScreen(
     val density = LocalDensity.current
     var splitRatio by remember { mutableFloatStateOf(0.54f) }
     var isDraggingSplit by remember { mutableStateOf(false) }
-    var primaryCapturedRegion by remember { mutableStateOf<CapturedRegion?>(null) }
-    var primaryClearCaptureToken by remember { mutableIntStateOf(0) }
+    var primaryCapturedRegion by remember(viewModel) { mutableStateOf<CapturedRegion?>(null) }
+    var primaryClearCaptureToken by remember(viewModel) { mutableIntStateOf(0) }
     var secondaryClearCaptureToken by remember { mutableIntStateOf(0) }
     var workspaceOriginInWindow by remember { mutableStateOf(Offset.Zero) }
     var primaryBoundsInWindow by remember { mutableStateOf(Rect.Zero) }
     var secondaryBoundsInWindow by remember { mutableStateOf(Rect.Zero) }
-    var activeCaptureDrag by remember { mutableStateOf<ActiveCaptureDrag?>(null) }
+    var activeCaptureDrag by remember(viewModel) { mutableStateOf<ActiveCaptureDrag?>(null) }
 
     fun handleCaptureDrop(drag: ActiveCaptureDrag, endWindowX: Float, endWindowY: Float) {
         activeCaptureDrag = null
@@ -253,7 +254,7 @@ fun EditorScreen(
         if (uri != null) viewModel.insertPdfAfterCurrentPage(uri)
     }
 
-    LaunchedEffect(state.statusMessage) {
+    LaunchedEffect(viewModel, state.statusMessage) {
         state.statusMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearStatusMessage()
@@ -314,10 +315,7 @@ fun EditorScreen(
                     tabs = tabsState.tabs,
                     activeNotebookId = activeTabId,
                     notebooksById = notebooksById,
-                    onSelectTab = { targetId ->
-                        viewModel.flushSaveImmediately()
-                        onSwitchTab(targetId)
-                    },
+                    onSelectTab = onSwitchTab,
                     onCloseTab = { closedId ->
                         if (closedId == state.notebook?.id) {
                             viewModel.flushSaveImmediately()
@@ -384,6 +382,7 @@ fun EditorScreen(
                             }
                         }
 
+                        PageBookmarkButton(currentPage, container.noteRepository, Modifier.size(36.dp))
                         IconButton(enabled = state.canUndo, onClick = { viewModel.undo() }) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
                         }
@@ -964,7 +963,7 @@ fun EditorScreen(
                     val secId = state.secondaryNotebookId
                     if (secId != null && state.isSecondarySplitMode) {
                         Row(modifier = Modifier.fillMaxSize()) {
-                            primaryContent(Modifier.weight(splitRatio).fillMaxHeight())
+                            key(viewModel) { primaryContent(Modifier.weight(splitRatio).fillMaxHeight()) }
                             // Resizable split divider (drag horizontally, double-tap to reset to 50/50)
                             Box(
                                 modifier = Modifier
@@ -1044,7 +1043,7 @@ fun EditorScreen(
                             )
                         }
                     } else {
-                        primaryContent(Modifier.fillMaxSize())
+                        key(viewModel) { primaryContent(Modifier.fillMaxSize()) }
                         if (secId != null) {
                             SecondaryNotePane(
                                 container = container,
@@ -1327,8 +1326,8 @@ fun EditorScreen(
     if (showInsertBlockDialog) {
         InsertBlockAndTemplateDialog(
             onDismiss = { showInsertBlockDialog = false },
-            onInsertBlock = { type, color, cols ->
-                viewModel.insertBlock(type, color, cols)
+            onInsertBlock = { type, color, cols, prefix ->
+                viewModel.insertBlock(type, color, cols, prefix)
             },
             onApplyTemplateToCurrentPage = viewModel::applyNotionTemplateToCurrentPage,
             onNewPageFromTemplate = viewModel::addPageFromNotionTemplate

@@ -80,7 +80,8 @@ data class MergedDatabaseResult(
     val isDeleted: Boolean,
     val createdAt: Long,
     val updatedAt: Long,
-    val rows: List<DatabaseRowSyncRecord>
+    val rows: List<DatabaseRowSyncRecord>,
+    val folderId: String? = null
 )
 
 object PlannerEngine {
@@ -765,6 +766,7 @@ object PlannerEngine {
             name = base.name,
             icon = base.icon,
             colorHex = base.colorHex,
+            folderId = base.folderId,
             schema = base.schema,
             views = base.views,
             showInCalendar = base.showInCalendar,

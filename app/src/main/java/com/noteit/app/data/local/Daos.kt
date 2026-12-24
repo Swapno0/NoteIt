@@ -11,6 +11,9 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface FolderDao {
+    @Query("UPDATE folders SET name = :name, colorHex = :color, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
+    suspend fun setAppearance(id: String, name: String, color: String, status: String, now: Long)
+
     @Query("SELECT * FROM folders WHERE isDeleted = 0 ORDER BY name COLLATE NOCASE ASC")
     fun observeAllActive(): Flow<List<FolderEntity>>
 
@@ -41,6 +44,9 @@ interface FolderDao {
 
 @Dao
 interface NotebookDao {
+    @Query("UPDATE notebooks SET title = :title, coverColorHex = :color, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
+    suspend fun setAppearance(id: String, title: String, color: String, status: String, now: Long)
+
     @Query("SELECT * FROM notebooks WHERE isDeleted = 0 ORDER BY updatedAt DESC")
     fun observeAllActive(): Flow<List<NotebookEntity>>
 
@@ -106,9 +112,6 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET folderId = :folderId, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun moveToFolder(id: String, folderId: String?, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET title = :title, syncStatus = :status, updatedAt = :now WHERE id = :id")
-    suspend fun rename(id: String, title: String, status: String, now: Long)
-
     @Query("UPDATE notebooks SET lastOpenedAt = :now WHERE id = :id")
     suspend fun touchLastOpened(id: String, now: Long)
 
@@ -138,6 +141,9 @@ data class PageDimensions(
 
 @Dao
 interface PageDao {
+    @Query("UPDATE pages SET bookmarkLabel = :label, bookmarkColorHex = :color, updatedAt = :now WHERE id = :pageId AND notebookId = :notebookId AND EXISTS (SELECT 1 FROM notebooks WHERE id = :notebookId AND isDeleted = 0)")
+    suspend fun setBookmark(notebookId: String, pageId: String, label: String?, color: String?, now: Long): Int
+
     @Query("SELECT * FROM pages WHERE notebookId = :notebookId ORDER BY pageIndex ASC")
     fun observePages(notebookId: String): Flow<List<PageEntity>>
 
@@ -243,6 +249,12 @@ interface SyncedBlockDao {
 
 @Dao
 interface UserDatabaseDao {
+    @Query("UPDATE user_databases SET folderId = :folderId, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
+    suspend fun moveToFolder(id: String, folderId: String?, status: String, now: Long)
+
+    @Query("UPDATE user_databases SET folderId = NULL, syncStatus = :status, updatedAt = :now WHERE folderId = :folderId AND isDeleted = 0")
+    suspend fun moveChildrenToRoot(folderId: String, status: String, now: Long)
+
     @Query("SELECT * FROM user_databases WHERE isDeleted = 0 ORDER BY createdAt ASC")
     fun observeAllActive(): Flow<List<UserDatabaseEntity>>
 

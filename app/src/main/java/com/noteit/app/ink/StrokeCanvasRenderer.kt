@@ -1035,13 +1035,8 @@ object StrokeCanvasRenderer {
                 canvas.drawRoundRect(rect, 18f, 18f, borderPaint)
                 var cy = block.y + 20f
                 if (block.title.isNotBlank()) {
-                    val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                        color = accentColor
-                        textSize = 18f
-                        typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                    }
-                    canvas.drawText(block.title, block.x + 22f, cy + 16f, labelPaint)
-                    cy += 34f
+                    cy += drawWrappedText(canvas, block.title, block.x + 22f, cy,
+                        block.width - 44f, 18f, accentColor, isBold = true, isItalic = false).coerceAtLeast(34f)
                 }
                 if (block.body.isNotBlank()) {
                     drawWrappedText(
@@ -1128,8 +1123,9 @@ object StrokeCanvasRenderer {
             this.textSize = textSize
             typeface = Typeface.create(Typeface.SANS_SERIF, styleFlags)
         }
+        val styled = BlockText.styled(text)
         val layout = StaticLayout.Builder
-            .obtain(text, 0, text.length, paint, maxWidth.toInt().coerceAtLeast(40))
+            .obtain(styled, 0, styled.length, paint, maxWidth.toInt().coerceAtLeast(40))
             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
             .setLineSpacing(0f, 1.2f)
             .setIncludePad(false)

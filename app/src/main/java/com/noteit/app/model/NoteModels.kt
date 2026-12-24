@@ -508,7 +508,9 @@ data class PageExportBundle(
     val pdfPageIndex: Int?,
     val pdfFileName: String? = null,
     val content: PageContent,
-    val updatedAt: Long
+    val updatedAt: Long,
+    val bookmarkLabel: String? = null,
+    val bookmarkColorHex: String? = null
 )
 
 @Serializable

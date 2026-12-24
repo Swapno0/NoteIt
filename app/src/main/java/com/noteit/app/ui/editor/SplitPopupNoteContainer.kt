@@ -53,6 +53,7 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -154,7 +155,7 @@ fun SecondaryNotePane(
     val density = LocalDensity.current
     val clipboardItem by container.clipboard.collectAsState()
     val prefs by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
-    val savedPresets by repo.observePenPresets().collectAsState(initial = emptyList())
+    val savedPresets by remember(repo) { repo.observePenPresets() }.collectAsState(initial = emptyList())
     val presets = remember(savedPresets) {
         savedPresets.mapNotNull { preset ->
             SecondaryTools.presetTool(preset.toolType)?.let { preset to it }
@@ -307,10 +308,13 @@ fun SecondaryNotePane(
         return decoded
     }
 
+    // Collectors outlive primary tab changes. Always dispatch to the current editor.
+    val reportPage by rememberUpdatedState(onCurrentPageChanged)
+    val closePane by rememberUpdatedState(onClose)
     // Observe notebook metadata reactively
     LaunchedEffect(notebookId) {
         repo.observeNotebook(notebookId).collect { nb ->
-            notebook = nb
+            if (nb == null || nb.isDeleted) closePane() else notebook = nb
         }
     }
 
@@ -326,7 +330,7 @@ fun SecondaryNotePane(
             val safeIdx = pageIndex.coerceIn(0, loadedPages.lastIndex)
             if (safeIdx != pageIndex) {
                 pageIndex = safeIdx
-                onCurrentPageChanged(safeIdx)
+                reportPage(safeIdx)
             }
             val page = loadedPages[safeIdx]
             val jsonChangedRemotely = page.id != previousId ||
@@ -403,7 +407,7 @@ fun SecondaryNotePane(
         canRedo = false
     }
 
-    LaunchedEffect(jumpToken, pages.isEmpty()) {
+    LaunchedEffect(notebookId, jumpToken, pages.isEmpty()) {
         if (targetPageIndex != null && pages.isNotEmpty()) switchPage(targetPageIndex)
     }
 
@@ -697,6 +701,8 @@ fun SecondaryNotePane(
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 8.dp, vertical = 4.dp)
             ) {
+                PageBookmarkButton(pages.getOrNull(pageIndex), repo, Modifier.size(30.dp))
+                BookmarkListButton(pages, repo, Modifier.size(30.dp)) { switchPage(it) }
                 if (prefs.toolbarConfig.showColorPalette) {
                     InkPaletteButton(toolConfig.colorArgb, openPalette)
                 }
@@ -1552,9 +1558,9 @@ fun SecondaryNotePane(
     if (showInsertBlockDialog) {
         InsertBlockAndTemplateDialog(
             onDismiss = { showInsertBlockDialog = false },
-            onInsertBlock = { type, color, cols ->
+            onInsertBlock = { type, color, cols, prefix ->
                 val yOffset = (90f + currentContent.blocks.size * 52f).coerceAtMost(1120f)
-                val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = cols)
+                val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = cols, prefix = prefix)
                 selectedBlockId = created.id
                 selectedImageId = null
                 toolConfig = toolConfig.copy(toolType = ToolType.BLOCK)

@@ -120,7 +120,9 @@ internal fun InkPalettePicker(
     savedColors: List<Long>,
     onSetSaved: (Long, Boolean) -> Unit,
     onApply: (Long) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    title: String = "Ink color",
+    allowPageSampling: Boolean = true
 ) {
     val first = remember { PaletteInput(initialColor) }
     val second = remember { PaletteInput(0xFFFFFFFF) }
@@ -145,7 +147,7 @@ internal fun InkPalettePicker(
         Surface(shape = MaterialTheme.shapes.extraLarge) {
             Column(Modifier.widthIn(max = 400.dp).padding(20.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("Ink color", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                    Text(title, Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
                     FilterChip(
                         selected = mixing,
                         onClick = {
@@ -196,7 +198,7 @@ internal fun InkPalettePicker(
                             prefix = { Text("#") },
                             isError = input.hex.length != 6
                         )
-                        TextButton(onClick = { sampling = true }) {
+                        if (allowPageSampling) TextButton(onClick = { sampling = true }) {
                             Icon(Icons.Default.Colorize, null, Modifier.size(18.dp))
                             Text(" Pick color")
                         }

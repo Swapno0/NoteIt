@@ -53,6 +53,7 @@ data class LibraryUiState(
     val childFolders: List<FolderEntity> = emptyList(),
     val breadcrumbs: List<FolderEntity> = emptyList(),
     val databases: List<UserDatabaseEntity> = emptyList(),
+    val childDatabases: List<UserDatabaseEntity> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
@@ -161,6 +162,13 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             childFolders = childFolders,
             breadcrumbs = breadcrumbs,
             databases = databases,
+            childDatabases = if (params.filter == LibraryFilter.HOME) {
+                databases.filter { database ->
+                    val folder = database.folderId?.takeIf { it in folderMap }
+                    (folder == effectiveFolderId || (effectiveFolderId == null && params.query.isNotBlank())) &&
+                        database.name.contains(params.query.trim(), ignoreCase = true)
+                }
+            } else emptyList(),
             notebooks = sorted,
             allNotebooks = allNotebooks,
             trashCount = trash.size,
@@ -226,9 +234,13 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun renameFolder(folderId: String, newName: String) {
+    fun setSavedColor(color: Long, saved: Boolean) {
+        viewModelScope.launch { prefsRepo.setInkColorSaved(color, saved) }
+    }
+
+    fun updateFolderAppearance(folderId: String, newName: String, color: String) {
         viewModelScope.launch {
-            repo.renameFolder(folderId, newName)
+            repo.updateFolderAppearance(folderId, newName, color)
         }
     }
 
@@ -345,12 +357,17 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         icon: String,
         colorHex: String,
         template: DatabaseStarterTemplate,
+        folderId: String?,
         onCreated: (String) -> Unit
     ) {
         viewModelScope.launch {
-            val db = plannerRepo.createDatabase(name, icon, colorHex, template)
+            val db = plannerRepo.createDatabase(name, icon, colorHex, template, folderId)
             onCreated(db.id)
         }
+    }
+
+    fun moveDatabase(id: String, folderId: String?) {
+        viewModelScope.launch { plannerRepo.moveDatabase(id, folderId) }
     }
 
     fun updateDatabaseAppearance(id: String, name: String, icon: String, colorHex: String) {
@@ -419,9 +436,9 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun renameNotebook(id: String, title: String) {
+    fun updateNotebookAppearance(id: String, title: String, color: String) {
         viewModelScope.launch {
-            repo.renameNotebook(id, title)
+            repo.updateNotebookAppearance(id, title, color)
         }
     }
 

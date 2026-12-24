@@ -8,7 +8,9 @@ data class LocalPageSnapshot(
     val pageIndex: Int,
     val template: String,
     val paperColorHex: String,
-    val contentJson: String
+    val contentJson: String,
+    val bookmarkLabel: String? = null,
+    val bookmarkColorHex: String? = null
 )
 
 data class LocalFolderSnapshot(
@@ -182,6 +184,7 @@ object DriveSyncPlanner {
             val r = sortedRemote[i]
             l.pageIndex == r.pageIndex &&
                 l.template == r.template &&
+                l.bookmarkLabel == r.bookmarkLabel && l.bookmarkColorHex == r.bookmarkColorHex &&
                 l.paperColorHex == r.paperColorHex &&
                 PageContentSerializer.decodeOrNull(l.contentJson) == r.content
         }

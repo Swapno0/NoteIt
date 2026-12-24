@@ -203,7 +203,8 @@ data class UserDatabaseExportBundle(
     val isDeleted: Boolean = false,
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
-    val rows: List<DatabaseRowSyncRecord> = emptyList()
+    val rows: List<DatabaseRowSyncRecord> = emptyList(),
+    val folderId: String? = null
 )
 
 @Serializable

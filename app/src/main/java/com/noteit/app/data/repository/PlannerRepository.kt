@@ -78,7 +78,8 @@ class PlannerRepository(
         name: String,
         icon: String = "📋",
         colorHex: String = "#4F46E5",
-        template: DatabaseStarterTemplate = DatabaseStarterTemplate.BLANK
+        template: DatabaseStarterTemplate = DatabaseStarterTemplate.BLANK,
+        folderId: String? = null
     ): UserDatabaseEntity {
         val now = System.currentTimeMillis()
         val bp = DatabaseFactory.createFromTemplate(
@@ -89,6 +90,7 @@ class PlannerRepository(
         )
         val entity = UserDatabaseEntity(
             id = bp.id,
+            folderId = folderId,
             name = bp.name,
             icon = bp.icon,
             colorHex = bp.colorHex,
@@ -104,6 +106,14 @@ class PlannerRepository(
         databaseDao.upsert(entity)
         notifyChanged()
         return entity
+    }
+
+    suspend fun moveDatabase(id: String, folderId: String?) {
+        db.withTransaction {
+            if (folderId != null && db.folderDao().getById(folderId)?.isDeleted != false) return@withTransaction
+            databaseDao.moveToFolder(id, folderId, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        }
+        notifyChanged()
     }
 
     suspend fun updateDatabaseAppearance(
@@ -638,6 +648,7 @@ class PlannerRepository(
             name = dbEntity.name,
             icon = dbEntity.icon,
             colorHex = dbEntity.colorHex,
+            folderId = dbEntity.folderId,
             schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson),
             views = PlannerSerializer.decodeViews(dbEntity.viewsJson),
             showInCalendar = dbEntity.showInCalendar,
@@ -686,6 +697,7 @@ class PlannerRepository(
                     name = merged.name,
                     icon = merged.icon,
                     colorHex = merged.colorHex,
+                    folderId = merged.folderId,
                     schemaJson = PlannerSerializer.encodeSchema(merged.schema),
                     viewsJson = PlannerSerializer.encodeViews(merged.views),
                     showInCalendar = merged.showInCalendar,

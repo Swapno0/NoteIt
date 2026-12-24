@@ -96,16 +96,25 @@ class NoteRepository(
         return folder
     }
 
-    suspend fun renameFolder(id: String, newName: String) {
-        val folder = folderDao.getById(id) ?: return
-        folderDao.update(
-            folder.copy(
-                name = newName.trim().ifEmpty { folder.name },
-                syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = System.currentTimeMillis()
-            )
-        )
+    suspend fun updateFolderAppearance(id: String, name: String, color: String) {
+        folderDao.setAppearance(id, name, color, SyncStatus.DIRTY.name, System.currentTimeMillis())
         notifyChanged()
+    }
+
+    suspend fun updateNotebookAppearance(id: String, name: String, color: String) {
+        notebookDao.setAppearance(id, name, color, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    // A null label removes the bookmark. An empty label uses the current page number.
+    fun setBookmark(notebookId: String, pageId: String, label: String?, color: String?) = persistScope.launch {
+        val changed = db.withTransaction {
+            val now = System.currentTimeMillis()
+            val affected = pageDao.setBookmark(notebookId, pageId, label?.trim(), color?.takeIf { label != null }, now)
+            if (affected > 0) notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+            affected > 0
+        }
+        if (changed) notifyChanged()
     }
 
     suspend fun moveFolderToFolder(folderId: String, targetParentId: String?): Boolean {
@@ -141,6 +150,7 @@ class NoteRepository(
             childFolders.forEach {
                 folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
             }
+            db.userDatabaseDao().moveChildrenToRoot(id, SyncStatus.DIRTY.name, now)
             folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
         }
         notifyChanged()
@@ -340,11 +350,12 @@ class NoteRepository(
             val candidatePages = pageDao.getPages(nb.id).sortedBy { it.pageIndex }
             val isExactDuplicate = matchingOriginals.any { orig ->
                 val origPages = pageDao.getPages(orig.id).sortedBy { it.pageIndex }
-                candidatePages.size == origPages.size && candidatePages.indices.all { i ->
+                nb.coverColorHex == orig.coverColorHex && candidatePages.size == origPages.size && candidatePages.indices.all { i ->
                     val a = candidatePages[i]
                     val b = origPages[i]
                     a.pageIndex == b.pageIndex &&
                         a.template == b.template &&
+                        a.bookmarkLabel == b.bookmarkLabel && a.bookmarkColorHex == b.bookmarkColorHex &&
                         a.paperColorHex == b.paperColorHex &&
                         PageContentSerializer.decodeOrNull(a.contentJson)?.let { it == PageContentSerializer.decodeOrNull(b.contentJson) } == true
                 }
@@ -355,11 +366,6 @@ class NoteRepository(
             }
         }
         return removed
-    }
-
-    suspend fun renameNotebook(id: String, title: String) {
-        notebookDao.rename(id, title.trim().ifEmpty { "Untitled Note" }, SyncStatus.DIRTY.name, System.currentTimeMillis())
-        notifyChanged()
     }
 
     suspend fun moveNotebookToFolder(id: String, folderId: String?) {
