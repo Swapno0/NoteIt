@@ -2,6 +2,9 @@ package com.noteit.app.ui.editor
 
 import com.noteit.app.data.preferences.UserPreferencesRepository
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.documents.DocumentStore
+import com.noteit.app.model.EditorTab
+import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -9,16 +12,18 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 
 /**
  * Lightweight app-level manager for Flexcil-style editor document tabs.
- * Stores only tiny metadata (notebookId + lastPageIndex) — never pages, strokes, or bitmaps —
+ * Stores only tiny metadata (notebookId + kind + lastPageIndex) — never pages, strokes, or bitmaps —
  * so keeping many tabs open across restarts uses virtually zero RAM.
  */
 class EditorTabsManager(
     private val prefsRepo: UserPreferencesRepository,
-    private val noteRepository: NoteRepository
+    private val noteRepository: NoteRepository,
+    private val documentStore: DocumentStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(EditorTabsState())
@@ -41,30 +46,55 @@ class EditorTabsManager(
                 }
             }
 
-            noteRepository.observeNotebooks().collect { activeNotebooks ->
-                val validIds = activeNotebooks.mapTo(HashSet()) { it.id }
-                val updated = synchronized(this@EditorTabsManager) {
-                    val cur = _state.value
-                    val pruned = cur.pruneMissing(validIds)
-                    if (pruned != cur) {
-                        _state.value = pruned
-                        pruned
+            if (documentStore != null) {
+                runCatching { documentStore.refresh() }
+                combine(
+                    noteRepository.observeNotebooks(),
+                    documentStore.summaries,
+                    documentStore.loaded
+                ) { activeNotebooks, docSummaries, docsLoaded ->
+                    val validNotebookIds = activeNotebooks.mapTo(HashSet()) { it.id }
+                    val validDocIds = if (docsLoaded) {
+                        docSummaries.filterNot { it.deleted }.mapTo(HashSet()) { it.id }
                     } else null
+                    validNotebookIds to validDocIds
+                }.collect { (validNotebookIds, validDocIds) ->
+                    pruneAndPersist(validNotebookIds, validDocIds)
                 }
-                if (updated != null) {
-                    runCatching { prefsRepo.setEditorTabs(updated) }
+            } else {
+                noteRepository.observeNotebooks().collect { activeNotebooks ->
+                    val validIds = activeNotebooks.mapTo(HashSet()) { it.id }
+                    pruneAndPersist(validIds, null)
                 }
             }
         }
     }
 
-    fun openTab(notebookId: String) {
-        updateAndPersist { it.openTab(notebookId) }
+    private suspend fun pruneAndPersist(validNotebookIds: Set<String>, validDocumentIds: Set<String>?) {
+        val updated = synchronized(this@EditorTabsManager) {
+            val cur = _state.value
+            val pruned = cur.pruneMissing(validNotebookIds, validDocumentIds)
+            if (pruned != cur) {
+                _state.value = pruned
+                pruned
+            } else null
+        }
+        if (updated != null) {
+            runCatching { prefsRepo.setEditorTabs(updated) }
+        }
     }
 
-    fun selectTab(notebookId: String) {
-        updateAndPersist { it.selectTab(notebookId) }
+    fun openTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK) {
+        updateAndPersist { it.openTab(notebookId, kind) }
     }
+
+    fun openDocumentTab(documentId: String) = openTab(documentId, EditorTabKind.DOCUMENT)
+
+    fun selectTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK) {
+        updateAndPersist { it.selectTab(notebookId, kind) }
+    }
+
+    fun tabKindFor(id: String): EditorTabKind = _state.value.tabKindFor(id)
 
     fun updatePageIndex(notebookId: String, pageIndex: Int) {
         updateAndPersist { it.updatePageIndex(notebookId, pageIndex) }
@@ -82,6 +112,8 @@ class EditorTabsManager(
     fun pageIndexFor(notebookId: String): Int {
         return _state.value.pageIndexFor(notebookId)
     }
+
+    fun resumeTab(): EditorTab? = _state.value.activeTab()
 
     fun resumeNotebookId(): String? {
         val cur = _state.value

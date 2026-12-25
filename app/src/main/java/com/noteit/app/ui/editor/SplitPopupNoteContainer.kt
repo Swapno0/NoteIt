@@ -76,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
@@ -264,10 +265,7 @@ fun SecondaryNotePane(
         saveJob?.cancel()
         saveJob = scope.launch {
             delay(400L)
-            val encoded = withContext(Dispatchers.Default) {
-                PageContentSerializer.encode(updated)
-            }
-            val stored = repo.savePageContentEncoded(notebookId, page.id, encoded, updated.strokes.size)
+            val stored = repo.savePageContent(notebookId, page.id, updated)
             lastLocalJson = stored
             secondaryLastJson.put(page.id, stored)
             if (pendingSavePageId == page.id && pendingSaveContent === updated) {
@@ -285,12 +283,13 @@ fun SecondaryNotePane(
         }
     }
 
-    suspend fun loadPage(page: PageEntity): PageContent? {
+    suspend fun loadPage(page: PageEntity, refreshing: Boolean = false): PageContent? {
         val cached = secondaryContentCache.get(page.id)
         if (cached != null && (secondaryLastJson.get(page.id) == page.contentJson || pendingSavePageId == page.id)) {
             return cached
         }
-        val decoded = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(page.contentJson) }
+        val live = if (refreshing) repo.recentlyWrittenContent(page) else null
+        val decoded = live ?: withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(page.contentJson) }
         val latest = pages.getOrNull(page.pageIndex)
         if (latest?.id != page.id || latest.contentJson != page.contentJson) return null
         if (pendingSavePageId == page.id) return pendingSaveContent
@@ -335,8 +334,8 @@ fun SecondaryNotePane(
             val jsonChangedRemotely = page.id != previousId ||
                 (page.contentJson != lastLocalJson && saveJob?.isActive != true && !hasUnsavedEdits)
             val base = if (jsonChangedRemotely) {
-                pageRead = PageRead.LOADING
-                loadPage(page) ?: return@collect
+                pageRead = pageRead.beginRead(samePage = page.id == previousId)
+                loadPage(page, refreshing = pageRead == PageRead.REFRESHING) ?: return@collect
             } else {
                 currentContent
             }
@@ -405,6 +404,8 @@ fun SecondaryNotePane(
         canUndo = false
         canRedo = false
     }
+
+    val pdfText = rememberPdfTextTools(container, notebookId, pages, notebook?.pdfFileName) { switchPage(it) }
 
     LaunchedEffect(notebookId, jumpToken, pages.isEmpty()) {
         if (targetPageIndex != null && pages.isNotEmpty()) switchPage(targetPageIndex)
@@ -504,6 +505,11 @@ fun SecondaryNotePane(
         }
         if (t != ToolType.BLOCK) selectedBlockId = null
         if (t != ToolType.LASSO) activeSelection = SelectionSet()
+    }
+
+    PdfTextErrorDialog(pdfText)
+    LaunchedEffect(pages.getOrNull(pageIndex)?.id) {
+        pdfText.onActivePageChanged(pages.getOrNull(pageIndex)?.id)
     }
 
     var showAddPage by remember(notebookId) { mutableStateOf(false) }
@@ -720,6 +726,7 @@ fun SecondaryNotePane(
                     }
                 }
 
+                PdfSearchButton(pdfText, compact = true)
                 // Insert Notion Block / Template button
                 IconButton(
                     onClick = { showInsertBlockDialog = true },
@@ -896,7 +903,11 @@ fun SecondaryNotePane(
                 val pageContentLookup = remember(notebookId, syncedBlocks) {
                     { page: PageEntity ->
                         val cached = secondaryContentCache.get(page.id)
-                        if (cached != null && secondaryLastJson.get(page.id) == page.contentJson) {
+                        if (page.id == pages.getOrNull(pageIndex)?.id) {
+                            // The active sheet has its own reader. Don't start a second
+                            // decode from the canvas's neighboring-page lookup.
+                            currentContent
+                        } else if (cached != null && secondaryLastJson.get(page.id) == page.contentJson) {
                             SyncedBlockMerger.mergeIntoPage(cached, syncedBlocks)
                         } else if (page.contentJson.isEmpty() || page.contentJson == "{}") {
                             val empty = PageContent()
@@ -944,10 +955,18 @@ fun SecondaryNotePane(
                     selectedBlockId = selectedBlockId,
                     selectedImageId = selectedImageId,
                     enableFrontBuffer = false,
+                    pdfTextOverlay = pdfText.overlay,
+                    onPdfSelectionHandleDrag = pdfText::onHandleDrag,
+                    onPdfLongPressDrag = pdfText::onLongPressDrag,
+                    onPdfSelectionDragStateChanged = pdfText::onDragStateChanged,
+                    onPdfSelectionDismiss = pdfText::clearSelection,
+                    onPdfSelectionAnchorChanged = { pdfText.selectionAnchorRect = it },
                     onContentMutated = { previous, updated ->
                         if (pageRead == PageRead.READY) {
                             applySecondaryMutation(updated, previous)
-                        } else if (pageRead == PageRead.LOADING && updated.strokes.size > previous.strokes.size) {
+                        } else if ((pageRead == PageRead.LOADING || pageRead == PageRead.REFRESHING) &&
+                            updated.strokes.size > previous.strokes.size
+                        ) {
                             val target = pages.getOrNull(pageIndex) ?: return@HandwritingCanvas
                             commitSecondaryStrokes(target, updated.strokes.drop(previous.strokes.size))
                         }
@@ -961,7 +980,13 @@ fun SecondaryNotePane(
                     onSelectionChanged = { activeSelection = it },
                     onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
                     onPageHold = if (pageRead == PageRead.READY && !alignment.selecting) {
-                        { press -> pagePress = press }
+                        { press ->
+                            if (press.selection(currentContent, activeSelection).isEmpty) pdfText.hold(press) { pagePress = press }
+                            else {
+                                pdfText.clearSelection()
+                                pagePress = press
+                            }
+                        }
                     } else null,
                     onRequestTextInput = { px, py, existing ->
                         textEditRequest = Triple(px, py, existing)
@@ -1198,6 +1223,25 @@ fun SecondaryNotePane(
                         onChange = ::applyPageAction
                     )
                 }
+                PdfSelectionContextMenu(
+                    tools = pdfText,
+                    currentPageId = alignmentPage?.id,
+                    onHighlight = { selected, colorArgb ->
+                        if (pages.getOrNull(pageIndex)?.id == selected.page.id && pageRead == PageRead.READY) {
+                            applySecondaryMutation(selected.highlight(currentContent, colorArgb))
+                        }
+                    },
+                    onUnderline = { selected, colorArgb ->
+                        if (pages.getOrNull(pageIndex)?.id == selected.page.id && pageRead == PageRead.READY) {
+                            applySecondaryMutation(selected.underline(currentContent, colorArgb))
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize().zIndex(25f)
+                )
+                PdfSearchBar(
+                    tools = pdfText,
+                    modifier = Modifier.align(Alignment.TopCenter).zIndex(30f)
+                )
                 PageReadOverlay(pageRead) {
                     pages.getOrNull(pageIndex)?.let {
                         failedReads.remove(it.id)

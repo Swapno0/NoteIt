@@ -101,7 +101,8 @@ internal fun LibrarySidebar(
     onRenameFolder: (FolderEntity) -> Unit,
     onDeleteFolder: (FolderEntity) -> Unit,
     onSyncNow: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    onOpenDocuments: () -> Unit = {}
 ) {
     var expandedFolderIds by remember { mutableStateOf(setOf<String>()) }
 
@@ -162,6 +163,7 @@ internal fun LibrarySidebar(
                         isNotes && state.filter == filter && state.selectedFolderId == null) { onSelectFilter(filter) }
                 }
             }
+            item(key = "documents") { SidebarFilterItem("Documents", Icons.Default.Article, null, false, onOpenDocuments) }
             if (CALENDAR !in hidden) item(key = CALENDAR) {
                 SidebarFilterItem("Calendar", Icons.Default.CalendarMonth, java.time.LocalDate.now().dayOfMonth,
                     activeDestination == WorkspaceDestination.Calendar, onSelectCalendar)

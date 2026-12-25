@@ -162,6 +162,10 @@ object DriveSyncPlanner {
         }
     }
 
+    const val MAX_VISIBLE_PDF_EXPORT_PAGES = 100
+
+    fun shouldSkipVisiblePdfExport(pageCount: Int): Boolean = pageCount > MAX_VISIBLE_PDF_EXPORT_PAGES
+
     /**
      * Determines whether a notebook's visible readable PDF backup in `My Drive / NoteIt/` needs uploading.
      */

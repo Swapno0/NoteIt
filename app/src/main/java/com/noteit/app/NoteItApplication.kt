@@ -9,10 +9,12 @@ import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.StrokeCanvasRenderer
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.pdf.PdfPageCache
+import com.noteit.app.update.AppVersionComparator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.io.File
 
 class NoteItApplication : Application() {
     lateinit var container: AppContainer
@@ -37,10 +39,43 @@ class NoteItApplication : Application() {
             container.noteRepository.backfillStrokeCountsIfNeeded()
             PageContentStorage.collectStagedFiles { container.database.pageDao().stagedPageReferences() }
             container.noteRepository.cleanupOrphanedImages()
+            cleanupStaleCacheFiles()
             NoteItDatabase.seedIfNeeded(container.database)
             val prefs = container.preferencesRepository.current()
             if (prefs.autoSyncEnabled && !prefs.googleAccountEmail.isNullOrBlank()) {
                 container.driveSyncManager.schedulePeriodicSync(true)
+            }
+        }
+    }
+
+    private fun cleanupStaleCacheFiles() {
+        runCatching {
+            val exportsDir = File(cacheDir, "exports")
+            if (exportsDir.isDirectory) {
+                exportsDir.listFiles()?.forEach { file ->
+                    if (!file.isFile) return@forEach
+                    val shouldDelete = when {
+                        file.name.startsWith("sync_") && file.name.endsWith(".pdf") -> true
+                        file.name.startsWith("NoteIt-") && file.name.endsWith(".apk") -> {
+                            val tag = file.name.removePrefix("NoteIt-").removeSuffix(".apk")
+                            !AppVersionComparator.isNewer(tag, BuildConfig.VERSION_NAME)
+                        }
+                        else -> false
+                    }
+                    if (shouldDelete) {
+                        runCatching { file.delete() }
+                    }
+                }
+            }
+        }
+        runCatching {
+            val syncTmpDir = File(cacheDir, "sync_tmp")
+            if (syncTmpDir.isDirectory) {
+                syncTmpDir.listFiles()?.forEach { file ->
+                    if (file.isFile && file.name.endsWith(".noteit.gz")) {
+                        runCatching { file.delete() }
+                    }
+                }
             }
         }
     }
@@ -60,6 +95,7 @@ class NoteItApplication : Application() {
                 StrokeCanvasRenderer.clearImageCache()
                 if (::container.isInitialized) {
                     container.pdfPageCache.clear()
+                    container.pdfTextService.trimMemory()
                     container.notifyMemoryTrimmed()
                 }
             }

@@ -1,9 +1,13 @@
 package com.noteit.app.pdf
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.RectF
 import android.graphics.pdf.PdfDocument
+import android.net.Uri
+import android.provider.DocumentsContract
+import androidx.core.content.FileProvider
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
@@ -32,7 +36,9 @@ class PdfExportManager(
     ): Boolean = withContext(Dispatchers.IO) {
         val doc = PdfDocument()
         try {
-            pages.sortedBy { it.pageIndex }.forEachIndexed { idx, page ->
+            val sortedPages = pages.sortedBy { it.pageIndex }
+            val targetWidthPx = exportTargetWidthPx(sortedPages.size)
+            sortedPages.forEachIndexed { idx, page ->
                 if (!canContinue()) return@withContext false
                 val content = PageContentSerializer.decodeOrNull(page.contentJson) ?: return@withContext false
                 // Standard PDF points at 72dpi scaled down from logical 1200w canvas for clean print size
@@ -48,7 +54,7 @@ class PdfExportManager(
                 val pdfFile = pagePdfName?.let { repository.pdfFile(it) }?.takeIf { it.exists() }
                 val pdfIdx = page.pdfPageIndex
                 val bgBitmap = if (pdfFile != null && pdfIdx != null) {
-                    pdfPageCache.renderPage(pdfFile, pdfIdx, targetWidthPx = 1500)
+                    pdfPageCache.renderPageUncached(pdfFile, pdfIdx, targetWidthPx = targetWidthPx)
                 } else null
 
                 if (bgBitmap != null && !bgBitmap.isRecycled) {
@@ -85,11 +91,13 @@ class PdfExportManager(
     suspend fun exportToCacheFile(notebook: NotebookEntity, pages: List<PageEntity>): File? =
         withContext(Dispatchers.IO) {
             val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
-            val safeName = notebook.title.replace(Regex("[^a-zA-Z0-9._ -]"), "_").trim().ifEmpty { "note" }
-            val outFile = File(exportDir, "$safeName.pdf")
+            val outFile = File(exportDir, suggestedPdfFileName(notebook.title, fallback = "note"))
             val ok = BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it) }
             if (ok && outFile.exists()) outFile else null
         }
+
+    suspend fun exportToUri(notebook: NotebookEntity, pages: List<PageEntity>, uri: Uri): Boolean =
+        writeToUri(context, uri) { exportToStream(notebook, pages, it) }
 
     suspend fun exportToTempFile(notebook: NotebookEntity, pages: List<PageEntity>, canContinue: () -> Boolean = { true }): File? =
         withContext(Dispatchers.IO) {
@@ -107,4 +115,61 @@ class PdfExportManager(
                 null
             }
         }
+
+    companion object {
+        internal fun exportTargetWidthPx(pageCount: Int): Int = when {
+            pageCount <= 25 -> 1200
+            pageCount <= 60 -> 960
+            else -> 768
+        }
+
+        fun suggestedPdfFileName(rawTitle: String, fallback: String = "note"): String {
+            val trimmed = rawTitle.trim()
+            val withoutExt = if (trimmed.endsWith(".pdf", ignoreCase = true)) {
+                trimmed.dropLast(4)
+            } else {
+                trimmed
+            }
+            val sanitized = withoutExt
+                .replace(Regex("[^a-zA-Z0-9._ -]"), "_")
+                .trim()
+                .trimEnd('.')
+                .trim()
+            val base = sanitized.ifEmpty { fallback }
+            return "$base.pdf"
+        }
+
+        suspend fun writeToUri(
+            context: Context,
+            uri: Uri,
+            writer: suspend (OutputStream) -> Boolean
+        ): Boolean = withContext(Dispatchers.IO) {
+            val rawStream = runCatching { context.contentResolver.openOutputStream(uri, "w") }.getOrNull()
+                ?: runCatching { context.contentResolver.openOutputStream(uri) }.getOrNull()
+                ?: return@withContext false
+            val ok = try {
+                BufferedOutputStream(rawStream).use { out ->
+                    val written = writer(out)
+                    if (written) out.flush()
+                    written
+                }
+            } catch (_: Throwable) {
+                false
+            }
+            if (!ok) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+            }
+            ok
+        }
+
+        fun sharePdfFile(context: Context, file: File) {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "Export PDF"))
+        }
+    }
 }

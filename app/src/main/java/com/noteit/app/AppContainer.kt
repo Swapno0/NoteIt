@@ -36,12 +36,16 @@ class AppContainer(context: Context) {
         memoryTrimGeneration.value = memoryTrimGeneration.value + 1
     }
 
+    val documentStore by lazy { com.noteit.app.documents.DocumentStore(appContext) }
+    val documentPdfExporter by lazy { com.noteit.app.documents.DocumentPdfExporter(appContext, documentStore) }
+
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
     val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository, preferencesRepository) }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
-    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository) }
+    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore) }
+    val pdfTextService by lazy { com.noteit.app.pdf.PdfTextService(appContext, noteRepository::pdfFile) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pdfImportManager: PdfImportManager by lazy {
         PdfImportManager(appContext, database, noteRepository, pdfPageCache, preferencesRepository)
@@ -61,8 +65,10 @@ class AppContainer(context: Context) {
             authManager = driveAuthManager,
             apiClient = driveApiClient,
             pdfExportManager = pdfExportManager,
-            pdfPageCache = pdfPageCache
+            pdfPageCache = pdfPageCache,
+            documentStore = documentStore
         ).also { manager ->
+            documentStore.onChanged = manager::requestDebouncedSync
             noteRepository.onHistoryChanged = manager::requestHistorySync
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()

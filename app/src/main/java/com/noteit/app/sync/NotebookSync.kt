@@ -35,6 +35,19 @@ internal class NotebookSync(
     private val canApply: () -> Boolean
 ) {
     private val json = PageContentSerializer.json
+    private val pendingPrefs by lazy {
+        context.getSharedPreferences("notebook_sync_pending", Context.MODE_PRIVATE)
+    }
+    private fun pendingUploads(id: String): Set<String> =
+        PendingUploadHistory.parse(pendingPrefs.getString("pending-$id", null))
+    private fun recordPendingUpload(id: String, fingerprint: NotebookFingerprint) {
+        val key = "pending-$id"
+        val updated = PendingUploadHistory.append(pendingPrefs.getString(key, null), fingerprint.digest())
+        pendingPrefs.edit().putString(key, updated).commit()
+    }
+    private fun clearPendingUploads(id: String) {
+        pendingPrefs.edit().remove("pending-$id").commit()
+    }
     private fun checkpoint() = check(canApply()) { "Notebook sync deferred while editing." }
     val uploaded = mutableSetOf<String>()
     val missing = mutableListOf<String>()
@@ -70,6 +83,7 @@ internal class NotebookSync(
                 apiClient.deleteFilePermanently(token, it.id)
             }
             if (id in locals) repository.deletePermanently(id)
+            clearPendingUploads(id)
         }
     }
 
@@ -147,14 +161,17 @@ internal class NotebookSync(
         val left = NotebookFingerprint.of(local)
         val right = NotebookFingerprint.of(other)
         val base = repository.notebookBase(nb.id)?.let { json.decodeFromString<NotebookFingerprint>(it) }
-        when {
-            left == right -> acknowledge(nb, remote, right, nb.driveSourcePdfFileId)
-            right == base -> upload(nb, local, remote)
-            left == base -> {
+        when (resolveCompare(left, right, base, pendingUploads(nb.id))) {
+            CompareResolution.ACKNOWLEDGE_EQUAL -> {
+                acknowledge(nb, remote, right, nb.driveSourcePdfFileId)
+                checkpoint()
+            }
+            CompareResolution.UPLOAD_LOCAL -> upload(nb, local, remote)
+            CompareResolution.APPLY_REMOTE -> {
                 restoreAssets(other)
                 apply(nb, remote, other)
             }
-            else -> {
+            CompareResolution.MERGE_OR_CONFLICT -> {
                 val merged = base?.let { mergeIndependentPages(it, local, other, left, right) }
                 restoreAssets(other)
                 if (merged != null) {
@@ -268,6 +285,7 @@ internal class NotebookSync(
             check(repository.getNotebookById(notebook.id)?.localRevision == notebook.localRevision) {
                 "Notebook changed during sync. Changes remain pending."
             }
+            if (!replaceLocal) recordPendingUpload(notebook.id, fingerprints)
             apiClient.uploadAppDataFileFromFile(
                 token = token,
                 existingFileId = existing?.id,
@@ -285,16 +303,26 @@ internal class NotebookSync(
             tmpGz.delete()
         }
 
-        if (replaceLocal) apply(notebook, uploadedItem = uploaded, bundle = bundle)
-        else acknowledge(notebook, uploaded, fingerprints, mainPdf)
-        this.uploaded.add(notebook.id)
+        if (replaceLocal) {
+            apply(notebook, uploadedItem = uploaded, bundle = bundle)
+            this.uploaded.add(notebook.id)
+        } else {
+            acknowledge(notebook, uploaded, fingerprints, mainPdf)
+            this.uploaded.add(notebook.id)
+            checkpoint()
+        }
     }
 
     private suspend fun acknowledge(nb: NotebookEntity, item: RemoteDriveItem, base: NotebookFingerprint, source: String?) {
-        repository.commitSync(nb, nb.copy(
-            driveFileId = item.id, remoteRevision = item.revision, driveSourcePdfFileId = source,
-            lastSyncedAt = item.modifiedTimeMs, syncStatus = SyncStatus.SYNCED.name
-        ), json.encodeToString(base), canApply = canApply)
+        repository.acknowledgeUpload(
+            expected = nb,
+            driveFileId = item.id,
+            remoteRevision = item.revision,
+            driveSourcePdfFileId = source,
+            lastSyncedAt = item.modifiedTimeMs,
+            fingerprints = json.encodeToString(base)
+        )
+        clearPendingUploads(nb.id)
     }
 
     @OptIn(ExperimentalSerializationApi::class)
@@ -405,5 +433,6 @@ internal class NotebookSync(
         }
         repository.commitSync(expected, notebookEntity, json.encodeToString(NotebookFingerprint.of(bundle)),
             pageEntities, conflict, canApply)
+        clearPendingUploads(bundle.id)
     }
 }

@@ -26,12 +26,14 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Article
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -62,7 +64,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import com.noteit.app.data.local.NotebookEntity
+import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.model.EditorTab
+import com.noteit.app.model.EditorTabKind
 import kotlinx.coroutines.delay
 
 @Composable
@@ -74,6 +78,7 @@ fun EditorTabBar(
     onCloseTab: (String) -> Unit,
     onOpenTabPicker: () -> Unit,
     onReorderTab: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
+    documentsById: Map<String, DocumentSummary> = emptyMap(),
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -234,11 +239,26 @@ fun EditorTabBar(
                 contentPadding = PaddingValues(end = 4.dp)
             ) {
                 items(localTabs, key = { it.notebookId }) { tab ->
-                    val nb = notebooksById[tab.notebookId]
+                    val isDoc = tab.kind == EditorTabKind.DOCUMENT
+                    val nb = if (!isDoc) notebooksById[tab.notebookId] else null
+                    val doc = if (isDoc) documentsById[tab.notebookId] else null
                     val isActive = tab.notebookId == activeNotebookId
                     val isDragging = tab.notebookId == draggingNotebookId
-                    val isPdf = nb?.pdfFileName != null
-                    val title = nb?.title ?: "Note"
+                    val isPdf = !isDoc && nb?.pdfFileName != null
+                    val title = when {
+                        isDoc -> doc?.title?.ifBlank { "Untitled document" } ?: "Document"
+                        else -> nb?.title ?: "Note"
+                    }
+                    val tabIcon = when {
+                        isDoc -> Icons.Default.Article
+                        isPdf -> Icons.Default.PictureAsPdf
+                        else -> Icons.Default.Description
+                    }
+                    val activeIconTint = when {
+                        isDoc -> Color(0xFF0D9488)
+                        isPdf -> Color(0xFFDC2626)
+                        else -> MaterialTheme.colorScheme.primary
+                    }
 
                     Surface(
                         shape = RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp),
@@ -284,10 +304,10 @@ fun EditorTabBar(
                                     .padding(start = 10.dp, end = 6.dp)
                             ) {
                                 Icon(
-                                    imageVector = if (isPdf) Icons.Default.PictureAsPdf else Icons.Default.Description,
+                                    imageVector = tabIcon,
                                     contentDescription = null,
                                     tint = if (isActive || isDragging) {
-                                        if (isPdf) Color(0xFFDC2626) else MaterialTheme.colorScheme.primary
+                                        activeIconTint
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     },
@@ -361,13 +381,25 @@ fun OpenTabPickerDialog(
     openTabIds: Set<String>,
     onDismiss: () -> Unit,
     onCreateNewNote: () -> Unit,
-    onSelectNotebook: (String) -> Unit
+    onSelectNotebook: (String) -> Unit,
+    documents: List<DocumentSummary> = emptyList(),
+    onCreateNewDocument: (() -> Unit)? = null,
+    onSelectDocument: ((String) -> Unit)? = null
 ) {
     var query by remember { mutableStateOf("") }
-    val filtered = remember(notebooks, query) {
+    val filteredNotebooks = remember(notebooks, query) {
         val q = query.trim().lowercase()
         if (q.isEmpty()) notebooks
         else notebooks.filter { it.title.lowercase().contains(q) }
+    }
+    val filteredDocuments = remember(documents, query, onSelectDocument) {
+        if (onSelectDocument == null) emptyList()
+        else {
+            val q = query.trim().lowercase()
+            documents.filterNot { it.deleted }.filter {
+                q.isEmpty() || it.title.lowercase().contains(q)
+            }
+        }
     }
 
     AlertDialog(
@@ -375,27 +407,53 @@ fun OpenTabPickerDialog(
         title = { Text("Open in Tab") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = onCreateNewNote,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("New Blank Note")
+                if (onCreateNewDocument != null) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Button(
+                            onClick = onCreateNewNote,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("New Note", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        FilledTonalButton(
+                            onClick = onCreateNewDocument,
+                            modifier = Modifier.weight(1f),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                        ) {
+                            Icon(Icons.Default.Article, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("New Document", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                } else {
+                    Button(
+                        onClick = onCreateNewNote,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("New Blank Note")
+                    }
                 }
 
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("Search notebooks & PDFs") },
+                    placeholder = { Text(if (onSelectDocument != null) "Search notes, PDFs & documents" else "Search notebooks & PDFs") },
                     leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()
                 )
 
-                if (filtered.isEmpty()) {
+                if (filteredNotebooks.isEmpty() && filteredDocuments.isEmpty()) {
                     Text(
-                        "No matching notebooks found.",
+                        if (onSelectDocument != null) "No matching notebooks or documents found." else "No matching notebooks found.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 12.dp)
@@ -407,7 +465,7 @@ fun OpenTabPickerDialog(
                             .heightIn(max = 280.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(filtered, key = { it.id }) { nb ->
+                        items(filteredNotebooks, key = { "nb-${it.id}" }) { nb ->
                             val isOpen = nb.id in openTabIds
                             val isPdf = nb.pdfFileName != null
                             Surface(
@@ -442,6 +500,60 @@ fun OpenTabPickerDialog(
                                         )
                                         Text(
                                             "${nb.pageCount} page(s)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (isOpen) {
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primary
+                                        ) {
+                                            Text(
+                                                "Open",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        items(filteredDocuments, key = { "doc-${it.id}" }) { doc ->
+                            val isOpen = doc.id in openTabIds
+                            Surface(
+                                shape = MaterialTheme.shapes.small,
+                                color = if (isOpen) {
+                                    MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)
+                                },
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable { onSelectDocument?.invoke(doc.id) }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Article,
+                                        contentDescription = null,
+                                        tint = Color(0xFF0D9488),
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(10.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            doc.title.ifBlank { "Untitled document" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            "Document",
                                             style = MaterialTheme.typography.labelSmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant
                                         )

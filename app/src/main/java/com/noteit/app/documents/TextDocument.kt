@@ -1,0 +1,241 @@
+package com.noteit.app.documents
+
+import kotlinx.serialization.Serializable
+import java.util.UUID
+
+@Serializable
+enum class TextBlockKind { TEXT, H1, H2, H3, BULLET, NUMBER, TODO, TOGGLE, DIVIDER, IMAGE, AUDIO, TOC, COLUMNS_2, COLUMNS_3 }
+
+@Serializable
+data class InlineSpan(
+    val start: Int,
+    val end: Int,
+    val bold: Boolean = false,
+    val italic: Boolean = false,
+    val color: String? = null
+)
+
+@Serializable
+data class TextBlock(
+    val id: String = UUID.randomUUID().toString(),
+    val kind: TextBlockKind = TextBlockKind.TEXT,
+    val text: String = "",
+    val depth: Int = 0,
+    val checked: Boolean = false,
+    val collapsed: Boolean = false,
+    val attachment: String? = null,
+    val durationMs: Long = 0,
+    val textColor: String = "default",
+    val background: String = "default",
+    val columns: List<String> = emptyList(),
+    val columnWeights: List<Float> = emptyList(),
+    val spans: List<InlineSpan> = emptyList(),
+    val columnSpans: List<List<InlineSpan>> = emptyList()
+)
+
+@Serializable
+data class TextDocument(
+    val id: String = UUID.randomUUID().toString(),
+    val title: String = "Untitled document",
+    val blocks: List<TextBlock> = listOf(TextBlock()),
+    val revision: String = UUID.randomUUID().toString(),
+    val updatedAt: Long = System.currentTimeMillis(),
+    val deleted: Boolean = false,
+    val coverColor: String = "blue",
+    val background: String = "default",
+    val folderId: String? = null
+) {
+    fun sameContentAs(other: TextDocument): Boolean =
+        title == other.title &&
+            blocks == other.blocks &&
+            deleted == other.deleted &&
+            coverColor == other.coverColor &&
+            background == other.background &&
+            folderId == other.folderId
+}
+
+data class DocumentSummary(
+    val id: String,
+    val title: String,
+    val revision: String,
+    val deleted: Boolean,
+    val folderId: String? = null,
+    val coverColor: String = "blue",
+    val updatedAt: Long = 0L
+)
+
+data class SlashCommand(
+    val key: String,
+    val label: String,
+    val kind: TextBlockKind,
+    val aliases: List<String> = emptyList()
+)
+
+/** Pure editing rules shared by touch and hardware-keyboard commands. */
+object TextEditing {
+    val slashCommands: List<SlashCommand> = listOf(
+        SlashCommand("text", "Text", TextBlockKind.TEXT),
+        SlashCommand("h1", "Heading 1", TextBlockKind.H1, listOf("heading1")),
+        SlashCommand("h2", "Heading 2", TextBlockKind.H2, listOf("heading2")),
+        SlashCommand("h3", "Heading 3", TextBlockKind.H3, listOf("heading3")),
+        SlashCommand("bullet", "Bulleted list", TextBlockKind.BULLET, listOf("ul", "list")),
+        SlashCommand("number", "Numbered list", TextBlockKind.NUMBER, listOf("ol", "numbered")),
+        SlashCommand("todo", "To-do list", TextBlockKind.TODO, listOf("check", "checkbox")),
+        SlashCommand("toggle", "Toggle list", TextBlockKind.TOGGLE),
+        SlashCommand("divider", "Divider", TextBlockKind.DIVIDER, listOf("hr", "line")),
+        SlashCommand("image", "Image", TextBlockKind.IMAGE, listOf("img", "photo")),
+        SlashCommand("audio", "Audio recording", TextBlockKind.AUDIO, listOf("voice", "record")),
+        SlashCommand("toc", "Table of contents", TextBlockKind.TOC, listOf("contents")),
+        SlashCommand("2col", "2 columns", TextBlockKind.COLUMNS_2, listOf("2columns", "columns", "col2")),
+        SlashCommand("3col", "3 columns", TextBlockKind.COLUMNS_3, listOf("3columns", "col3"))
+    )
+    val commands = linkedMapOf(
+        "text" to TextBlockKind.TEXT, "h1" to TextBlockKind.H1, "h2" to TextBlockKind.H2,
+        "h3" to TextBlockKind.H3, "bullet" to TextBlockKind.BULLET, "number" to TextBlockKind.NUMBER,
+        "todo" to TextBlockKind.TODO, "toggle" to TextBlockKind.TOGGLE,
+        "divider" to TextBlockKind.DIVIDER, "image" to TextBlockKind.IMAGE,
+        "audio" to TextBlockKind.AUDIO, "toc" to TextBlockKind.TOC,
+        "2col" to TextBlockKind.COLUMNS_2, "3col" to TextBlockKind.COLUMNS_3
+    )
+    fun columnCount(kind: TextBlockKind): Int = when (kind) {
+        TextBlockKind.COLUMNS_2 -> 2
+        TextBlockKind.COLUMNS_3 -> 3
+        else -> 0
+    }
+    fun defaultColumnWeights(count: Int): List<Float> =
+        if (count <= 0) emptyList() else List(count) { 1f / count }
+    fun normalizeColumnTexts(columns: List<String>, count: Int): List<String> =
+        if (count <= 0) emptyList() else List(count) { idx -> columns.getOrElse(idx) { "" } }
+    fun normalizeColumnWeights(weights: List<Float>, count: Int, minWeight: Float = 0.18f): List<Float> {
+        if (count <= 0) return emptyList()
+        if (weights.size != count || weights.any { !it.isFinite() || it <= 0f }) {
+            return defaultColumnWeights(count)
+        }
+        val clamped = weights.map { it.coerceAtLeast(minWeight) }
+        val sum = clamped.sum()
+        return if (sum <= 0f || !sum.isFinite()) defaultColumnWeights(count) else clamped.map { it / sum }
+    }
+    fun adjustColumnWeights(
+        weights: List<Float>,
+        dividerIndex: Int,
+        deltaFraction: Float,
+        minWeight: Float = 0.18f
+    ): List<Float> {
+        val count = weights.size
+        if (count < 2 || dividerIndex !in 0 until (count - 1) || !deltaFraction.isFinite()) {
+            return weights
+        }
+        val normalized = normalizeColumnWeights(weights, count, minWeight).toMutableList()
+        val left = normalized[dividerIndex]
+        val right = normalized[dividerIndex + 1]
+        val pairSum = left + right
+        val effectiveMin = minWeight.coerceAtMost(pairSum / 2f)
+        val newLeft = (left + deltaFraction).coerceIn(effectiveMin, pairSum - effectiveMin)
+        normalized[dividerIndex] = newLeft
+        normalized[dividerIndex + 1] = pairSum - newLeft
+        return normalized
+    }
+    fun filterCommands(rawText: String): List<SlashCommand> {
+        if (!rawText.startsWith('/') || rawText.contains(' ') || rawText.length > 20) return emptyList()
+        val query = rawText.drop(1).lowercase()
+        return slashCommands.filter { cmd ->
+            cmd.key.startsWith(query) ||
+                cmd.aliases.any { it.startsWith(query) } ||
+                cmd.label.lowercase().startsWith(query)
+        }
+    }
+    fun matchCommand(rawText: String): TextBlockKind? = filterCommands(rawText).firstOrNull()?.kind
+    fun bulletSymbol(depth: Int): String = when (depth.coerceAtLeast(0) % 3) {
+        0 -> "•"
+        1 -> "◦"
+        else -> "▪"
+    }
+    fun toggleInlineFormat(text: String, selectionStart: Int, selectionEnd: Int, marker: String): Pair<String, IntRange> {
+        val start = minOf(selectionStart, selectionEnd).coerceIn(0, text.length)
+        val end = maxOf(selectionStart, selectionEnd).coerceIn(0, text.length)
+        val width = marker.length
+        return when {
+            start >= width && end + width <= text.length &&
+                text.substring(start - width, start) == marker &&
+                text.substring(end, end + width) == marker -> {
+                val updated = text.substring(0, start - width) + text.substring(start, end) + text.substring(end + width)
+                updated to (start - width)..(end - width)
+            }
+            start >= width && end - start >= width &&
+                text.substring(start - width, start) == marker &&
+                text.substring(end - width, end) == marker -> {
+                val updated = text.substring(0, start - width) + text.substring(start, end - width) + text.substring(end)
+                updated to (start - width)..(end - 2 * width)
+            }
+            end - start >= 2 * width &&
+                text.substring(start, start + width) == marker &&
+                text.substring(end - width, end) == marker -> {
+                val updated = text.substring(0, start) + text.substring(start + width, end - width) + text.substring(end)
+                updated to start..(end - 2 * width)
+            }
+            else -> {
+                var wrapStart = start
+                var wrapEnd = end
+                if (wrapStart < wrapEnd) {
+                    while (wrapStart < wrapEnd && text[wrapStart].isWhitespace()) wrapStart++
+                    while (wrapEnd > wrapStart && text[wrapEnd - 1].isWhitespace()) wrapEnd--
+                    if (wrapStart == wrapEnd) {
+                        wrapStart = start
+                        wrapEnd = end
+                    }
+                }
+                val updated = text.substring(0, wrapStart) + marker + text.substring(wrapStart, wrapEnd) + marker + text.substring(wrapEnd)
+                updated to (wrapStart + width)..(wrapEnd + width)
+            }
+        }
+    }
+    fun markdown(text: String): TextBlockKind? = when (text) {
+        "# " -> TextBlockKind.H1; "## " -> TextBlockKind.H2; "### " -> TextBlockKind.H3
+        "- ", "* ", "+ " -> TextBlockKind.BULLET; "1. " -> TextBlockKind.NUMBER
+        "[] ", "[ ] " -> TextBlockKind.TODO; "> " -> TextBlockKind.TOGGLE
+        "---" -> TextBlockKind.DIVIDER; else -> null
+    }
+    fun isTrailingBlankTextBlock(block: TextBlock): Boolean =
+        block.kind == TextBlockKind.TEXT &&
+            block.depth == 0 &&
+            block.text.isEmpty() &&
+            block.spans.isEmpty() &&
+            block.attachment == null
+
+    fun ensureTrailingBlankBlock(blocks: List<TextBlock>): List<TextBlock> =
+        if (blocks.lastOrNull()?.let(::isTrailingBlankTextBlock) == true) blocks
+        else blocks + TextBlock()
+
+    fun visible(blocks: List<TextBlock>): List<TextBlock> {
+        var hiddenBelow: Int? = null
+        return blocks.filter { b ->
+            if (hiddenBelow != null && b.depth > hiddenBelow!!) false
+            else {
+                hiddenBelow = if (b.kind == TextBlockKind.TOGGLE && b.collapsed) b.depth else null
+                true
+            }
+        }
+    }
+    fun indent(blocks: List<TextBlock>, id: String, out: Boolean): List<TextBlock> {
+        val i = blocks.indexOfFirst { it.id == id }
+        if (i < 0) return blocks
+        val current = blocks[i]
+        val target = if (out) (current.depth - 1).coerceAtLeast(0)
+            else (current.depth + 1).coerceAtMost(if (i > 0) (blocks[i - 1].depth + 1).coerceAtMost(6) else 0)
+        val delta = target - current.depth
+        var end = i + 1
+        while (end < blocks.size && blocks[end].depth > current.depth) end++
+        return blocks.mapIndexed { j, b -> if (j in i until end) b.copy(depth = (b.depth + delta).coerceIn(0, 6)) else b }
+    }
+    fun number(blocks: List<TextBlock>, id: String): Int {
+        val i = blocks.indexOfFirst { it.id == id }
+        if (i < 0) return 1
+        var n = 1
+        for (j in i - 1 downTo 0) {
+            val b = blocks[j]
+            if (b.depth < blocks[i].depth) break
+            if (b.depth == blocks[i].depth) { if (b.kind != TextBlockKind.NUMBER) break else n++ }
+        }
+        return n
+    }
+}

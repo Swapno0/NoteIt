@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.FullscreenExit
@@ -122,6 +123,7 @@ import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.components.parseHexColor
 import kotlin.math.hypot
 import kotlin.math.max
@@ -143,16 +145,25 @@ fun EditorScreen(
     container: AppContainer,
     viewModel: EditorViewModel,
     onBack: () -> Unit,
-    onSwitchTab: (String) -> Unit = {},
-    onCloseTab: (String) -> Unit = {}
+    onSwitchTab: (String, com.noteit.app.model.EditorTabKind) -> Unit = { _, _ -> },
+    onCloseTab: (String) -> Unit = {},
+    onCreateNewDocument: () -> Unit = {}
 ) {
     val state by key(viewModel) { viewModel.state.collectAsState() }
+    val pdfText = rememberPdfTextTools(container, viewModel, state.pages, state.notebook?.pdfFileName, viewModel::goToPage)
+    PdfTextErrorDialog(pdfText)
+    LaunchedEffect(state.pages.getOrNull(state.currentPageIndex)?.id) {
+        pdfText.onActivePageChanged(state.pages.getOrNull(state.currentPageIndex)?.id)
+    }
     val tabsState by container.tabsManager.state.collectAsState()
     val cachedPageVersion by key(viewModel) { viewModel.cachedPageVersion.collectAsState() }
     val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
     val preferences by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
+    val allDocuments by container.documentStore.summaries.collectAsState()
+    val activeDocuments = remember(allDocuments) { allDocuments.filterNot { it.deleted } }
+    val documentsById = remember(activeDocuments) { activeDocuments.associateBy { it.id } }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -284,14 +295,14 @@ fun EditorScreen(
         }
     }
 
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        if (uri != null) viewModel.savePdfToUri(uri)
+    }
+
     fun sharePdf(file: java.io.File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-        context.startActivity(Intent.createChooser(intent, "Export PDF"))
+        PdfExportManager.sharePdfFile(context, file)
     }
 
     Scaffold(
@@ -310,7 +321,8 @@ fun EditorScreen(
                     tabs = tabsState.tabs,
                     activeNotebookId = activeTabId,
                     notebooksById = notebooksById,
-                    onSelectTab = onSwitchTab,
+                    documentsById = documentsById,
+                    onSelectTab = { id -> onSwitchTab(id, tabsState.tabKindFor(id)) },
                     onCloseTab = { closedId ->
                         if (closedId == state.notebook?.id) {
                             viewModel.flushSaveImmediately()
@@ -377,6 +389,7 @@ fun EditorScreen(
                             }
                         }
 
+                        PdfSearchButton(pdfText)
                         PageBookmarkButton(currentPage, container.noteRepository, Modifier.size(36.dp))
                         IconButton(enabled = state.canUndo, onClick = { viewModel.undo() }) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
@@ -420,6 +433,12 @@ fun EditorScreen(
                         }
                         IconButton(onClick = { viewModel.exportPdf { sharePdf(it) } }) {
                             Icon(Icons.Default.Share, contentDescription = "Export PDF")
+                        }
+                        IconButton(onClick = {
+                            val title = state.notebook?.title ?: "note"
+                            savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(title))
+                        }) {
+                            Icon(Icons.Default.Download, contentDescription = "Save as PDF")
                         }
                         IconButton(onClick = { viewModel.syncNow() }) {
                             Icon(Icons.Default.CloudSync, contentDescription = "Sync to Google Drive")
@@ -523,6 +542,12 @@ fun EditorScreen(
                         ) {
                             HandwritingCanvas(
                                 modifier = Modifier.fillMaxSize(),
+                                pdfTextOverlay = pdfText.overlay,
+                                onPdfSelectionHandleDrag = pdfText::onHandleDrag,
+                                onPdfLongPressDrag = pdfText::onLongPressDrag,
+                                onPdfSelectionDragStateChanged = pdfText::onDragStateChanged,
+                                onPdfSelectionDismiss = pdfText::clearSelection,
+                                onPdfSelectionAnchorChanged = { pdfText.selectionAnchorRect = it },
                                 pageAt = rememberPageLookup(
                                     container, state.notebook?.pdfFileName, state.pages,
                                     state.currentPageIndex, 2000, cachedPageVersion,
@@ -543,7 +568,13 @@ fun EditorScreen(
                                 onSelectionChanged = viewModel::setSelection,
                                 onAlignmentLasso = if (alignment.selecting) alignment::capture else null,
                                 onPageHold = if (state.pageRead == PageRead.READY && !alignment.selecting) {
-                                    { press -> pagePress = press }
+                                    { press ->
+                                        if (press.selection(state.currentContent, state.activeSelection).isEmpty) pdfText.hold(press) { pagePress = press }
+                                        else {
+                                            pdfText.clearSelection()
+                                            pagePress = press
+                                        }
+                                    }
                                 } else null,
                                 onRequestTextInput = { px, py, existing ->
                                     textEditRequest = TextEditRequest(px, py, existing)
@@ -584,6 +615,25 @@ fun EditorScreen(
                                     onChange = viewModel::applyPageAction
                                 )
                             }
+                            PdfSelectionContextMenu(
+                                tools = pdfText,
+                                currentPageId = currentPage?.id,
+                                onHighlight = { selected, colorArgb ->
+                                    if (state.pages.getOrNull(state.currentPageIndex)?.id == selected.page.id && state.pageRead == PageRead.READY) {
+                                        viewModel.onContentMutated(state.currentContent, selected.highlight(state.currentContent, colorArgb))
+                                    }
+                                },
+                                onUnderline = { selected, colorArgb ->
+                                    if (state.pages.getOrNull(state.currentPageIndex)?.id == selected.page.id && state.pageRead == PageRead.READY) {
+                                        viewModel.onContentMutated(state.currentContent, selected.underline(state.currentContent, colorArgb))
+                                    }
+                                },
+                                modifier = Modifier.fillMaxSize().zIndex(25f)
+                            )
+                            PdfSearchBar(
+                                tools = pdfText,
+                                modifier = Modifier.align(Alignment.TopCenter).zIndex(30f)
+                            )
                             PageReadOverlay(state.pageRead, viewModel::retryPageRead)
                             if (alignment.selecting && currentPage != null) {
                                 AlignmentLassoHint(alignment, currentPage, state.currentContent, state.contentVersion,
@@ -1210,6 +1260,12 @@ fun EditorScreen(
                 showMoreSheet = false
                 pdfPicker.launch(arrayOf("application/pdf"))
             },
+            onSearchPdfText = if (pdfText.hasPdfPages) {
+                {
+                    showMoreSheet = false
+                    pdfText.openSearch()
+                }
+            } else null,
             onAddToCalendar = {
                 showMoreSheet = false
                 showAddToCalendarDialog = true
@@ -1268,19 +1324,30 @@ fun EditorScreen(
     if (showOpenTabPicker) {
         OpenTabPickerDialog(
             notebooks = allNotebooks,
+            documents = activeDocuments,
             openTabIds = tabsState.tabs.mapTo(HashSet()) { it.notebookId },
             onDismiss = { showOpenTabPicker = false },
             onCreateNewNote = {
                 showOpenTabPicker = false
                 viewModel.flushSaveImmediately()
-                viewModel.createNotebookInNewTab { newId -> onSwitchTab(newId) }
+                viewModel.createNotebookInNewTab { newId -> onSwitchTab(newId, com.noteit.app.model.EditorTabKind.NOTEBOOK) }
+            },
+            onCreateNewDocument = {
+                showOpenTabPicker = false
+                viewModel.flushSaveImmediately()
+                onCreateNewDocument()
             },
             onSelectNotebook = { id ->
                 showOpenTabPicker = false
                 if (id != state.notebook?.id) {
                     viewModel.flushSaveImmediately()
-                    onSwitchTab(id)
+                    onSwitchTab(id, com.noteit.app.model.EditorTabKind.NOTEBOOK)
                 }
+            },
+            onSelectDocument = { id ->
+                showOpenTabPicker = false
+                viewModel.flushSaveImmediately()
+                onSwitchTab(id, com.noteit.app.model.EditorTabKind.DOCUMENT)
             }
         )
     }
@@ -1497,6 +1564,7 @@ private fun PageOptionsDialog(
     onCustomizeToolbar: () -> Unit,
     onAlignSelection: () -> Unit,
     onInsertPdf: () -> Unit,
+    onSearchPdfText: (() -> Unit)? = null,
     onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
 ) {
@@ -1552,6 +1620,15 @@ private fun PageOptionsDialog(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Insert PDF After This Page…")
+                }
+
+                if (onSearchPdfText != null) {
+                    OutlinedButton(
+                        onClick = onSearchPdfText,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Search PDF Text…")
+                    }
                 }
 
                 OutlinedButton(

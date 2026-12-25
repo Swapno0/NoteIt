@@ -4,6 +4,7 @@ import com.noteit.app.model.NotebookExportBundle
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.SyncStatus
+import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.sync.DriveSyncPlanner
 import com.noteit.app.sync.LocalFolderSnapshot
 import com.noteit.app.data.local.NotebookEntity
@@ -242,5 +243,23 @@ class DriveSyncPlannerTest {
                 manual = true
             )
         )
+    }
+
+    @Test
+    fun shouldSkipVisiblePdfExportCapsAllLargeNotebooks() {
+        assertFalse(DriveSyncPlanner.shouldSkipVisiblePdfExport(1))
+        assertFalse(DriveSyncPlanner.shouldSkipVisiblePdfExport(100))
+        assertTrue(DriveSyncPlanner.shouldSkipVisiblePdfExport(101))
+        assertTrue(DriveSyncPlanner.shouldSkipVisiblePdfExport(852))
+    }
+
+    @Test
+    fun pdfExportTargetWidthScalesDownForLargerNotebooks() {
+        assertEquals(1200, PdfExportManager.exportTargetWidthPx(1))
+        assertEquals(1200, PdfExportManager.exportTargetWidthPx(25))
+        assertEquals(960, PdfExportManager.exportTargetWidthPx(26))
+        assertEquals(960, PdfExportManager.exportTargetWidthPx(60))
+        assertEquals(768, PdfExportManager.exportTargetWidthPx(61))
+        assertEquals(768, PdfExportManager.exportTargetWidthPx(100))
     }
 }

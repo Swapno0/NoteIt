@@ -14,8 +14,8 @@ android {
         applicationId = "com.noteit.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 37
-        versionName = "1.0.36"
+        versionCode = 38
+        versionName = "1.0.37"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -76,6 +76,8 @@ dependencies {
     val composeBom = platform("androidx.compose:compose-bom:2025.04.01")
     implementation(composeBom)
     androidTestImplementation(composeBom)
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.10.1")
@@ -121,6 +123,9 @@ dependencies {
 
     // Google Sign-In / OAuth for Drive API
     implementation("com.google.android.gms:play-services-auth:21.3.0")
+
+    // PDF text extraction uses file descriptors and works on Android 8+, without OCR.
+    implementation("io.legere:pdfiumandroid:1.0.34")
 
     // Image loading
     implementation("io.coil-kt:coil-compose:2.7.0")

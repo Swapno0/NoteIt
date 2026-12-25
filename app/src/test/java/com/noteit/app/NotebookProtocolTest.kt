@@ -111,4 +111,57 @@ class NotebookProtocolTest {
         assertNull(mergeIndependentPages(base, left, right.copy(pages = pages.take(1))))
         assertNull(mergeIndependentPages(base, left.copy(title = "Different"), right))
     }
+
+    @Test fun fingerprintDigestIsDeterministicAcrossOrderAndTimestamps() {
+        val fpA = NotebookFingerprint("meta", linkedMapOf("p2" to "h2", "p1" to "h1"))
+        val fpB = NotebookFingerprint("meta", linkedMapOf("p1" to "h1", "p2" to "h2"))
+        val fpC = NotebookFingerprint("meta", linkedMapOf("p1" to "h1", "p2" to "h3"))
+        assertEquals(fpA.digest(), fpB.digest())
+        assertEquals(
+            base.digest(),
+            NotebookFingerprint.of(
+                original.copy(updatedAt = 999, createdAt = 123, pages = pages.reversed().map { it.copy(updatedAt = 777) })
+            ).digest()
+        )
+        assertNotEquals(fpA.digest(), fpC.digest())
+    }
+
+    @Test fun pendingUploadHistoryDeduplicatesAndCapsAtMaxEntries() {
+        var raw: String? = null
+        for (i in 1..20) {
+            raw = PendingUploadHistory.append(raw, "d$i")
+        }
+        val parsed = raw!!.lines()
+        assertEquals(PendingUploadHistory.MAX_ENTRIES, parsed.size)
+        assertEquals("d5", parsed.first())
+        assertEquals("d20", parsed.last())
+
+        val deduped = PendingUploadHistory.append(raw, "d10").lines()
+        assertEquals(PendingUploadHistory.MAX_ENTRIES, deduped.size)
+        assertEquals("d5", deduped.first())
+        assertEquals("d10", deduped.last())
+        assertEquals(1, deduped.count { it == "d10" })
+    }
+
+    @Test fun resolveCompareHandlesPendingSelfUploadsWithoutConflict() {
+        val fpLeft = NotebookFingerprint.of(left)
+        val fpRight = NotebookFingerprint.of(right)
+
+        assertEquals(CompareResolution.ACKNOWLEDGE_EQUAL, resolveCompare(fpLeft, fpLeft, base, emptySet()))
+        assertEquals(CompareResolution.UPLOAD_LOCAL, resolveCompare(fpLeft, base, base, emptySet()))
+        assertEquals(
+            CompareResolution.UPLOAD_LOCAL,
+            resolveCompare(fpLeft, fpRight, base, setOf(fpRight.digest()))
+        )
+        assertEquals(
+            CompareResolution.UPLOAD_LOCAL,
+            resolveCompare(fpLeft, fpRight, null, setOf(fpRight.digest()))
+        )
+        assertEquals(
+            CompareResolution.UPLOAD_LOCAL,
+            resolveCompare(base, fpRight, base, setOf(fpRight.digest()))
+        )
+        assertEquals(CompareResolution.APPLY_REMOTE, resolveCompare(base, fpRight, base, emptySet()))
+        assertEquals(CompareResolution.MERGE_OR_CONFLICT, resolveCompare(fpLeft, fpRight, base, emptySet()))
+    }
 }

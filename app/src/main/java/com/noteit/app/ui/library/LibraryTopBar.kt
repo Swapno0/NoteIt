@@ -131,7 +131,7 @@ internal fun LibraryTopBar(
                         else action("Grid view", Icons.Default.GridView, onToggleView)
                         action("Import PDF", Icons.Default.UploadFile, onImport)
                     }
-                    if (state.filter == LibraryFilter.TRASH && state.notebooks.isNotEmpty()) {
+                    if (state.filter == LibraryFilter.TRASH && state.trashCount > 0) {
                         action("Empty trash", Icons.Default.DeleteForever, onEmptyTrash)
                     }
                     action("New folder", Icons.Default.CreateNewFolder, onNewFolder)

@@ -72,7 +72,8 @@ class DriveSyncManager(
     private val authManager: GoogleDriveAuthManager,
     private val apiClient: GoogleDriveApiClient,
     private val pdfExportManager: PdfExportManager,
-    private val pdfPageCache: PdfPageCache
+    private val pdfPageCache: PdfPageCache,
+    private val documentStore: com.noteit.app.documents.DocumentStore
 ) {
     private val syncMutex = Mutex()
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -127,7 +128,6 @@ class DriveSyncManager(
     companion object {
         private const val PERIODIC_WORK_NAME = "noteit_periodic_drive_sync"
         private const val MIME_GZIP = "application/gzip"
-        private const val MAX_AUTO_PDF_EXPORT_PAGES = 100
         private const val FOLDERS_INDEX_FILE = DriveSyncPlanner.FOLDERS_INDEX_GZ_FILE
         private const val KIND_FOLDERS_INDEX = DriveSyncPlanner.KIND_FOLDERS_INDEX
         private const val PEN_PRESETS_GZ_FILE = DriveSyncPlanner.PEN_PRESETS_GZ_FILE
@@ -406,6 +406,13 @@ class DriveSyncManager(
                 _uiState.value = SyncUiState(isSyncing = false, lastError = msg)
                 finishedCleanly = true
                 false
+            } catch (_: OutOfMemoryError) {
+                pdfPageCache.clear()
+                val msg = "Sync stopped: low memory on device"
+                prefsRepo.setLastSync(System.currentTimeMillis(), msg)
+                _uiState.value = SyncUiState(isSyncing = false, lastError = msg)
+                finishedCleanly = true
+                false
             } finally {
                 if (!finishedCleanly && _uiState.value.isSyncing) {
                     _uiState.value = _uiState.value.copy(
@@ -497,6 +504,8 @@ class DriveSyncManager(
         syncUserDatabases(token, appDataItems)
         syncCalendarEvents(token, appDataItems)
         checkpoint()
+        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient).sync(token, appDataItems, ::canApply)
+        checkpoint()
 
         // 6. Optional clean readable PDF backups in visible `My Drive / NoteIt/` (skipped while actively writing unless manual)
         var pdfResult = PdfSyncResult()
@@ -528,7 +537,7 @@ class DriveSyncManager(
             }
         } else if (syncedCount == 0 && pdfResult.uploadedCount == 0) {
             if (pdfResult.skippedLargeNames.isNotEmpty()) {
-                "Up to date (${pdfResult.skippedLargeNames.size} large PDF(s) skipped in auto sync)"
+                "Up to date (${pdfResult.skippedLargeNames.size} large notebook(s) >${DriveSyncPlanner.MAX_VISIBLE_PDF_EXPORT_PAGES}p skipped for PDF backup)"
             } else {
                 "Up to date"
             }
@@ -536,6 +545,9 @@ class DriveSyncManager(
             val parts = mutableListOf<String>()
             if (syncedCount > 0) parts.add("Synced $syncedCount note(s)")
             if (pdfResult.uploadedCount > 0) parts.add("updated ${pdfResult.uploadedCount} PDF(s) in Drive")
+            if (pdfResult.skippedLargeNames.isNotEmpty()) {
+                parts.add("${pdfResult.skippedLargeNames.size} large >${DriveSyncPlanner.MAX_VISIBLE_PDF_EXPORT_PAGES}p skipped for PDF backup")
+            }
             parts.joinToString(", ")
         }
 
@@ -745,10 +757,10 @@ class DriveSyncManager(
             )
             if (!shouldUpload) continue
 
-            // Skip automatic background flattened-PDF export for very large imported PDFs;
-            // on manual Sync Now we allow streaming export + resumable upload so the user sees changes.
-            if (!manual && nb.pdfFileName != null && nb.pageCount > MAX_AUTO_PDF_EXPORT_PAGES) {
-                pendingPdfNotebookIds.add(nb.id)
+            // Skip flattened readable PDF export for large notebooks (>100 pages) regardless of
+            // whether the PDF was imported or inserted, on both auto and manual sync.
+            if (DriveSyncPlanner.shouldSkipVisiblePdfExport(nb.pageCount)) {
+                pendingPdfNotebookIds.remove(nb.id)
                 skippedLargeNames.add(nb.title)
                 continue
             }
@@ -766,6 +778,11 @@ class DriveSyncManager(
             checkpoint()
             val pages = repository.getPages(nb.id)
             if (pages.isEmpty()) continue
+            if (DriveSyncPlanner.shouldSkipVisiblePdfExport(pages.size)) {
+                pendingPdfNotebookIds.remove(nb.id)
+                skippedLargeNames.add(nb.title)
+                continue
+            }
             val tmpPdf = pdfExportManager.exportToTempFile(nb, pages, ::canApply)
             if (tmpPdf == null) {
                 pendingPdfNotebookIds.add(nb.id)

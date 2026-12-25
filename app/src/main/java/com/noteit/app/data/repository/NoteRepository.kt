@@ -40,7 +40,26 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
 import java.io.File
+import java.lang.ref.WeakReference
 import java.util.UUID
+
+// Reuse a live editor's immutable snapshot only when Room reports that exact write.
+// Keep one entry, without pinning either the ink or the serialized page in memory.
+internal class RecentPageWrite(
+    private val notebookId: String,
+    private val pageId: String,
+    private val updatedAt: Long,
+    stored: String,
+    content: PageContent
+) {
+    private val stored = WeakReference(stored)
+    private val content = WeakReference(content)
+
+    fun matchingContent(page: PageEntity): PageContent? =
+        if (page.id == pageId && page.notebookId == notebookId && page.updatedAt == updatedAt &&
+            page.contentJson == stored.get()
+        ) content.get() else null
+}
 
 class NoteRepository(
     private val context: Context,
@@ -506,23 +525,23 @@ class NoteRepository(
         pageDao.updateStrokeCount(pageId, strokeCount)
     }
 
-    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String = withContext(Dispatchers.IO) {
-        savePageContentEncoded(notebookId, pageId, PageContentSerializer.encode(content), content.strokes.size)
-    }
+    @Volatile private var recentWrite: RecentPageWrite? = null
 
-    suspend fun savePageContentEncoded(
-        notebookId: String,
-        pageId: String,
-        encodedJson: String,
-        strokeCount: Int = 0
-    ): String = withContext(Dispatchers.IO) {
-        val now = System.currentTimeMillis()
-        val stored = PageContentStorage.writeIfLarge(pageId, encodedJson, now)
-        db.withTransaction {
-            pageDao.updateContent(pageId, stored, strokeCount, now)
-            notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+    internal fun recentlyWrittenContent(page: PageEntity): PageContent? = recentWrite?.matchingContent(page)
+
+    suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String {
+        val encoded = withContext(Dispatchers.Default) { PageContentSerializer.encode(content) }
+        return withContext(Dispatchers.IO) {
+            val now = System.currentTimeMillis()
+            val stored = PageContentStorage.writeIfLarge(pageId, encoded, now)
+            db.withTransaction {
+                pageDao.updateContent(pageId, stored, content.strokes.size, now)
+                notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+                // Publish before Room dispatches the invalidation to the other pane.
+                recentWrite = RecentPageWrite(notebookId, pageId, now, stored, content)
+            }
+            stored
         }
-        stored
     }
 
     /**
@@ -817,6 +836,31 @@ class NoteRepository(
     suspend fun hardDeleteFolder(id: String) = folderDao.hardDelete(id)
     suspend fun awaitPendingSaves() {
         persistScope.coroutineContext[Job]?.children?.toList()?.forEach { it.join() }
+    }
+
+    suspend fun acknowledgeUpload(
+        expected: NotebookEntity,
+        driveFileId: String,
+        remoteRevision: String,
+        driveSourcePdfFileId: String?,
+        lastSyncedAt: Long,
+        fingerprints: String
+    ) = db.withTransaction {
+        val current = notebookDao.getById(expected.id) ?: return@withTransaction
+        if (current.remoteRevision != expected.remoteRevision) return@withTransaction
+        val unchangedLocally = current.localRevision == expected.localRevision &&
+            current.isDeleted == expected.isDeleted &&
+            NotebookHistory.state(notebookDao.eventsFor(expected.id)) ==
+            (if (expected.isDeleted) NotebookState.TRASHED else NotebookState.ACTIVE)
+        notebookDao.updateSyncMetadata(
+            id = expected.id,
+            driveFileId = driveFileId,
+            remoteRevision = remoteRevision,
+            driveSourcePdfFileId = driveSourcePdfFileId,
+            lastSyncedAt = lastSyncedAt,
+            syncStatus = if (unchangedLocally) SyncStatus.SYNCED.name else current.syncStatus
+        )
+        notebookDao.putBase(NotebookBase(expected.id, fingerprints))
     }
 
     suspend fun commitSync(

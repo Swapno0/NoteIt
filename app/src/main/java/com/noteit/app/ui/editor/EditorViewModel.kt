@@ -1652,6 +1652,19 @@ class EditorViewModel(
         }
     }
 
+    fun savePdfToUri(uri: Uri) {
+        val nb = _state.value.notebook ?: return
+        viewModelScope.launch {
+            _state.value = _state.value.copy(statusMessage = "Saving PDF…")
+            flushSaveSuspending()
+            val pages = repo.getPages(nb.id)
+            val ok = container.pdfExportManager.exportToUri(nb, pages, uri)
+            _state.value = _state.value.copy(
+                statusMessage = if (ok) "Saved as PDF" else "Could not save PDF"
+            )
+        }
+    }
+
     fun syncNow() {
         viewModelScope.launch {
             flushSaveSuspending()
@@ -1677,10 +1690,7 @@ class EditorViewModel(
             val pendingIds = synchronized(dirtyPageIds) { dirtyPageIds.toList() }
             for (id in pendingIds) {
                 val latest = pageContentCache.get(id) ?: if (id == pageId) content else continue
-                val encoded = withContext(Dispatchers.Default) {
-                    PageContentSerializer.encode(latest)
-                }
-                val stored = repo.savePageContentEncoded(notebookId, id, encoded, latest.strokes.size)
+                val stored = repo.savePageContent(notebookId, id, latest)
                 lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored))
                 if (pageContentCache.get(id) === latest) {
                     dirtyPageIds.remove(id)
@@ -1698,10 +1708,7 @@ class EditorViewModel(
         }
         for (pageId in pendingIds) {
             val content = pageContentCache.get(pageId) ?: continue
-            val encoded = withContext(Dispatchers.Default) {
-                PageContentSerializer.encode(content)
-            }
-            val stored = repo.savePageContentEncoded(notebookId, pageId, encoded, content.strokes.size)
+            val stored = repo.savePageContent(notebookId, pageId, content)
             lastSavedFingerprintByPage.put(pageId, computeContentFingerprint(stored))
         }
     }

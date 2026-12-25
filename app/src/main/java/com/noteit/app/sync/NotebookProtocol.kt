@@ -66,6 +66,15 @@ internal val NotebookEntity.dirty: Boolean get() =
 /** A compact common ancestor. No handwriting or image data is retained here. */
 @Serializable
 internal data class NotebookFingerprint(val metadata: String, val pages: Map<String, String>) {
+    fun digest(): String = Companion.digest(
+        buildString {
+            append(metadata)
+            for ((id, hash) in pages.entries.sortedBy { it.key }) {
+                append('\n').append(id).append('=').append(hash)
+            }
+        }
+    )
+
     companion object {
         private val json = PageContentSerializer.json
         private fun digest(raw: String): String = java.util.Base64.getEncoder().encodeToString(
@@ -80,6 +89,35 @@ internal data class NotebookFingerprint(val metadata: String, val pages: Map<Str
             )
         }
     }
+}
+
+internal enum class CompareResolution { ACKNOWLEDGE_EQUAL, UPLOAD_LOCAL, APPLY_REMOTE, MERGE_OR_CONFLICT }
+
+internal object PendingUploadHistory {
+    const val MAX_ENTRIES = 16
+
+    fun parse(raw: String?): Set<String> =
+        raw.orEmpty().lineSequence().filter { it.isNotBlank() }.toSet()
+
+    fun append(existing: String?, digest: String, maxEntries: Int = MAX_ENTRIES): String {
+        val entries = existing.orEmpty().lineSequence().filter { it.isNotBlank() }.toMutableList()
+        entries.remove(digest)
+        entries.add(digest)
+        return entries.takeLast(maxEntries).joinToString("\n")
+    }
+}
+
+internal fun resolveCompare(
+    left: NotebookFingerprint,
+    right: NotebookFingerprint,
+    base: NotebookFingerprint?,
+    pendingSelfUploads: Set<String>
+): CompareResolution = when {
+    left == right -> CompareResolution.ACKNOWLEDGE_EQUAL
+    right == base -> CompareResolution.UPLOAD_LOCAL
+    right.digest() in pendingSelfUploads -> CompareResolution.UPLOAD_LOCAL
+    left == base -> CompareResolution.APPLY_REMOTE
+    else -> CompareResolution.MERGE_OR_CONFLICT
 }
 
 /** Only merge when both devices retained the same page identities. A reorder changes

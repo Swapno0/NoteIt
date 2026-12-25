@@ -377,9 +377,13 @@ data class FoldersIndexPayload(
 )
 
 @Serializable
+enum class EditorTabKind { NOTEBOOK, DOCUMENT }
+
+@Serializable
 data class EditorTab(
     val notebookId: String,
-    val lastPageIndex: Int = 0
+    val lastPageIndex: Int = 0,
+    val kind: EditorTabKind = EditorTabKind.NOTEBOOK
 )
 
 @Serializable
@@ -387,16 +391,22 @@ data class EditorTabsState(
     val tabs: List<EditorTab> = emptyList(),
     val activeNotebookId: String? = null
 ) {
-    fun openTab(notebookId: String): EditorTabsState {
+    fun openTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK): EditorTabsState {
         val existing = tabs.any { it.notebookId == notebookId }
-        val nextTabs = if (existing) tabs else tabs + EditorTab(notebookId = notebookId)
+        val nextTabs = if (existing) tabs else tabs + EditorTab(notebookId = notebookId, kind = kind)
         return EditorTabsState(tabs = nextTabs, activeNotebookId = notebookId)
     }
 
-    fun selectTab(notebookId: String): EditorTabsState {
-        if (tabs.none { it.notebookId == notebookId }) return openTab(notebookId)
+    fun selectTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK): EditorTabsState {
+        if (tabs.none { it.notebookId == notebookId }) return openTab(notebookId, kind)
         return copy(activeNotebookId = notebookId)
     }
+
+    fun tabKindFor(id: String): EditorTabKind =
+        tabs.firstOrNull { it.notebookId == id }?.kind ?: EditorTabKind.NOTEBOOK
+
+    fun activeTab(): EditorTab? =
+        activeNotebookId?.let { id -> tabs.firstOrNull { it.notebookId == id } } ?: tabs.lastOrNull()
 
     fun updatePageIndex(notebookId: String, pageIndex: Int): EditorTabsState {
         val safePage = pageIndex.coerceAtLeast(0)
@@ -424,8 +434,11 @@ data class EditorTabsState(
         return EditorTabsState(tabs = remaining, activeNotebookId = nextActive)
     }
 
-    fun pruneMissing(validNotebookIds: Set<String>): EditorTabsState {
-        val remaining = tabs.filter { it.notebookId in validNotebookIds }
+    fun pruneMissing(validNotebookIds: Set<String>, validDocumentIds: Set<String>? = null): EditorTabsState {
+        val remaining = tabs.filter {
+            (it.kind == EditorTabKind.NOTEBOOK && it.notebookId in validNotebookIds) ||
+                (it.kind == EditorTabKind.DOCUMENT && (validDocumentIds == null || it.notebookId in validDocumentIds))
+        }
         if (remaining.size == tabs.size && (activeNotebookId == null || remaining.any { it.notebookId == activeNotebookId })) {
             return this
         }

@@ -51,6 +51,7 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DeleteForever
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
@@ -95,6 +96,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -123,6 +125,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncStatus
+import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.formatRelativeTime
 import com.noteit.app.ui.components.parseHexColor
@@ -144,7 +147,9 @@ fun LibraryScreen(
     openTabCount: Int = 0,
     onResumeTabs: () -> Unit = {},
     onOpenNotebook: (String) -> Unit,
+    onOpenDocument: (String) -> Unit = {},
     onOpenSettings: () -> Unit,
+    onOpenDocuments: () -> Unit = {},
     databaseContent: @Composable (databaseId: String, isWideScreen: Boolean, onOpenDrawer: () -> Unit) -> Unit = { _, _, _ -> },
     calendarContent: @Composable (isWideScreen: Boolean, onOpenDrawer: () -> Unit, onOpenDatabase: (String) -> Unit) -> Unit = { _, _, _ -> }
 ) {
@@ -160,6 +165,9 @@ fun LibraryScreen(
     var activeDestination by remember { mutableStateOf<WorkspaceDestination>(WorkspaceDestination.Notes) }
     var newDatabaseFolderId by remember { mutableStateOf<String?>(null) }
     var moveDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
+    var moveDocumentTarget by remember { mutableStateOf<com.noteit.app.documents.DocumentSummary?>(null) }
+    var confirmDeleteDocument by remember { mutableStateOf<com.noteit.app.documents.DocumentSummary?>(null) }
+    var confirmDeleteForeverDocument by remember { mutableStateOf<com.noteit.app.documents.DocumentSummary?>(null) }
     var showCreateMenu by remember { mutableStateOf(false) }
     var showNewDatabaseDialog by remember { mutableStateOf(false) }
     var editDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
@@ -259,14 +267,23 @@ fun LibraryScreen(
         }
     }
 
-    fun sharePdfFile(file: java.io.File) {
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    var pendingSavePdfId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingSavePdfIsDoc by rememberSaveable { mutableStateOf(false) }
+
+    val savePdfLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    ) { uri ->
+        val targetId = pendingSavePdfId
+        val isDoc = pendingSavePdfIsDoc
+        pendingSavePdfId = null
+        if (uri != null && targetId != null) {
+            if (isDoc) viewModel.saveDocumentPdfToUri(targetId, uri)
+            else viewModel.saveNotebookPdfToUri(targetId, uri)
         }
-        context.startActivity(Intent.createChooser(intent, "Export PDF"))
+    }
+
+    fun sharePdfFile(file: java.io.File) {
+        PdfExportManager.sharePdfFile(context, file)
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -278,6 +295,7 @@ fun LibraryScreen(
         }
         val sidebarContent: @Composable () -> Unit = {
             LibrarySidebar(
+                onOpenDocuments = onOpenDocuments,
                 state = state,
                 activeDestination = activeDestination,
                 hidden = sidebar.hidden,
@@ -374,6 +392,10 @@ fun LibraryScreen(
                                 DropdownMenuItem(text = { Text("New notebook") }, onClick = {
                                     showCreateMenu = false
                                     showNewNotebookDialog = true
+                                })
+                                DropdownMenuItem(text = { Text("New document") }, onClick = {
+                                    showCreateMenu = false
+                                    viewModel.createDocument(state.selectedFolderId) { id -> onOpenDocument(id) }
                                 })
                                 DropdownMenuItem(text = { Text("New database") }, onClick = {
                                     showCreateMenu = false
@@ -645,7 +667,7 @@ fun LibraryScreen(
                     }
 
                     // Main shelf area
-                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty() && state.childDatabases.isEmpty()) {
+                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty() && state.childDocuments.isEmpty() && state.trashedDocuments.isEmpty() && state.childDatabases.isEmpty()) {
                         EmptyShelfState(
                             filter = state.filter,
                             hasSearch = state.searchQuery.isNotBlank(),
@@ -692,7 +714,7 @@ fun LibraryScreen(
                             if (state.notebooks.isNotEmpty()) {
                                 item(key = "hdr-notebooks", span = { GridItemSpan(maxLineSpan) }) {
                                     ShelfSectionHeader(
-                                        title = if (state.filter == LibraryFilter.TRASH) "Trash" else "Notebooks",
+                                        title = "Notebooks",
                                         count = state.notebooks.size,
                                         topSpacing = state.childFolders.isNotEmpty()
                                     )
@@ -722,9 +744,67 @@ fun LibraryScreen(
                                         onMove = { moveNotebookTarget = nb },
                                         onDuplicate = { viewModel.duplicateNotebook(nb.id) },
                                         onExportPdf = { viewModel.exportPdfToCache(nb.id) { sharePdfFile(it) } },
+                                        onSaveAsPdf = {
+                                            pendingSavePdfId = nb.id
+                                            pendingSavePdfIsDoc = false
+                                            savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(nb.title))
+                                        },
                                         onTrash = { confirmTrashNotebook = nb },
                                         onRestore = { viewModel.restoreFromTrash(nb.id) },
                                         onDeleteForever = { confirmDeleteForeverNotebook = nb }
+                                    )
+                                }
+                            }
+                            if (state.childDocuments.isNotEmpty() && !selectionMode) {
+                                item(key = "hdr-documents", span = { GridItemSpan(maxLineSpan) }) {
+                                    ShelfSectionHeader(
+                                        title = "Documents",
+                                        count = state.childDocuments.size,
+                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()
+                                    )
+                                }
+                                items(
+                                    state.childDocuments,
+                                    key = { "doc-${it.id}" },
+                                    span = { GridItemSpan(if (gridView) 1 else maxLineSpan) }
+                                ) { doc ->
+                                    com.noteit.app.documents.DocumentShelfItem(
+                                        grid = gridView,
+                                        document = doc,
+                                        onOpen = { onOpenDocument(doc.id) },
+                                        onMove = { moveDocumentTarget = doc },
+                                        onExportPdf = { viewModel.exportDocumentPdfToCache(doc.id) { sharePdfFile(it) } },
+                                        onSaveAsPdf = {
+                                            pendingSavePdfId = doc.id
+                                            pendingSavePdfIsDoc = true
+                                            savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(doc.title, fallback = "document"))
+                                        },
+                                        onDelete = { confirmDeleteDocument = doc }
+                                    )
+                                }
+                            }
+                            if (state.filter == LibraryFilter.TRASH && state.trashedDocuments.isNotEmpty() && !selectionMode) {
+                                item(key = "hdr-trash-documents", span = { GridItemSpan(maxLineSpan) }) {
+                                    ShelfSectionHeader(
+                                        title = "Documents",
+                                        count = state.trashedDocuments.size,
+                                        topSpacing = state.notebooks.isNotEmpty()
+                                    )
+                                }
+                                items(
+                                    state.trashedDocuments,
+                                    key = { "trash-doc-${it.id}" },
+                                    span = { GridItemSpan(if (gridView) 1 else maxLineSpan) }
+                                ) { doc ->
+                                    com.noteit.app.documents.DocumentShelfItem(
+                                        grid = gridView,
+                                        document = doc,
+                                        isTrash = true,
+                                        onOpen = {},
+                                        onMove = {},
+                                        onDelete = {},
+                                        onRestore = { viewModel.restoreDocument(doc.id) },
+                                        onDeleteForever = { confirmDeleteForeverDocument = doc }
                                     )
                                 }
                             }
@@ -733,7 +813,7 @@ fun LibraryScreen(
                                     ShelfSectionHeader(
                                         title = "Databases",
                                         count = state.childDatabases.size,
-                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()
+                                        topSpacing = state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty() || state.childDocuments.isNotEmpty()
                                     )
                                 }
                                 items(state.childDatabases, key = { "database-${it.id}" }) { database ->
@@ -918,6 +998,45 @@ fun LibraryScreen(
         )
     }
 
+    moveDocumentTarget?.let { target ->
+        MoveToFolderDialog(
+            dialogTitle = "Move Document",
+            folders = state.folders,
+            currentFolderId = target.folderId,
+            onDismiss = { moveDocumentTarget = null },
+            onSelect = { folderId ->
+                viewModel.moveDocument(target.id, folderId)
+                moveDocumentTarget = null
+            }
+        )
+    }
+
+    confirmDeleteDocument?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Move to Trash?",
+            message = "Move \"${target.title.ifBlank { "Untitled document" }}\" to Trash? You can restore it anytime from Trash.",
+            confirmLabel = "Move to Trash",
+            onConfirm = {
+                viewModel.deleteDocument(target.id)
+                confirmDeleteDocument = null
+            },
+            onDismiss = { confirmDeleteDocument = null }
+        )
+    }
+
+    confirmDeleteForeverDocument?.let { target ->
+        ConfirmDeleteDialog(
+            title = "Delete Forever?",
+            message = "Permanently delete \"${target.title.ifBlank { "Untitled document" }}\"? This cannot be undone.",
+            confirmLabel = "Delete Forever",
+            onConfirm = {
+                viewModel.deleteDocumentPermanently(target.id)
+                confirmDeleteForeverDocument = null
+            },
+            onDismiss = { confirmDeleteForeverDocument = null }
+        )
+    }
+
     moveDatabaseTarget?.let { target ->
         MoveToFolderDialog(
             dialogTitle = "Move Database",
@@ -1047,9 +1166,9 @@ fun LibraryScreen(
         ConfirmDeleteDialog(
             title = "Empty Trash?",
             message = if (state.hasOfflineEdits) {
-                "Trash includes offline edits saved only on this device. Permanently delete all ${state.trashCount} notebooks?"
+                "Trash includes offline edits saved only on this device. Permanently delete all ${state.trashCount} item(s)?"
             } else {
-                "Permanently delete all ${state.trashCount} notebook(s) in Trash? This cannot be undone."
+                "Permanently delete all ${state.trashCount} item(s) in Trash? This cannot be undone."
             },
             confirmLabel = "Empty Trash",
             onConfirm = {
@@ -1208,6 +1327,7 @@ private fun NotebookShelfItem(
     onMove: () -> Unit,
     onDuplicate: () -> Unit,
     onExportPdf: () -> Unit,
+    onSaveAsPdf: () -> Unit,
     onTrash: () -> Unit,
     onRestore: () -> Unit,
     onDeleteForever: () -> Unit
@@ -1239,6 +1359,7 @@ private fun NotebookShelfItem(
                     onMove = onMove,
                     onDuplicate = onDuplicate,
                     onExportPdf = onExportPdf,
+                    onSaveAsPdf = onSaveAsPdf,
                     onTrash = onTrash,
                     onRestore = onRestore,
                     onDeleteForever = onDeleteForever
@@ -1520,6 +1641,7 @@ private fun NotebookMenu(
     onMove: () -> Unit,
     onDuplicate: () -> Unit,
     onExportPdf: () -> Unit,
+    onSaveAsPdf: () -> Unit,
     onTrash: () -> Unit,
     onRestore: () -> Unit,
     onDeleteForever: () -> Unit
@@ -1556,6 +1678,11 @@ private fun NotebookMenu(
                 text = { Text("Export PDF") },
                 leadingIcon = { Icon(Icons.Default.Share, null) },
                 onClick = { onDismiss(); onExportPdf() }
+            )
+            DropdownMenuItem(
+                text = { Text("Save as PDF") },
+                leadingIcon = { Icon(Icons.Default.Download, null) },
+                onClick = { onDismiss(); onSaveAsPdf() }
             )
             HorizontalDivider()
             DropdownMenuItem(
@@ -1845,7 +1972,7 @@ private fun AppearanceDialog(
 }
 
 @Composable
-private fun MoveToFolderDialog(
+internal fun MoveToFolderDialog(
     dialogTitle: String = "Move to Folder",
     folders: List<FolderEntity>,
     currentFolderId: String?,

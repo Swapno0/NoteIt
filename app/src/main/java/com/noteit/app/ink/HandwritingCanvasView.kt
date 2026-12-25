@@ -894,6 +894,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val jumped = indexJumped || (currentPageId != null && sheet.pageId != currentPageId)
         if (jumped) {
             cancelPagePress()
+            resetPdfTextGestureState()
             finalizeOrCancelPageTransientWorkBeforeSwitch()
             flushWetStrokesBeforeTransform()
             contentVersion = -1L
@@ -1359,6 +1360,150 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    var pdfTextOverlay: com.noteit.app.pdf.PdfTextOverlay? = null
+        set(value) {
+            if (field != value) {
+                field = value
+                if (value == null || !value.isSelection || value.rectangles.isEmpty()) {
+                    pdfHandlesVisible = false
+                    reportPdfAnchorIfChanged(null)
+                }
+                invalidate()
+            }
+        }
+    var onPdfSelectionHandleDrag: ((isStartHandle: Boolean, normX: Float, normY: Float) -> Unit)? = null
+    var onPdfLongPressDrag: ((normX: Float, normY: Float) -> Unit)? = null
+    var onPdfSelectionDragStateChanged: ((dragging: Boolean) -> Unit)? = null
+    var onPdfSelectionDismiss: (() -> Unit)? = null
+    var onPdfSelectionAnchorChanged: ((RectF?) -> Unit)? = null
+
+    private enum class PdfDragMode { NONE, START_HANDLE, END_HANDLE }
+
+    private val pdfSearchMatchPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x77F59E0B
+        style = Paint.Style.FILL
+    }
+    private val pdfSearchMatchBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFFD97706.toInt()
+        style = Paint.Style.STROKE
+    }
+    private val pdfSearchOtherPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0x44FFCA28
+        style = Paint.Style.FILL
+    }
+    private val pdfSelectionFillPaint = Paint().apply {
+        color = 0x472563EB
+        style = Paint.Style.FILL
+    }
+    private val pdfHandleFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xFF2563EB.toInt()
+        style = Paint.Style.FILL
+    }
+    private val pdfHandleStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        style = Paint.Style.STROKE
+        strokeWidth = 1.5f * context.resources.displayMetrics.density
+    }
+    private val pdfTextHighlightRect = RectF()
+    private val pdfHandlePath = Path()
+    private val pdfHandlePt = FloatArray(2)
+    private val pdfAnchorScratch = RectF()
+    private val pdfHandleRectScratch = RectF()
+
+    private var pdfDragMode = PdfDragMode.NONE
+    private var pdfDragFingerOffsetY = 0f
+    private var pdfLongPressDragActive = false
+    private var lastLongPressViewX = 0f
+    private var lastLongPressViewY = 0f
+    private var pdfHandlesVisible = false
+    private var pdfStartHandleX = 0f
+    private var pdfStartHandleY = 0f
+    private var pdfStartLineCenterY = 0f
+    private var pdfEndHandleX = 0f
+    private var pdfEndHandleY = 0f
+    private var pdfEndLineCenterY = 0f
+    private val lastReportedAnchor = RectF()
+    private var hasReportedAnchor = false
+
+    private fun reportPdfAnchorIfChanged(anchor: RectF?) {
+        if (anchor == null) {
+            if (hasReportedAnchor) {
+                hasReportedAnchor = false
+                lastReportedAnchor.setEmpty()
+                post { onPdfSelectionAnchorChanged?.invoke(null) }
+            }
+            return
+        }
+        val changed = !hasReportedAnchor ||
+            abs(anchor.left - lastReportedAnchor.left) >= 2f ||
+            abs(anchor.top - lastReportedAnchor.top) >= 2f ||
+            abs(anchor.right - lastReportedAnchor.right) >= 2f ||
+            abs(anchor.bottom - lastReportedAnchor.bottom) >= 2f
+        if (changed) {
+            hasReportedAnchor = true
+            lastReportedAnchor.set(anchor)
+            val copy = RectF(anchor)
+            post { onPdfSelectionAnchorChanged?.invoke(copy) }
+        }
+    }
+
+    private fun resetPdfTextGestureState() {
+        val wasDragging = pdfDragMode != PdfDragMode.NONE || pdfLongPressDragActive
+        pdfDragMode = PdfDragMode.NONE
+        pdfLongPressDragActive = false
+        consumedPagePress = false
+        if (wasDragging) {
+            onPdfSelectionDragStateChanged?.invoke(false)
+        }
+    }
+
+    private fun drawPdfTeardropHandle(
+        canvas: Canvas,
+        tipX: Float,
+        tipY: Float,
+        lineTopY: Float,
+        isStart: Boolean,
+        density: Float
+    ) {
+        val radius = 10f * density
+        val caretStroke = 2f * density
+        val prevWidth = pdfHandleFillPaint.strokeWidth
+        pdfHandleFillPaint.strokeWidth = caretStroke
+        canvas.drawLine(tipX, lineTopY, tipX, tipY, pdfHandleFillPaint)
+        pdfHandleFillPaint.strokeWidth = prevWidth
+
+        // Drop extends downward and leans slightly outward away from the selected text.
+        val cx = if (isStart) tipX - radius else tipX + radius
+        val cy = tipY + radius * 1.1f
+        pdfHandlePath.rewind()
+        if (isStart) {
+            pdfHandlePath.moveTo(tipX, tipY)
+            pdfHandlePath.cubicTo(tipX, tipY + radius * 0.65f, cx - radius, cy - radius * 0.9f, cx - radius, cy)
+            pdfHandlePath.cubicTo(cx - radius, cy + radius * 0.62f, cx - radius * 0.55f, cy + radius, cx, cy + radius)
+            pdfHandlePath.cubicTo(cx + radius * 0.58f, cy + radius, cx + radius, cy + radius * 0.55f, cx + radius, cy)
+            pdfHandlePath.cubicTo(cx + radius, cy - radius * 0.55f, tipX, tipY + radius * 0.35f, tipX, tipY)
+        } else {
+            pdfHandlePath.moveTo(tipX, tipY)
+            pdfHandlePath.cubicTo(tipX, tipY + radius * 0.65f, cx + radius, cy - radius * 0.9f, cx + radius, cy)
+            pdfHandlePath.cubicTo(cx + radius, cy + radius * 0.62f, cx + radius * 0.55f, cy + radius, cx, cy + radius)
+            pdfHandlePath.cubicTo(cx - radius * 0.58f, cy + radius, cx - radius, cy + radius * 0.55f, cx - radius, cy)
+            pdfHandlePath.cubicTo(cx - radius, cy - radius * 0.55f, tipX, tipY + radius * 0.35f, tipX, tipY)
+        }
+        pdfHandlePath.close()
+        canvas.drawPath(pdfHandlePath, pdfHandleFillPaint)
+        canvas.drawPath(pdfHandlePath, pdfHandleStrokePaint)
+
+        if (isStart) {
+            pdfStartHandleX = cx
+            pdfStartHandleY = cy
+            pdfStartLineCenterY = (lineTopY + tipY) * 0.5f
+        } else {
+            pdfEndHandleX = cx
+            pdfEndHandleY = cy
+            pdfEndLineCenterY = (lineTopY + tipY) * 0.5f
+        }
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val isLastPage = pageAt(currentPageIndex + 1) == null
@@ -1402,6 +1547,26 @@ class HandwritingCanvasView(context: Context) : View(context) {
             renderNodeScaleMatrix.setScale(totalScale, totalScale)
             renderCommittedPageVector(canvas, isDarkPaper, renderNodeScaleMatrix, visiblePageRect)
             cacheDirty = false
+        }
+
+        pdfTextOverlay?.takeIf { it.pageId == currentPageId }?.let { overlay ->
+            if (!overlay.isSelection) {
+                for (r in overlay.secondaryRectangles) {
+                    pdfTextHighlightRect.set(r.left * pageWidth, r.top * pageHeight, r.right * pageWidth, r.bottom * pageHeight)
+                    canvas.drawRect(pdfTextHighlightRect, pdfSearchOtherPaint)
+                }
+                pdfSearchMatchBorderPaint.strokeWidth = 1.5f / totalScale
+                for (r in overlay.rectangles) {
+                    pdfTextHighlightRect.set(r.left * pageWidth, r.top * pageHeight, r.right * pageWidth, r.bottom * pageHeight)
+                    canvas.drawRect(pdfTextHighlightRect, pdfSearchMatchPaint)
+                    canvas.drawRect(pdfTextHighlightRect, pdfSearchMatchBorderPaint)
+                }
+            } else {
+                for (r in overlay.rectangles) {
+                    pdfTextHighlightRect.set(r.left * pageWidth, r.top * pageHeight, r.right * pageWidth, r.bottom * pageHeight)
+                    canvas.drawRect(pdfTextHighlightRect, pdfSelectionFillPaint)
+                }
+            }
         }
 
         // Draw resolution-independent pure-vector live ink layer (silky 120Hz at any zoom!)
@@ -1672,6 +1837,48 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.restore()
         }
 
+        // Screen-space teardrop handles for active PDF text selection (constant dp size at any zoom, unclipped at edges).
+        val activePdfOverlay = pdfTextOverlay
+        if (activePdfOverlay != null &&
+            activePdfOverlay.isSelection &&
+            activePdfOverlay.pageId == currentPageId &&
+            activePdfOverlay.rectangles.isNotEmpty()
+        ) {
+            val rects = activePdfOverlay.rectangles
+            pdfAnchorScratch.set(Float.MAX_VALUE, Float.MAX_VALUE, -Float.MAX_VALUE, -Float.MAX_VALUE)
+            for (r in rects) {
+                pdfHandleRectScratch.set(r.left * pageWidth, r.top * pageHeight, r.right * pageWidth, r.bottom * pageHeight)
+                drawMatrix.mapRect(pdfHandleRectScratch)
+                pdfAnchorScratch.union(pdfHandleRectScratch)
+            }
+            val density = resources.displayMetrics.density
+            val first = rects.first()
+            pdfHandlePt[0] = first.left * pageWidth
+            pdfHandlePt[1] = first.top * pageHeight
+            drawMatrix.mapPoints(pdfHandlePt)
+            val startTopY = pdfHandlePt[1]
+            pdfHandlePt[0] = first.left * pageWidth
+            pdfHandlePt[1] = first.bottom * pageHeight
+            drawMatrix.mapPoints(pdfHandlePt)
+            drawPdfTeardropHandle(canvas, pdfHandlePt[0], pdfHandlePt[1], startTopY, isStart = true, density = density)
+
+            val last = rects.last()
+            pdfHandlePt[0] = last.right * pageWidth
+            pdfHandlePt[1] = last.top * pageHeight
+            drawMatrix.mapPoints(pdfHandlePt)
+            val endTopY = pdfHandlePt[1]
+            pdfHandlePt[0] = last.right * pageWidth
+            pdfHandlePt[1] = last.bottom * pageHeight
+            drawMatrix.mapPoints(pdfHandlePt)
+            drawPdfTeardropHandle(canvas, pdfHandlePt[0], pdfHandlePt[1], endTopY, isStart = false, density = density)
+
+            pdfHandlesVisible = true
+            reportPdfAnchorIfChanged(pdfAnchorScratch)
+        } else {
+            pdfHandlesVisible = false
+            reportPdfAnchorIfChanged(null)
+        }
+
         canvas.restore()
 
         // Lightweight S Pen hover cursor ring in screen space (follows across all pages, fades with AXIS_DISTANCE)
@@ -1902,6 +2109,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             isMultiTouchGesture || fingerMovedSignificantly && isFingerSwipingPage ||
             fingerControllingImage && (imageGestureMoved || imageResizeCorner >= 0)) return@Runnable
         consumedPagePress = true
+        lastLongPressViewX = press.viewX
+        lastLongPressViewY = press.viewY
+        pdfLongPressDragActive = false
         isFingerSwipingPage = false
         velocityTracker?.recycle()
         velocityTracker = null
@@ -1932,8 +2142,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
         if (action == MotionEvent.ACTION_DOWN) consumedPagePress = false
         pendingPagePress?.let { press ->
+            val tool = event.getToolType(0)
             if (action != MotionEvent.ACTION_MOVE || event.pointerCount != 1 ||
-                event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER ||
+                (tool != MotionEvent.TOOL_TYPE_FINGER && tool != MotionEvent.TOOL_TYPE_MOUSE) ||
                 hypot(event.x - press.viewX, event.y - press.viewY) > viewConfig.scaledTouchSlop ||
                 event.getTouchMajor(0) > PALM_TOUCH_MAJOR_DP * resources.displayMetrics.density) {
                 cancelPagePress()
@@ -1956,6 +2167,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
             if (stylusAction == MotionEvent.ACTION_DOWN) {
                 clearStylusHover()
+                if (pdfTextOverlay?.isSelection == true) {
+                    onPdfSelectionDismiss?.invoke()
+                }
                 // Cancel any accidental palm/finger swipe or block drag when S-Pen touches down
                 isFingerSwipingPage = false
                 val onPage = focusAt(event.getX(stylusIndex), event.getY(stylusIndex))
@@ -2029,8 +2243,56 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return true
         }
 
-        // The up event after a menu must not trigger a tap, fling or deselection.
-        if (consumedPagePress) return true
+        // Active PDF selection handle drag (allows 2nd finger to fall through to pinch-to-zoom).
+        if (pdfDragMode != PdfDragMode.NONE) {
+            if (action == MotionEvent.ACTION_POINTER_DOWN) {
+                pdfDragMode = PdfDragMode.NONE
+                onPdfSelectionDragStateChanged?.invoke(false)
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                val (px, py) = screenToPage(event.x, event.y - pdfDragFingerOffsetY)
+                if (pageWidth > 0f && pageHeight > 0f) {
+                    onPdfSelectionHandleDrag?.invoke(
+                        pdfDragMode == PdfDragMode.START_HANDLE,
+                        (px / pageWidth).coerceIn(0f, 1f),
+                        (py / pageHeight).coerceIn(0f, 1f)
+                    )
+                }
+                return true
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                pdfDragMode = PdfDragMode.NONE
+                onPdfSelectionDragStateChanged?.invoke(false)
+                return true
+            }
+        }
+
+        // Continuous drag right after long-press extends the PDF text selection smoothly.
+        if (consumedPagePress) {
+            when (action) {
+                MotionEvent.ACTION_MOVE -> if (event.pointerCount == 1) {
+                    if (!pdfLongPressDragActive &&
+                        hypot(event.x - lastLongPressViewX, event.y - lastLongPressViewY) > viewConfig.scaledTouchSlop * 0.5f
+                    ) {
+                        pdfLongPressDragActive = true
+                        onPdfSelectionDragStateChanged?.invoke(true)
+                    }
+                    if (pdfLongPressDragActive && pageWidth > 0f && pageHeight > 0f) {
+                        val (px, py) = screenToPage(event.x, event.y)
+                        onPdfLongPressDrag?.invoke(
+                            (px / pageWidth).coerceIn(0f, 1f),
+                            (py / pageHeight).coerceIn(0f, 1f)
+                        )
+                    }
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (pdfLongPressDragActive) {
+                        pdfLongPressDragActive = false
+                        onPdfSelectionDragStateChanged?.invoke(false)
+                    }
+                    consumedPagePress = false
+                }
+            }
+            return true
+        }
 
         // Priority 2: Multi-touch pan and pinch-to-zoom
         if (event.pointerCount >= 2 || isMultiTouchGesture) {
@@ -2053,6 +2315,29 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
         }
 
+        // Check PDF selection teardrop handles before scrolling or drawing so dragging handles always works.
+        if (action == MotionEvent.ACTION_DOWN && pdfHandlesVisible) {
+            val density = resources.displayMetrics.density
+            val hitRadius = 28f * density
+            val dStart = hypot(event.x - pdfStartHandleX, event.y - pdfStartHandleY)
+            val dEnd = hypot(event.x - pdfEndHandleX, event.y - pdfEndHandleY)
+            val minDist = min(dStart, dEnd)
+            if (minDist <= hitRadius) {
+                val isStart = dStart <= dEnd
+                pdfDragMode = if (isStart) PdfDragMode.START_HANDLE else PdfDragMode.END_HANDLE
+                val targetLineCenterY = if (isStart) pdfStartLineCenterY else pdfEndLineCenterY
+                pdfDragFingerOffsetY = (event.y - targetLineCenterY).coerceIn(0f, 36f * density)
+                val haptic = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                    HapticFeedbackConstants.TEXT_HANDLE_MOVE
+                } else {
+                    HapticFeedbackConstants.CLOCK_TICK
+                }
+                performHapticFeedback(haptic)
+                onPdfSelectionDragStateChanged?.invoke(true)
+                return true
+            }
+        }
+
         val allowNonStylusDrawing = toolConfig.palmRejectionMode == PalmRejectionMode.OFF ||
             (isMouse && toolConfig.palmRejectionMode != PalmRejectionMode.STYLUS_ONLY)
         val navigate = !allowNonStylusDrawing || toolConfig.toolType == ToolType.HAND
@@ -2069,7 +2354,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 fingerControllingBlock = isPointOnNotionBlockOrHandle(px, py)
                 fingerDraggingCapturedRegion = !fingerControllingBlock && isPointInCapturedRegion(px, py)
                 fingerControllingImage = !fingerControllingBlock && !fingerDraggingCapturedRegion && isPointOnSelectedImageOrHandle(px, py)
-                if (!fingerControllingBlock && !fingerDraggingCapturedRegion && pointerToolType == MotionEvent.TOOL_TYPE_FINGER) {
+                if (!fingerControllingBlock && !fingerDraggingCapturedRegion &&
+                    (pointerToolType == MotionEvent.TOOL_TYPE_FINGER || pointerToolType == MotionEvent.TOOL_TYPE_MOUSE)
+                ) {
                     schedulePagePress(event, px, py)
                 }
             }
@@ -2241,6 +2528,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
 
                 if (!fingerMovedSignificantly) {
+                    if (pdfTextOverlay?.isSelection == true) {
+                        onPdfSelectionDismiss?.invoke()
+                        invalidate()
+                        return
+                    }
                     // Tap on empty canvas clears selected Notion block outline
                     val hit = LassoGeometry.hitTestBlock(pageContent.blocks, px, py)
                     if (hit != null) {
@@ -3733,6 +4025,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (!hasWindowFocus) {
             cancelPagePress()
+            resetPdfTextGestureState()
             clearStylusHover()
         }
     }
@@ -3744,6 +4037,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         cancelPagePress()
+        resetPdfTextGestureState()
         StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
         clearStylusHover()
         snapHandler.removeCallbacks(snapRunnable)
@@ -3859,6 +4153,12 @@ fun HandwritingCanvas(
     onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
     onCaptureDragCancel: () -> Unit = {},
     enableFrontBuffer: Boolean = true,
+    pdfTextOverlay: com.noteit.app.pdf.PdfTextOverlay? = null,
+    onPdfSelectionHandleDrag: ((isStartHandle: Boolean, normX: Float, normY: Float) -> Unit)? = null,
+    onPdfLongPressDrag: ((normX: Float, normY: Float) -> Unit)? = null,
+    onPdfSelectionDragStateChanged: ((dragging: Boolean) -> Unit)? = null,
+    onPdfSelectionDismiss: (() -> Unit)? = null,
+    onPdfSelectionAnchorChanged: ((RectF?) -> Unit)? = null,
     onPageHold: ((PagePress) -> Unit)? = null,
 ) {
     AndroidView(
@@ -3881,6 +4181,12 @@ fun HandwritingCanvas(
             view.setSelectedImageId(selectedImageId)
             view.onSelectionChanged = onSelectionChanged
             view.onAlignmentLasso = onAlignmentLasso
+            view.pdfTextOverlay = pdfTextOverlay
+            view.onPdfSelectionHandleDrag = onPdfSelectionHandleDrag
+            view.onPdfLongPressDrag = onPdfLongPressDrag
+            view.onPdfSelectionDragStateChanged = onPdfSelectionDragStateChanged
+            view.onPdfSelectionDismiss = onPdfSelectionDismiss
+            view.onPdfSelectionAnchorChanged = onPdfSelectionAnchorChanged
             view.onPageHold = onPageHold
             view.onRequestTextInput = onRequestTextInput
             view.onZoomChanged = onZoomChanged

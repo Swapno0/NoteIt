@@ -126,6 +126,31 @@ class PdfPageCache(
         }
     }
 
+    suspend fun renderPageUncached(
+        pdfFile: File,
+        pageIndex: Int,
+        targetWidthPx: Int = 1200
+    ): Bitmap? = withContext(Dispatchers.IO) {
+        if (!pdfFile.exists() || pageIndex < 0) return@withContext null
+        synchronized(rendererLock) {
+            runCatching {
+                val renderer = getOrOpenRendererLocked(pdfFile) ?: return@runCatching null
+                if (pageIndex >= renderer.pageCount) return@runCatching null
+                renderer.openPage(pageIndex).use { page ->
+                    val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                    val bmpW = targetWidthPx.coerceAtLeast(100)
+                    val bmpH = (page.height * scale).toInt().coerceAtLeast(100)
+                    val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+                    bitmap.eraseColor(Color.WHITE)
+                    page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    bitmap
+                }
+            }.onFailure {
+                openHandles.remove(pdfFile.absolutePath)?.close()
+            }.getOrNull()
+        }
+    }
+
     fun getPdfInfo(pdfFile: File): Pair<Int, List<Pair<Float, Float>>>? {
         if (!pdfFile.exists()) return null
         return runCatching {

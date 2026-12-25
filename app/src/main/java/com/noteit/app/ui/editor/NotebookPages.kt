@@ -116,11 +116,18 @@ internal fun rememberPageLookup(
     }
 }
 
-enum class PageRead { LOADING, READY, FAILED }
+enum class PageRead(val showOverlay: Boolean) {
+    LOADING(true), READY(false), REFRESHING(false), FAILED(true);
+
+    // A live revision can keep the last readable sheet on screen. Only READY allows
+    // whole-page edits, so an older snapshot cannot overwrite the incoming revision.
+    fun beginRead(samePage: Boolean): PageRead =
+        if (samePage && this == READY) REFRESHING else LOADING
+}
 
 @Composable
 internal fun PageReadOverlay(state: PageRead, onRetry: () -> Unit) {
-    if (state == PageRead.READY) return
+    if (!state.showOverlay) return
     // A placeholder must never become an editable blank page.
     Surface(
         modifier = Modifier.fillMaxSize(),

@@ -1,7 +1,28 @@
 # Proguard rules for NoteIt
--keepattributes *Annotation*
+-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod,SourceFile,LineNumberTable
+-renamesourcefileattribute SourceFile
+
+# kotlinx.serialization (covers model, documents, sync, update, and nested serializers)
 -keep class kotlinx.serialization.** { *; }
 -keep class com.noteit.app.model.** { *; }
+-keep @kotlinx.serialization.Serializable class * { *; }
+-keepclassmembers class **$Companion {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-keep class **$*serializer { *; }
+-keepclassmembers enum com.noteit.app.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# PdfiumAndroid JNI native methods and callbacks
+-keep class io.legere.pdfiumandroid.** { *; }
+-keepclasseswithmembernames class io.legere.pdfiumandroid.** {
+    native <methods>;
+}
+
+# WorkManager workers instantiated by reflection
+-keep class com.noteit.app.sync.DriveSyncWorker { *; }
 
 # Jetpack Ink & JNI native loader
 -keepattributes RuntimeVisible*Annotation*

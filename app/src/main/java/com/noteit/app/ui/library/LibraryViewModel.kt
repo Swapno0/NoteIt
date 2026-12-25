@@ -12,6 +12,7 @@ import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.preferences.SidebarPreferences
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
@@ -21,6 +22,7 @@ import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
 import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -58,6 +60,9 @@ data class LibraryUiState(
     val breadcrumbs: List<FolderEntity> = emptyList(),
     val databases: List<UserDatabaseEntity> = emptyList(),
     val childDatabases: List<UserDatabaseEntity> = emptyList(),
+    val documents: List<DocumentSummary> = emptyList(),
+    val childDocuments: List<DocumentSummary> = emptyList(),
+    val trashedDocuments: List<DocumentSummary> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
@@ -87,6 +92,9 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     val updateState: StateFlow<UpdateCheckState> = container.appUpdateManager.state
 
     init {
+        viewModelScope.launch {
+            container.documentStore.refresh()
+        }
         viewModelScope.launch {
             container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
         }
@@ -122,7 +130,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         repo.observeTrash(),
         plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
-        syncManager.uiState
+        syncManager.uiState,
+        container.documentStore.summaries
     ) { arr ->
         val params = arr[0] as FilterParams
         @Suppress("UNCHECKED_CAST")
@@ -135,6 +144,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val databases = arr[4] as List<UserDatabaseEntity>
         val prefs = arr[5] as UserPreferences
         val syncState = arr[6] as SyncUiState
+        @Suppress("UNCHECKED_CAST")
+        val rawDocuments = arr[7] as List<DocumentSummary>
+        val allDocuments = rawDocuments.filterNot { it.deleted }
+        val allTrashedDocuments = rawDocuments.filter { it.deleted }
 
         val folderMap = allFolders.associateBy { it.id }
         val effectiveFolderId = params.folderId?.takeIf { it in folderMap }
@@ -190,10 +203,33 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                         database.name.contains(params.query.trim(), ignoreCase = true)
                 }
             } else emptyList(),
+            documents = allDocuments,
+            childDocuments = if (params.filter == LibraryFilter.HOME) {
+                val q = params.query.trim()
+                val matching = allDocuments.filter { doc ->
+                    val folder = doc.folderId?.takeIf { it in folderMap }
+                    (folder == effectiveFolderId || (effectiveFolderId == null && q.isNotBlank())) &&
+                        (q.isBlank() || doc.title.contains(q, ignoreCase = true))
+                }
+                when (params.sort) {
+                    SortOption.TITLE -> matching.sortedBy { it.title.lowercase() }
+                    else -> matching.sortedByDescending { it.updatedAt }
+                }
+            } else emptyList(),
+            trashedDocuments = if (params.filter == LibraryFilter.TRASH) {
+                val q = params.query.trim()
+                val matching = if (q.isBlank()) allTrashedDocuments
+                else allTrashedDocuments.filter { it.title.contains(q, ignoreCase = true) }
+                when (params.sort) {
+                    SortOption.TITLE -> matching.sortedBy { it.title.lowercase() }
+                    else -> matching.sortedByDescending { it.updatedAt }
+                }
+            } else emptyList(),
             notebooks = sorted,
             allNotebooks = allNotebooks,
-            trashCount = trash.size,
-            hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY },
+            trashCount = trash.size + allTrashedDocuments.size,
+            hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY } ||
+                allTrashedDocuments.any { it.title.endsWith(" (Offline edits)") },
             homeCount = allNotebooks.count { it.folderId == null && !it.isHiddenFromHome() },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },
@@ -411,6 +447,42 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun createDocument(folderId: String? = _selectedFolderId.value, onCreated: (String) -> Unit) {
+        viewModelScope.launch {
+            val doc = container.documentStore.createDocument(folderId)
+            onCreated(doc.id)
+        }
+    }
+
+    fun moveDocument(docId: String, folderId: String?) {
+        viewModelScope.launch {
+            container.documentStore.moveDocument(docId, folderId)
+        }
+    }
+
+    fun deleteDocument(docId: String) {
+        viewModelScope.launch {
+            container.tabsManager.closeTab(docId)
+            container.documentStore.deleteDocument(docId)
+            _statusMessage.value = "Moved to Trash"
+        }
+    }
+
+    fun restoreDocument(docId: String) {
+        viewModelScope.launch {
+            container.documentStore.restoreDocument(docId)
+            _statusMessage.value = "Document restored from Trash"
+        }
+    }
+
+    fun deleteDocumentPermanently(docId: String) {
+        viewModelScope.launch {
+            container.tabsManager.closeTab(docId)
+            container.documentStore.deleteDocumentPermanently(docId)
+            _statusMessage.value = "Document deleted permanently"
+        }
+    }
+
     fun createNotebook(
         title: String,
         coverColorHex: String,
@@ -502,6 +574,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun emptyTrash() {
         viewModelScope.launch {
             repo.emptyTrash()
+            container.documentStore.emptyTrash()
             _statusMessage.value = "Trash emptied"
         }
     }
@@ -512,6 +585,41 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             val pages = repo.getPages(notebookId)
             val file = container.pdfExportManager.exportToCacheFile(nb, pages)
             if (file != null) onReady(file) else _statusMessage.value = "PDF export failed"
+        }
+    }
+
+    fun saveNotebookPdfToUri(notebookId: String, uri: Uri) {
+        viewModelScope.launch {
+            _statusMessage.value = "Saving PDF…"
+            val nb = repo.getNotebookById(notebookId)
+            if (nb == null) {
+                _statusMessage.value = "Could not save PDF"
+                return@launch
+            }
+            val pages = repo.getPages(notebookId)
+            val ok = container.pdfExportManager.exportToUri(nb, pages, uri)
+            _statusMessage.value = if (ok) "Saved as PDF" else "Could not save PDF"
+        }
+    }
+
+    fun exportDocumentPdfToCache(documentId: String, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            val doc = runCatching {
+                container.documentStore.scope.async { container.documentStore.load(documentId) }.await()
+            }.getOrNull()
+            val file = doc?.let { container.documentPdfExporter.exportToCacheFile(it) }
+            if (file != null) onReady(file) else _statusMessage.value = "PDF export failed"
+        }
+    }
+
+    fun saveDocumentPdfToUri(documentId: String, uri: Uri) {
+        viewModelScope.launch {
+            _statusMessage.value = "Saving PDF…"
+            val doc = runCatching {
+                container.documentStore.scope.async { container.documentStore.load(documentId) }.await()
+            }.getOrNull()
+            val ok = doc != null && container.documentPdfExporter.exportToUri(doc, uri)
+            _statusMessage.value = if (ok) "Saved as PDF" else "Could not save PDF"
         }
     }
 

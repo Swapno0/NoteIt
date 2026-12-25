@@ -101,6 +101,20 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET drivePdfFileId = :drivePdfFileId WHERE id = :id")
     suspend fun updateDrivePdfFileId(id: String, drivePdfFileId: String?)
 
+    @Query(
+        "UPDATE notebooks SET driveFileId = :driveFileId, remoteRevision = :remoteRevision, " +
+            "driveSourcePdfFileId = COALESCE(:driveSourcePdfFileId, driveSourcePdfFileId), " +
+            "lastSyncedAt = :lastSyncedAt, syncStatus = :syncStatus WHERE id = :id"
+    )
+    suspend fun updateSyncMetadata(
+        id: String,
+        driveFileId: String,
+        remoteRevision: String,
+        driveSourcePdfFileId: String?,
+        lastSyncedAt: Long,
+        syncStatus: String
+    )
+
     @Update
     suspend fun update(notebook: NotebookEntity)
 

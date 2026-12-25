@@ -1,5 +1,6 @@
 package com.noteit.app
 
+import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
 import com.noteit.app.model.PageContentSerializer
 import kotlinx.serialization.encodeToString
@@ -110,5 +111,33 @@ class EditorTabsStateTest {
         assertEquals(initial, initial.reorderTab(1, 1))
         assertEquals(initial, initial.reorderTab(-1, 1))
         assertEquals(initial, initial.reorderTab(0, 99))
+    }
+
+    @Test
+    fun mixedNotebookAndDocumentTabsPreserveKindAndPruneIndependently() {
+        val initial = EditorTabsState()
+            .openTab("n1", EditorTabKind.NOTEBOOK)
+            .openTab("d1", EditorTabKind.DOCUMENT)
+            .openTab("d2", EditorTabKind.DOCUMENT)
+            .selectTab("d1", EditorTabKind.DOCUMENT)
+
+        assertEquals(EditorTabKind.NOTEBOOK, initial.tabKindFor("n1"))
+        assertEquals(EditorTabKind.DOCUMENT, initial.tabKindFor("d1"))
+        assertEquals("d1", initial.activeTab()?.notebookId)
+        assertEquals(EditorTabKind.DOCUMENT, initial.activeTab()?.kind)
+
+        // When document IDs haven't loaded yet (null), document tabs are preserved.
+        val notebooksOnly = initial.pruneMissing(setOf("n1"), validDocumentIds = null)
+        assertEquals(listOf("n1", "d1", "d2"), notebooksOnly.tabs.map { it.notebookId })
+
+        // When document IDs are provided, deleted document tabs are pruned cleanly.
+        val pruned = initial.pruneMissing(setOf("n1"), validDocumentIds = setOf("d2"))
+        assertEquals(listOf("n1", "d2"), pruned.tabs.map { it.notebookId })
+        assertEquals("d2", pruned.activeTab()?.notebookId)
+
+        val encoded = PageContentSerializer.json.encodeToString(initial)
+        val decoded = PageContentSerializer.json.decodeFromString<EditorTabsState>(encoded)
+        assertEquals(initial, decoded)
+        assertEquals(EditorTabKind.DOCUMENT, decoded.tabKindFor("d1"))
     }
 }
