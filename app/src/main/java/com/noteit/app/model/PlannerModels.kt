@@ -3,6 +3,7 @@ package com.noteit.app.model
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.time.LocalDate
 import java.util.UUID
 
 @Serializable
@@ -166,6 +167,71 @@ enum class RecurrenceRule(val displayName: String) {
     WEEKDAYS("Weekdays (Mon–Fri)"),
     WEEKLY("Weekly"),
     MONTHLY("Monthly")
+}
+
+enum class RecurringDeleteScope {
+    THIS_ONLY,
+    THIS_AND_FOLLOWING,
+    ALL
+}
+
+data class RecurrenceSpec(
+    val rule: RecurrenceRule = RecurrenceRule.NONE,
+    val untilEpochDay: Long? = null,
+    val excludedEpochDays: Set<Long> = emptySet()
+) {
+    val isRepeating: Boolean get() = rule != RecurrenceRule.NONE
+
+    fun encode(): String {
+        if (rule == RecurrenceRule.NONE) return RecurrenceRule.NONE.name
+        val parts = mutableListOf(rule.name)
+        untilEpochDay?.let { parts.add("UNTIL=$it") }
+        if (excludedEpochDays.isNotEmpty()) {
+            parts.add("EX=${excludedEpochDays.sorted().joinToString(",")}")
+        }
+        return parts.joinToString(";")
+    }
+
+    companion object {
+        const val DEFAULT_DAILY_WEEKLY_MONTHS = 6L
+
+        fun defaultUntilEpochDay(rule: RecurrenceRule, startEpochDay: Long): Long? = when (rule) {
+            RecurrenceRule.DAILY, RecurrenceRule.WEEKLY ->
+                LocalDate.ofEpochDay(startEpochDay).plusMonths(DEFAULT_DAILY_WEEKLY_MONTHS).toEpochDay()
+            RecurrenceRule.NONE, RecurrenceRule.WEEKDAYS, RecurrenceRule.MONTHLY -> null
+        }
+
+        fun forNewEvent(rule: RecurrenceRule, startEpochDay: Long): RecurrenceSpec =
+            RecurrenceSpec(
+                rule = rule,
+                untilEpochDay = defaultUntilEpochDay(rule, startEpochDay),
+                excludedEpochDays = emptySet()
+            )
+
+        fun parse(raw: String?): RecurrenceSpec {
+            if (raw.isNullOrBlank()) return RecurrenceSpec()
+            val tokens = raw.split(';')
+            val rule = runCatching { RecurrenceRule.valueOf(tokens.first().trim()) }
+                .getOrDefault(RecurrenceRule.NONE)
+            if (rule == RecurrenceRule.NONE) return RecurrenceSpec()
+            var until: Long? = null
+            val excluded = linkedSetOf<Long>()
+            for (i in 1 until tokens.size) {
+                val part = tokens[i].trim()
+                when {
+                    part.startsWith("UNTIL=") -> {
+                        until = part.removePrefix("UNTIL=").toLongOrNull()
+                    }
+                    part.startsWith("EX=") -> {
+                        part.removePrefix("EX=").split(',').forEach { tok ->
+                            tok.trim().toLongOrNull()?.let { excluded.add(it) }
+                        }
+                    }
+                }
+            }
+            return RecurrenceSpec(rule = rule, untilEpochDay = until, excludedEpochDays = excluded)
+        }
+    }
 }
 
 enum class DatabaseStarterTemplate(val displayName: String, val description: String) {

@@ -284,10 +284,10 @@ internal fun LibrarySidebar(
                 }
                 foldersByParent[null].orEmpty().forEach { branch(it, 0) }
             }
-            if (SYNC !in hidden) item(key = SYNC) {
-                Spacer(Modifier.height(12.dp))
-                SyncCard(state, onOpenSettings, onSyncNow)
-            }
+        }
+        if (SYNC !in hidden) {
+            Spacer(Modifier.height(8.dp))
+            SyncCard(state, onOpenSettings, onSyncNow)
         }
     }
 }

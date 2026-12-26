@@ -608,18 +608,44 @@ object PlannerEngine {
         recurrenceRule: RecurrenceRule,
         windowStart: Long,
         windowEnd: Long
+    ): List<Pair<Long, Long>> = expandRecurrenceInWindow(
+        startEpochDay = startEpochDay,
+        endEpochDay = endEpochDay,
+        recurrenceSpec = RecurrenceSpec.forNewEvent(recurrenceRule, startEpochDay),
+        windowStart = windowStart,
+        windowEnd = windowEnd
+    )
+
+    fun expandRecurrenceInWindow(
+        startEpochDay: Long,
+        endEpochDay: Long,
+        recurrenceSpec: RecurrenceSpec,
+        windowStart: Long,
+        windowEnd: Long
     ): List<Pair<Long, Long>> {
         val duration = (endEpochDay - startEpochDay).coerceAtLeast(0L)
+        val recurrenceRule = recurrenceSpec.rule
         if (recurrenceRule == RecurrenceRule.NONE) {
-            return if (startEpochDay <= windowEnd && endEpochDay >= windowStart) {
+            return if (startEpochDay <= windowEnd && endEpochDay >= windowStart &&
+                startEpochDay !in recurrenceSpec.excludedEpochDays
+            ) {
                 listOf(startEpochDay to endEpochDay)
             } else {
                 emptyList()
             }
         }
+        val effectiveUntil = recurrenceSpec.untilEpochDay
+            ?: RecurrenceSpec.defaultUntilEpochDay(recurrenceRule, startEpochDay)
+        if (effectiveUntil != null && effectiveUntil < startEpochDay) {
+            return emptyList()
+        }
+        val maxOccStart = if (effectiveUntil != null) minOf(windowEnd, effectiveUntil) else windowEnd
+        if (maxOccStart < startEpochDay) return emptyList()
+
         val baseStart = LocalDate.ofEpochDay(startEpochDay)
         val winStart = LocalDate.ofEpochDay(windowStart)
-        val winEnd = LocalDate.ofEpochDay(windowEnd)
+        val maxStartDate = LocalDate.ofEpochDay(maxOccStart)
+        val excluded = recurrenceSpec.excludedEpochDays
         val results = mutableListOf<Pair<Long, Long>>()
         var iterations = 0
         val maxIterations = 400
@@ -627,19 +653,19 @@ object PlannerEngine {
         when (recurrenceRule) {
             RecurrenceRule.DAILY -> {
                 var day = maxOf(startEpochDay, windowStart - duration)
-                while (day <= windowEnd && iterations++ < maxIterations) {
+                while (day <= maxOccStart && iterations++ < maxIterations) {
                     val occEnd = day + duration
-                    if (occEnd >= windowStart) results.add(day to occEnd)
+                    if (occEnd >= windowStart && day !in excluded) results.add(day to occEnd)
                     day += 1L
                 }
             }
             RecurrenceRule.WEEKDAYS -> {
                 var day = maxOf(startEpochDay, windowStart - duration)
-                while (day <= windowEnd && iterations++ < maxIterations) {
+                while (day <= maxOccStart && iterations++ < maxIterations) {
                     val d = LocalDate.ofEpochDay(day)
                     if (d.dayOfWeek != DayOfWeek.SATURDAY && d.dayOfWeek != DayOfWeek.SUNDAY) {
                         val occEnd = day + duration
-                        if (occEnd >= windowStart) results.add(day to occEnd)
+                        if (occEnd >= windowStart && day !in excluded) results.add(day to occEnd)
                     }
                     day += 1L
                 }
@@ -651,9 +677,9 @@ object PlannerEngine {
                     val weeksToSkip = (diff / 7L).coerceAtLeast(0L)
                     day += weeksToSkip * 7L
                 }
-                while (day <= windowEnd && iterations++ < maxIterations) {
+                while (day <= maxOccStart && iterations++ < maxIterations) {
                     val occEnd = day + duration
-                    if (occEnd >= windowStart) results.add(day to occEnd)
+                    if (occEnd >= windowStart && day !in excluded) results.add(day to occEnd)
                     day += 7L
                 }
             }
@@ -666,10 +692,10 @@ object PlannerEngine {
                     val firstOfMonth = baseStart.withDayOfMonth(1).plusMonths(monthIndex)
                     val clampedDay = minOf(anchorDayOfMonth, firstOfMonth.lengthOfMonth())
                     val occDate = firstOfMonth.withDayOfMonth(clampedDay)
-                    if (occDate.isAfter(winEnd)) break
+                    if (occDate.isAfter(maxStartDate)) break
                     val occStart = occDate.toEpochDay()
                     val occEnd = occStart + duration
-                    if (occStart >= startEpochDay && occEnd >= windowStart) {
+                    if (occStart >= startEpochDay && occEnd >= windowStart && occStart !in excluded) {
                         results.add(occStart to occEnd)
                     }
                     monthIndex++
@@ -678,6 +704,59 @@ object PlannerEngine {
             RecurrenceRule.NONE -> Unit
         }
         return results
+    }
+
+    /**
+     * Applies a recurring-event delete scope at [occurrenceStartEpochDay].
+     * Returns the updated [RecurrenceSpec], or `null` when no occurrences remain and the event should be deleted.
+     */
+    fun applyRecurringDelete(
+        startEpochDay: Long,
+        endEpochDay: Long,
+        spec: RecurrenceSpec,
+        occurrenceStartEpochDay: Long,
+        scope: RecurringDeleteScope
+    ): RecurrenceSpec? {
+        if (!spec.isRepeating || scope == RecurringDeleteScope.ALL) return null
+        val effectiveUntil = spec.untilEpochDay
+            ?: RecurrenceSpec.defaultUntilEpochDay(spec.rule, startEpochDay)
+
+        return when (scope) {
+            RecurringDeleteScope.ALL -> null
+            RecurringDeleteScope.THIS_AND_FOLLOWING -> {
+                if (occurrenceStartEpochDay <= startEpochDay) return null
+                val candidateUntil = occurrenceStartEpochDay - 1L
+                val newUntil = if (effectiveUntil != null) minOf(effectiveUntil, candidateUntil) else candidateUntil
+                if (newUntil < startEpochDay) return null
+                val prunedExcluded = spec.excludedEpochDays.filterTo(linkedSetOf()) { it <= newUntil }
+                val updated = spec.copy(untilEpochDay = newUntil, excludedEpochDays = prunedExcluded)
+                val remaining = expandRecurrenceInWindow(
+                    startEpochDay = startEpochDay,
+                    endEpochDay = endEpochDay,
+                    recurrenceSpec = updated,
+                    windowStart = startEpochDay,
+                    windowEnd = newUntil
+                )
+                if (remaining.isEmpty()) null else updated
+            }
+            RecurringDeleteScope.THIS_ONLY -> {
+                val updated = spec.copy(
+                    untilEpochDay = effectiveUntil,
+                    excludedEpochDays = spec.excludedEpochDays + occurrenceStartEpochDay
+                )
+                if (effectiveUntil != null) {
+                    val remaining = expandRecurrenceInWindow(
+                        startEpochDay = startEpochDay,
+                        endEpochDay = endEpochDay,
+                        recurrenceSpec = updated,
+                        windowStart = startEpochDay,
+                        windowEnd = effectiveUntil
+                    )
+                    if (remaining.isEmpty()) return null
+                }
+                updated
+            }
+        }
     }
 
     /**

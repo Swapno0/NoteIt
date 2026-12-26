@@ -2,9 +2,12 @@ package com.noteit.app.ui.editor
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -17,8 +20,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
@@ -37,6 +44,7 @@ internal fun rememberPageLookup(
     targetWidth: Int,
     prefetchVersion: Long = 0L,
     prefetchRadius: Int = 2,
+    rasterAt: ((PageEntity) -> Bitmap?)? = null,
     content: (PageEntity) -> PageContent
 ): (Int) -> PagePreviewData? {
     val bitmaps = remember { mutableStateMapOf<Pair<String, Int>, Bitmap>() }
@@ -69,34 +77,40 @@ internal fun rememberPageLookup(
             addAt(index + dist)
         }
     }
+    var pdfBitmapVersion by remember(pdfName) { mutableLongStateOf(0L) }
     LaunchedEffect(nearby, targetWidth) {
         val nearbySet = nearby.toSet()
         bitmaps.keys.retainAll(nearbySet)
         for (key in nearby) {
             if (key !in bitmaps) {
                 val file = container.noteRepository.pdfFile(key.first)
-                container.pdfPageCache.renderPage(file, key.second, targetWidth)?.let { bitmaps[key] = it }
+                container.pdfPageCache.renderPage(file, key.second, targetWidth)?.let {
+                    bitmaps[key] = it
+                    pdfBitmapVersion++
+                }
             }
         }
     }
-    val loaded = bitmaps.toMap()
-    return remember(pages, pdfName, index, loaded, prefetchVersion, content) {
+    // Keep the lookup reference stable across scroll-driven index changes so mid-fling seam
+    // crossings do not wipe preview entries or trigger redundant setPages() churn.
+    return remember(pages, pdfName, content, rasterAt, pdfBitmapVersion) {
         val previews = mutableMapOf<Int, PagePreviewData>()
         fun lookup(position: Int): PagePreviewData? {
             val page = pages.getOrNull(position) ?: return null
             val latestContent = content(page)
-            val existing = previews[position]
-            if (existing != null && existing.pageId == page.id) {
-                return if (existing.content === latestContent) {
-                    existing
-                } else {
-                    existing.copy(content = latestContent).also { previews[position] = it }
-                }
-            }
             val resolvedPdf = page.effectivePdfFileName(pdfName)
             val bmp = if (resolvedPdf != null && page.pdfPageIndex != null) {
-                loaded[resolvedPdf to page.pdfPageIndex]
+                bitmaps[resolvedPdf to page.pdfPageIndex]
             } else null
+            val raster = if (bmp == null) rasterAt?.invoke(page) else null
+            val existing = previews[position]
+            if (existing != null && existing.pageId == page.id && existing.pdfBitmap === bmp) {
+                return if (existing.content === latestContent && existing.rasterBitmap === raster) {
+                    existing
+                } else {
+                    existing.copy(content = latestContent, rasterBitmap = raster).also { previews[position] = it }
+                }
+            }
             val widthPt = page.widthPt.coerceAtLeast(300f)
             val storedHeight = page.heightPt.coerceAtLeast(300f)
             val heightPt = if (bmp != null && !bmp.isRecycled) {
@@ -109,7 +123,8 @@ internal fun rememberPageLookup(
             return PagePreviewData(
                 page.id, widthPt, heightPt,
                 PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED,
-                page.paperColorHex, latestContent, bmp
+                com.noteit.app.model.PaperColorPalette.normalizePaperColorHex(page.paperColorHex),
+                latestContent, bmp, raster
             ).also { previews[position] = it }
         }
         ::lookup
@@ -119,31 +134,65 @@ internal fun rememberPageLookup(
 enum class PageRead(val showOverlay: Boolean) {
     LOADING(true), READY(false), REFRESHING(false), FAILED(true);
 
+    /**
+     * Only [FAILED] covers and blocks canvas input. [LOADING] stays non-blocking so users can
+     * continue scrolling smoothly or begin writing immediately (strokes written during LOADING
+     * are merged onto the decoded page once ready).
+     */
+    val blocksCanvas: Boolean get() = this == FAILED
+
     // A live revision can keep the last readable sheet on screen. Only READY allows
     // whole-page edits, so an older snapshot cannot overwrite the incoming revision.
     fun beginRead(samePage: Boolean): PageRead =
         if (samePage && this == READY) REFRESHING else LOADING
 }
 
+private const val LOADING_PILL_DELAY_MS = 180L
+
 @Composable
 internal fun PageReadOverlay(state: PageRead, onRetry: () -> Unit) {
     if (!state.showOverlay) return
-    // A placeholder must never become an editable blank page.
-    Surface(
-        modifier = Modifier.fillMaxSize(),
-        color = MaterialTheme.colorScheme.surface.copy(alpha = .94f)
-    ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-            modifier = Modifier.padding(16.dp)
+    if (state.blocksCanvas) {
+        // Hard read failure: block editing to protect persisted page data and offer Retry.
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.surface.copy(alpha = .94f)
         ) {
-            if (state == PageRead.LOADING) {
-                CircularProgressIndicator()
-            } else {
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier.padding(16.dp)
+            ) {
                 Text("Couldn’t load this page. Editing is paused to protect your notes.")
                 TextButton(onClick = onRetry) { Text("Retry") }
             }
+        }
+        return
+    }
+    // Non-blocking subtle corner spinner shown only if decoding takes longer than LOADING_PILL_DELAY_MS.
+    var showSpinner by remember(state) { mutableStateOf(false) }
+    LaunchedEffect(state) {
+        delay(LOADING_PILL_DELAY_MS)
+        showSpinner = true
+    }
+    if (!showSpinner) return
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(14.dp),
+        contentAlignment = Alignment.TopEnd
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            shadowElevation = 4.dp
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier
+                    .padding(8.dp)
+                    .size(16.dp),
+                strokeWidth = 2.dp
+            )
         }
     }
 }

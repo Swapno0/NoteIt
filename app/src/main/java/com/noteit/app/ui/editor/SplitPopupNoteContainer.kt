@@ -1,6 +1,8 @@
 package com.noteit.app.ui.editor
 
 import android.util.LruCache
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -36,6 +38,7 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.SyncAlt
@@ -84,9 +87,12 @@ import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
+import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.LassoGeometry
 import com.noteit.app.ink.PagePress
+import com.noteit.app.ink.PageRasterKey
 import com.noteit.app.ink.SelectionSet
+import com.noteit.app.ink.StrokeCanvasRenderer
 import com.noteit.app.ink.SyncedBlockMerger
 import com.noteit.app.ink.UndoRedoManager
 import com.noteit.app.model.AppClipboardItem
@@ -99,21 +105,24 @@ import com.noteit.app.model.NotionTemplates
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageScrollDirection
+import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import kotlin.math.abs
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.math.roundToInt
 
 /**
@@ -193,13 +202,62 @@ fun SecondaryNotePane(
     val undoManager = remember(notebookId) { UndoRedoManager(40) }
     var canUndo by remember(notebookId) { mutableStateOf(false) }
     var canRedo by remember(notebookId) { mutableStateOf(false) }
-    val secondaryContentCache = remember(notebookId) { LruCache<String, PageContent>(8) }
-    val secondaryLastJson = remember(notebookId) { LruCache<String, String>(16) }
-    val secondaryInFlight = remember(notebookId) { Collections.synchronizedSet(mutableSetOf<String>()) }
-    var secondaryCacheVersion by remember(notebookId) { mutableLongStateOf(0L) }
+    val secondaryBudgetBytes = remember(container.memoryClassMb) {
+        PageContentCacheBudgets.secondaryBudgetBytes(container.memoryClassMb)
+    }
+    val secondaryContentCache = remember(notebookId, secondaryBudgetBytes) {
+        WeightedPageContentCache(
+            maxBytes = secondaryBudgetBytes,
+            onEvicted = { evictedId, evictedContent ->
+                if (hasUnsavedEdits && pendingSavePageId == evictedId) {
+                    hasUnsavedEdits = false
+                    pendingSavePageId = null
+                    pendingSaveContent = null
+                    repo.savePageContentDetached(
+                        notebookId = notebookId,
+                        pageId = evictedId,
+                        content = evictedContent
+                    )
+                }
+            }
+        )
+    }
+    val secondaryLastJson = remember(notebookId) { LruCache<String, String>(128) }
+    val secondaryDecodeTracker = remember(notebookId) { PageDecodeJobTracker() }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val secondaryDecodeDispatcher = remember(notebookId) { Dispatchers.Default.limitedParallelism(2) }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val secondaryRasterIoDispatcher = remember(notebookId) { Dispatchers.IO.limitedParallelism(2) }
+    val secondaryInFlightRasters = remember(notebookId) { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+    val secondaryCacheListeners = remember(notebookId) { CopyOnWriteArraySet<() -> Unit>() }
+    val registerSecondaryInvalidator = remember(notebookId) {
+        { listener: () -> Unit ->
+            secondaryCacheListeners.add(listener)
+            val unregister: () -> Unit = { secondaryCacheListeners.remove(listener) }
+            unregister
+        }
+    }
+    fun notifySecondaryCacheUpdated() {
+        for (listener in secondaryCacheListeners) {
+            listener()
+        }
+    }
+    var secondaryCanvasJumpToken by remember(notebookId) { mutableIntStateOf(0) }
+    var secondaryLastFocusedIdx by remember(notebookId) { mutableIntStateOf(0) }
+    var secondaryScrollDir by remember(notebookId) { mutableStateOf(ScrollDirection.NONE) }
+    val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
     var secondaryCapturedRegion by remember(notebookId) { mutableStateOf<CapturedRegion?>(null) }
     var localClearCaptureToken by remember(notebookId) { mutableIntStateOf(0) }
     val effectiveClearCaptureToken = clearCaptureToken + localClearCaptureToken
+
+    LaunchedEffect(memoryTrimGen) {
+        if (memoryTrimGen > 0) {
+            val activeId = pages.getOrNull(pageIndex)?.id
+            secondaryContentCache.trimCleanEntries(secondaryBudgetBytes / 4) { id ->
+                id == activeId || id == pendingSavePageId
+            }
+        }
+    }
 
     LaunchedEffect(clearCaptureToken) {
         secondaryCapturedRegion = null
@@ -268,10 +326,29 @@ fun SecondaryNotePane(
             val stored = repo.savePageContent(notebookId, page.id, updated)
             lastLocalJson = stored
             secondaryLastJson.put(page.id, stored)
+            container.putSharedPageContent(page.id, stored, updated)
             if (pendingSavePageId == page.id && pendingSaveContent === updated) {
                 hasUnsavedEdits = false
                 pendingSavePageId = null
                 pendingSaveContent = null
+            }
+            if (page.pdfPageIndex == null && !updated.isEmpty) {
+                val tpl = PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
+                val key = PageRasterKey.create(
+                    pageId = page.id,
+                    contentStamp = stored,
+                    template = tpl,
+                    paperColorHex = page.paperColorHex,
+                    widthPt = page.widthPt,
+                    heightPt = page.heightPt,
+                    targetWidthPx = 900,
+                    syncedBlocksHash = syncedBlocks.hashCode()
+                )
+                val merged = SyncedBlockMerger.mergeIntoPage(updated, syncedBlocks)
+                scope.launch(secondaryDecodeDispatcher) {
+                    container.pageRasterCache.renderAndCache(key, merged, repo.imageDir, persistToDisk = true)
+                    notifySecondaryCacheUpdated()
+                }
             }
         }
     }
@@ -283,13 +360,82 @@ fun SecondaryNotePane(
         }
     }
 
+    fun scheduleSecondaryNativeWarm(page: PageEntity, content: PageContent) {
+        if (content.strokes.isEmpty()) return
+        val isDark = page.pdfPageIndex == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
+        val warmJob = scope.launch(secondaryDecodeDispatcher) {
+            var warmedAny = false
+            for (stroke in content.strokes) {
+                ensureActive()
+                if (InkStrokeBridge.getCachedNativeStroke(stroke, isDark) == null) {
+                    InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                    warmedAny = true
+                }
+            }
+            if (warmedAny) {
+                notifySecondaryCacheUpdated()
+            }
+        }
+        secondaryDecodeTracker.registerWarm(page.id, warmJob)
+    }
+
+    fun secondaryRasterKeyFor(page: PageEntity): PageRasterKey {
+        val tpl = PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
+        return PageRasterKey.create(
+            pageId = page.id,
+            contentStamp = page.contentJson,
+            template = tpl,
+            paperColorHex = page.paperColorHex,
+            widthPt = page.widthPt,
+            heightPt = page.heightPt,
+            targetWidthPx = 900,
+            syncedBlocksHash = syncedBlocks.hashCode()
+        )
+    }
+
+    fun scheduleSecondaryRasterDiskLoad(page: PageEntity, key: PageRasterKey) {
+        if (!secondaryInFlightRasters.add(key.memoryKey)) return
+        scope.launch(secondaryRasterIoDispatcher) {
+            try {
+                val loaded = container.pageRasterCache.loadFromDisk(key)
+                if (loaded != null) {
+                    notifySecondaryCacheUpdated()
+                }
+            } finally {
+                secondaryInFlightRasters.remove(key.memoryKey)
+            }
+        }
+    }
+
     suspend fun loadPage(page: PageEntity, refreshing: Boolean = false): PageContent? {
         val cached = secondaryContentCache.get(page.id)
         if (cached != null && (secondaryLastJson.get(page.id) == page.contentJson || pendingSavePageId == page.id)) {
             return cached
         }
+        val sharedHit = container.getSharedPageContent(page.id, page.contentJson)
+        val isDark = page.pdfPageIndex == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
         val live = if (refreshing) repo.recentlyWrittenContent(page) else null
-        val decoded = live ?: withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(page.contentJson) }
+        val rasterKey = if (page.pdfPageIndex == null) secondaryRasterKeyFor(page) else null
+        val decoded = live ?: sharedHit ?: withContext(secondaryDecodeDispatcher) {
+            val parsed = PageContentSerializer.decodeFast(page.id, page.contentJson) ?: return@withContext null
+            container.putSharedPageContent(page.id, page.contentJson, parsed)
+            if (rasterKey != null && !parsed.isEmpty &&
+                container.pageRasterCache.getMemoryCached(rasterKey) == null
+            ) {
+                val merged = SyncedBlockMerger.mergeIntoPage(parsed, syncedBlocks)
+                container.pageRasterCache.loadFromDisk(rasterKey)
+                    ?: container.pageRasterCache.renderAndCache(rasterKey, merged, repo.imageDir, persistToDisk = true)
+                notifySecondaryCacheUpdated()
+            } else if (parsed.strokes.isNotEmpty()) {
+                for (stroke in parsed.strokes) {
+                    ensureActive()
+                    if (InkStrokeBridge.getCachedNativeStroke(stroke, isDark) == null) {
+                        InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                    }
+                }
+            }
+            parsed
+        }
         val latest = pages.getOrNull(page.pageIndex)
         if (latest?.id != page.id || latest.contentJson != page.contentJson) return null
         if (pendingSavePageId == page.id) return pendingSaveContent
@@ -303,7 +449,83 @@ fun SecondaryNotePane(
         failedReads.remove(page.id)
         secondaryContentCache.put(page.id, decoded)
         secondaryLastJson.put(page.id, page.contentJson)
+        if (decoded.images.isNotEmpty()) {
+            StrokeCanvasRenderer.preloadImages(repo.imageDir, decoded.images)
+        }
+        if (rasterKey != null && !decoded.isEmpty && container.pageRasterCache.getMemoryCached(rasterKey) == null) {
+            val merged = SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+            scope.launch(secondaryDecodeDispatcher) {
+                container.pageRasterCache.loadFromDisk(rasterKey)
+                    ?: container.pageRasterCache.renderAndCache(rasterKey, merged, repo.imageDir, persistToDisk = true)
+                notifySecondaryCacheUpdated()
+            }
+        }
         return decoded
+    }
+
+    fun scheduleSecondaryPageDecode(page: PageEntity) {
+        if (page.id in failedReads) return
+        val cached = secondaryContentCache.get(page.id)
+        if (cached != null && secondaryLastJson.get(page.id) == page.contentJson) {
+            if (cached.strokes.isNotEmpty() && !secondaryDecodeTracker.isWarming(page.id)) {
+                val isDark = page.pdfPageIndex == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
+                if (cached.strokes.any { InkStrokeBridge.getCachedNativeStroke(it, isDark) == null }) {
+                    scheduleSecondaryNativeWarm(page, cached)
+                }
+            }
+            return
+        }
+        if (page.contentJson.isEmpty() || page.contentJson == "{}") {
+            secondaryContentCache.put(page.id, PageContent())
+            secondaryLastJson.put(page.id, page.contentJson)
+            return
+        }
+        if (secondaryDecodeTracker.isDecoding(page.id)) return
+        val job = scope.launch {
+            val decoded = loadPage(page) ?: return@launch
+            notifySecondaryCacheUpdated()
+            if (pages.getOrNull(pageIndex)?.id == page.id && pageRead == PageRead.LOADING) {
+                currentContent = SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
+                contentVersion++
+                pageRead = PageRead.READY
+            }
+        }
+        secondaryDecodeTracker.registerDecode(page.id, job)
+    }
+
+    fun prefetchSecondaryNeighbors(loadedPages: List<PageEntity>, centerIndex: Int, direction: ScrollDirection) {
+        if (loadedPages.isEmpty()) return
+        val rasterWindow = PagePrefetchPlanner.planDecodeWindow(
+            totalPages = loadedPages.size,
+            activeIndex = centerIndex,
+            direction = direction,
+            aheadRadius = 6,
+            behindRadius = 3
+        )
+        for (idx in rasterWindow) {
+            val p = loadedPages.getOrNull(idx) ?: continue
+            if (p.pdfPageIndex != null || p.id == pendingSavePageId) continue
+            if (p.contentJson.isEmpty() || p.contentJson == "{}") continue
+            val key = secondaryRasterKeyFor(p)
+            if (container.pageRasterCache.getMemoryCached(key) == null) {
+                scheduleSecondaryRasterDiskLoad(p, key)
+            }
+        }
+        val window = PagePrefetchPlanner.planDecodeWindow(
+            totalPages = loadedPages.size,
+            activeIndex = centerIndex,
+            direction = direction,
+            aheadRadius = 4,
+            behindRadius = 2
+        )
+        val keepIds = HashSet<String>(window.size)
+        for (idx in window) {
+            loadedPages.getOrNull(idx)?.let { keepIds.add(it.id) }
+        }
+        secondaryDecodeTracker.cancelOutsideWindow(keepIds)
+        for (idx in window) {
+            loadedPages.getOrNull(idx)?.let(::scheduleSecondaryPageDecode)
+        }
     }
 
     // Collectors outlive primary tab changes. Always dispatch to the current editor.
@@ -328,6 +550,7 @@ fun SecondaryNotePane(
             val safeIdx = pageIndex.coerceIn(0, loadedPages.lastIndex)
             if (safeIdx != pageIndex) {
                 pageIndex = safeIdx
+                secondaryCanvasJumpToken++
                 reportPage(safeIdx)
             }
             val page = loadedPages[safeIdx]
@@ -361,20 +584,31 @@ fun SecondaryNotePane(
                     activeSelection = SelectionSet()
                 }
             }
+            prefetchSecondaryNeighbors(loadedPages, safeIdx, secondaryScrollDir)
         }
     }
 
     DisposableEffect(notebookId) {
         onDispose {
+            secondaryDecodeTracker.cancelAll()
             flushPendingSaveDetached()
         }
     }
 
-    fun switchPage(newIdx: Int, content: PageContent? = null) {
+    fun switchPage(newIdx: Int, content: PageContent? = null, isProgrammaticJump: Boolean = true) {
         if (pages.isEmpty()) return
         val safe = newIdx.coerceIn(0, pages.lastIndex)
+        secondaryScrollDir = if (isProgrammaticJump) {
+            ScrollDirection.NONE
+        } else {
+            PagePrefetchPlanner.computeDirection(secondaryLastFocusedIdx, safe)
+        }
+        secondaryLastFocusedIdx = safe
         flushPendingSaveDetached()
         pageIndex = safe
+        if (isProgrammaticJump) {
+            secondaryCanvasJumpToken++
+        }
         onCurrentPageChanged(safe)
         val page = pages[safe]
         val cached = content ?: secondaryContentCache.get(page.id)?.takeIf { secondaryLastJson.get(page.id) == page.contentJson }
@@ -383,19 +617,19 @@ fun SecondaryNotePane(
             currentContent = SyncedBlockMerger.mergeIntoPage(cached, syncedBlocks)
             pageRead = PageRead.READY
             contentVersion++
+        } else if (page.contentJson.isBlank() || page.contentJson == "{}") {
+            val empty = PageContent()
+            secondaryContentCache.put(page.id, empty)
+            secondaryLastJson.put(page.id, page.contentJson)
+            currentContent = SyncedBlockMerger.mergeIntoPage(empty, syncedBlocks)
+            pageRead = PageRead.READY
+            contentVersion++
         } else {
-            pageRead = PageRead.LOADING
+            pageRead = if (page.id in failedReads) PageRead.FAILED else PageRead.LOADING
             currentContent = PageContent()
             contentVersion++
-            scope.launch {
-                val decoded = loadPage(page) ?: return@launch
-                if (pages.getOrNull(pageIndex)?.id == page.id && pageRead == PageRead.LOADING) {
-                    currentContent = SyncedBlockMerger.mergeIntoPage(decoded, syncedBlocks)
-                    contentVersion++
-                    pageRead = PageRead.READY
-                }
-            }
         }
+        prefetchSecondaryNeighbors(pages, safe, secondaryScrollDir)
         selectedBlockId = null
         selectedImageId = null
         activeSelection = SelectionSet()
@@ -445,7 +679,7 @@ fun SecondaryNotePane(
                     content = updated,
                     onStored = { stored -> secondaryLastJson.put(target.id, stored) }
                 )
-                secondaryCacheVersion++
+                notifySecondaryCacheUpdated()
             }
         }
     }
@@ -513,6 +747,23 @@ fun SecondaryNotePane(
     }
 
     var showAddPage by remember(notebookId) { mutableStateOf(false) }
+    var showPageOverview by remember(notebookId) { mutableStateOf(false) }
+    val secondaryPdfPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                flushPendingSaveDetached()
+                val inserted = container.pdfImportManager.insertPdfIntoNotebook(notebookId, uri, pageIndex)
+                if (inserted.isNotEmpty()) {
+                    container.driveSyncManager.markEditedInEditor()
+                    val firstId = inserted.first().id
+                    val updated = snapshotFlow { pages }.first { list -> list.any { it.id == firstId } }
+                    switchPage(updated.indexOfFirst { it.id == firstId }, PageContent())
+                }
+            }
+        }
+    }
     if (showAddPage) {
         AddPageDialog(
             defaultTemplate = prefs.defaultTemplate,
@@ -521,12 +772,69 @@ fun SecondaryNotePane(
             onDismiss = { showAddPage = false },
             onAdd = { template, color ->
                 showAddPage = false
+                showPageOverview = false
                 scope.launch {
+                    flushPendingSaveDetached()
                     val added = repo.addPage(notebookId, pageIndex, template, color)
+                    container.driveSyncManager.markEditedInEditor()
                     val updated = snapshotFlow { pages }.first { list -> list.any { it.id == added.id } }
                     switchPage(updated.indexOfFirst { it.id == added.id })
                 }
             }
+        )
+    }
+
+    if (showPageOverview && !showAddPage) {
+        PageOverviewDialog(
+            container = container,
+            notebookPdfFileName = notebook?.pdfFileName,
+            pages = pages,
+            currentPageIndex = pageIndex,
+            onDismiss = { showPageOverview = false },
+            onSelectPage = { idx -> switchPage(idx) },
+            onAddPage = { showAddPage = true },
+            onInsertPdf = {
+                showPageOverview = false
+                secondaryPdfPicker.launch(arrayOf("application/pdf"))
+            },
+            onDuplicatePage = { targetPageId ->
+                scope.launch {
+                    flushPendingSaveDetached()
+                    val copy = repo.duplicatePage(notebookId, targetPageId)
+                    if (copy != null) {
+                        container.driveSyncManager.markEditedInEditor()
+                        val decoded = withContext(Dispatchers.Default) {
+                            PageContentSerializer.decodeOrNull(copy.contentJson)
+                        } ?: return@launch
+                        val updated = snapshotFlow { pages }.first { list -> list.any { it.id == copy.id } }
+                        switchPage(updated.indexOfFirst { it.id == copy.id }, decoded)
+                    }
+                }
+            },
+            onDeletePage = { targetPageId ->
+                scope.launch {
+                    flushPendingSaveDetached()
+                    val ok = repo.deletePage(notebookId, targetPageId)
+                    if (ok) {
+                        container.driveSyncManager.markEditedInEditor()
+                        secondaryContentCache.remove(targetPageId)
+                        secondaryLastJson.remove(targetPageId)
+                    }
+                }
+            },
+            onMovePage = { fromIndex, toIndex ->
+                scope.launch {
+                    flushPendingSaveDetached()
+                    repo.reorderPage(notebookId, fromIndex, toIndex)
+                    container.driveSyncManager.markEditedInEditor()
+                    if (pageIndex == fromIndex) {
+                        pageIndex = toIndex
+                        secondaryCanvasJumpToken++
+                        onCurrentPageChanged(toIndex)
+                    }
+                }
+            },
+            notebookTitle = notebook?.title
         )
     }
 
@@ -645,10 +953,31 @@ fun SecondaryNotePane(
                 ) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Prev", modifier = Modifier.size(15.dp))
                 }
-                Text(
-                    "${if (pages.isEmpty()) 0 else pageIndex + 1}/${pages.size}",
-                    style = MaterialTheme.typography.labelSmall
-                )
+                Surface(
+                    shape = MaterialTheme.shapes.extraSmall,
+                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.78f),
+                    modifier = Modifier
+                        .clip(MaterialTheme.shapes.extraSmall)
+                        .clickable { showPageOverview = true }
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.GridView,
+                            contentDescription = "Page overview",
+                            modifier = Modifier.size(12.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text(
+                            "${if (pages.isEmpty()) 0 else pageIndex + 1}/${pages.size}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
                 IconButton(
                     enabled = pageIndex < pages.lastIndex,
                     onClick = { switchPage(pageIndex + 1) },
@@ -898,7 +1227,7 @@ fun SecondaryNotePane(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.background)
+                    .background(Color(PaperColorPalette.NOTEBOOK_CANVAS_BG_ARGB))
             ) {
                 val pageContentLookup = remember(notebookId, syncedBlocks) {
                     { page: PageEntity ->
@@ -915,37 +1244,58 @@ fun SecondaryNotePane(
                             secondaryLastJson.put(page.id, page.contentJson)
                             empty
                         } else {
-                            if (page.id !in failedReads && secondaryInFlight.add(page.id)) {
-                                scope.launch {
-                                    try {
-                                        if (loadPage(page) != null) secondaryCacheVersion++
-                                    } finally {
-                                        secondaryInFlight.remove(page.id)
-                                    }
-                                }
-                            }
+                            scheduleSecondaryPageDecode(page)
                             cached?.let { SyncedBlockMerger.mergeIntoPage(it, syncedBlocks) } ?: PageContent()
+                        }
+                    }
+                }
+                val secondaryRasterLookup = remember(notebookId, syncedBlocks) {
+                    { page: PageEntity ->
+                        if (page.pdfPageIndex != null || page.id == pendingSavePageId ||
+                            (page.id == pages.getOrNull(pageIndex)?.id && hasUnsavedEdits) ||
+                            page.contentJson.isEmpty() || page.contentJson == "{}"
+                        ) {
+                            null
+                        } else {
+                            val key = secondaryRasterKeyFor(page)
+                            container.pageRasterCache.getMemoryCached(key) ?: run {
+                                scheduleSecondaryRasterDiskLoad(page, key)
+                                null
+                            }
                         }
                     }
                 }
                 HandwritingCanvas(
                     modifier = Modifier.fillMaxSize(),
                     currentPageIndex = pageIndex,
+                    pageJumpToken = secondaryCanvasJumpToken,
+                    memoryTrimGeneration = memoryTrimGen,
+                    onScrollPageHint = { hintIdx ->
+                        if (pages.isNotEmpty()) {
+                            val safe = hintIdx.coerceIn(pages.indices)
+                            val dir = PagePrefetchPlanner.computeDirection(secondaryLastFocusedIdx, safe)
+                            secondaryScrollDir = dir
+                            secondaryLastFocusedIdx = safe
+                            prefetchSecondaryNeighbors(pages, safe, dir)
+                        }
+                    },
+                    registerCacheInvalidator = registerSecondaryInvalidator,
                     pageAt = rememberPageLookup(
                         container,
                         notebook?.pdfFileName,
                         pages,
                         pageIndex,
                         900,
-                        secondaryCacheVersion,
-                        prefetchRadius = 1,
+                        0L,
+                        prefetchRadius = 2,
+                        rasterAt = secondaryRasterLookup,
                         content = pageContentLookup
                     ),
                     onFocusPage = { index, content ->
                         val page = pages.getOrNull(index)
                         val ready = page != null && secondaryLastJson.get(page.id) == page.contentJson &&
                             secondaryContentCache.get(page.id) != null
-                        switchPage(index, content.takeIf { ready })
+                        switchPage(index, content.takeIf { ready }, isProgrammaticJump = false)
                     },
                     imageDir = repo.imageDir,
                     content = currentContent,
@@ -1081,8 +1431,9 @@ fun SecondaryNotePane(
                                 }
                             )
                             container.driveSyncManager.markEditedInEditor()
-                            secondaryCacheVersion++
+                            notifySecondaryCacheUpdated()
                             pageIndex = targetIdx
+                            secondaryCanvasJumpToken++
                             onCurrentPageChanged(targetIdx)
                             undoManager.clear()
                             undoManager.record(targetBefore)
@@ -1134,8 +1485,9 @@ fun SecondaryNotePane(
                                 }
                             )
                             container.driveSyncManager.markEditedInEditor()
-                            secondaryCacheVersion++
+                            notifySecondaryCacheUpdated()
                             pageIndex = targetIdx
+                            secondaryCanvasJumpToken++
                             onCurrentPageChanged(targetIdx)
                             undoManager.clear()
                             undoManager.record(targetBefore)
@@ -1187,8 +1539,9 @@ fun SecondaryNotePane(
                                 }
                             )
                             container.driveSyncManager.markEditedInEditor()
-                            secondaryCacheVersion++
+                            notifySecondaryCacheUpdated()
                             pageIndex = targetIdx
+                            secondaryCanvasJumpToken++
                             onCurrentPageChanged(targetIdx)
                             undoManager.clear()
                             undoManager.record(targetBefore)
@@ -1208,6 +1561,15 @@ fun SecondaryNotePane(
                     onCaptureDragMove = onCaptureDragMove,
                     onCaptureDragEnd = onCaptureDragEnd,
                     onCaptureDragCancel = onCaptureDragCancel
+                )
+
+                PageScrubberOverlay(
+                    currentPageIndex = pageIndex,
+                    pageCount = pages.size,
+                    direction = direction,
+                    onJumpToPage = { idx -> switchPage(idx) },
+                    avoidPopupResizeCorners = !isSplitMode,
+                    modifier = Modifier.zIndex(15f)
                 )
 
                 if (alignment.selecting && alignmentPage != null) {

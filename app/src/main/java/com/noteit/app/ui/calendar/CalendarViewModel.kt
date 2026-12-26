@@ -16,8 +16,12 @@ import com.noteit.app.model.PlannerSerializer
 import com.noteit.app.model.PropertyOption
 import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RecurrenceSpec
+import com.noteit.app.model.RecurringDeleteScope
+import com.noteit.app.model.RowModel
 import com.noteit.app.model.StatusGroup
 import com.noteit.app.model.TimelineEventItem
+import com.noteit.app.ui.databases.NotebookMeta
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -48,7 +52,11 @@ data class CalendarLayer(
     val icon: String,
     val colorHex: String,
     val isEventsLayer: Boolean,
-    val isVisible: Boolean
+    val isVisible: Boolean,
+    val isGoogleCalendar: Boolean = false,
+    val accountName: String = "",
+    val isPrimary: Boolean = false,
+    val isWritable: Boolean = true
 )
 
 data class UnifiedCalendarItem(
@@ -78,7 +86,11 @@ data class CalendarUiState(
     val anchorDate: LocalDate = LocalDate.now(),
     val selectedDate: LocalDate = LocalDate.now(),
     val layers: List<CalendarLayer> = emptyList(),
+    val googleCalendarLayers: List<CalendarLayer> = emptyList(),
     val datedDatabases: List<UserDatabaseEntity> = emptyList(),
+    val databasesById: Map<String, UserDatabaseEntity> = emptyMap(),
+    val rowsById: Map<String, RowModel> = emptyMap(),
+    val notebookMap: Map<String, NotebookMeta> = emptyMap(),
     val isGoogleCalendarEnabled: Boolean = false,
     val hasCalendarPermission: Boolean = false,
     val writableGoogleCalendars: List<DeviceCalendarInfo> = emptyList(),
@@ -98,8 +110,21 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     private val _viewMode = MutableStateFlow(CalendarViewMode.MONTH)
     private val _anchorDate = MutableStateFlow(LocalDate.now())
     private val _selectedDate = MutableStateFlow(LocalDate.now())
-    private val _hiddenSourceIds = MutableStateFlow<Set<String>>(emptySet())
     private val _deviceRefreshTick = MutableStateFlow(0)
+
+    private val hiddenLayerIdsFlow = prefsRepo.preferencesFlow
+        .map { it.hiddenCalendarLayerIds }
+        .distinctUntilChanged()
+
+    private val hiddenGoogleLayerIdsFlow = hiddenLayerIdsFlow
+        .map { ids -> ids.filterTo(mutableSetOf()) { it.startsWith(GCAL_LAYER_PREFIX) } }
+        .distinctUntilChanged()
+
+    private val notebookMapFlow = noteRepo.observeNotebooks().map { notebooks ->
+        notebooks.associate { nb ->
+            nb.id to NotebookMeta(nb.id, nb.title, nb.pageCount)
+        }
+    }.flowOn(Dispatchers.Default)
 
     private val windowFlow = combine(_viewMode, _anchorDate) { mode, anchor ->
         when (mode) {
@@ -119,6 +144,13 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    private data class DeviceCalendarQueryParams(
+        val window: Pair<Long, Long>,
+        val syncEnabled: Boolean,
+        val hiddenGoogleIds: Set<String>,
+        val hasPermission: Boolean
+    )
+
     private data class DeviceCalendarSnapshot(
         val enabled: Boolean = false,
         val hasPermission: Boolean = false,
@@ -129,18 +161,25 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     private val deviceCalendarFlow = combine(
         windowFlow.distinctUntilChanged(),
         prefsRepo.preferencesFlow.map { it.googleCalendarSyncEnabled }.distinctUntilChanged(),
+        hiddenGoogleLayerIdsFlow,
         _deviceRefreshTick
-    ) { window, syncEnabled, _ ->
-        Triple(window, syncEnabled, deviceCalendarRepo.hasReadPermission())
-    }.flatMapLatest { (window, syncEnabled, hasPerm) ->
+    ) { window, syncEnabled, hiddenGoogleIds, _ ->
+        DeviceCalendarQueryParams(window, syncEnabled, hiddenGoogleIds, deviceCalendarRepo.hasReadPermission())
+    }.flatMapLatest { params ->
         flow {
-            if (!syncEnabled || !hasPerm) {
-                emit(DeviceCalendarSnapshot(enabled = false, hasPermission = hasPerm))
+            if (!params.syncEnabled || !params.hasPermission) {
+                emit(DeviceCalendarSnapshot(enabled = false, hasPermission = params.hasPermission))
             } else {
-                val (winStart, winEnd) = window
+                val (winStart, winEnd) = params.window
                 val cals = deviceCalendarRepo.listCalendars()
                 val calMap = cals.associateBy { it.id }
-                val evs = deviceCalendarRepo.queryInstancesInWindow(winStart, winEnd, calMap)
+                val visibleIds = visibleGoogleCalendarIds(cals, params.hiddenGoogleIds)
+                val evs = deviceCalendarRepo.queryInstancesInWindow(
+                    startEpochDay = winStart,
+                    endEpochDay = winEnd,
+                    calendarsById = calMap,
+                    includedCalendarIds = visibleIds
+                )
                 emit(DeviceCalendarSnapshot(enabled = true, hasPermission = true, calendars = cals, events = evs))
             }
         }.flowOn(Dispatchers.IO)
@@ -150,11 +189,12 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         combine(
             plannerRepo.observeCalendarEntriesInWindow(winStart, winEnd),
             plannerRepo.observeDatabases(),
-            combine(_viewMode, _anchorDate, _selectedDate, _hiddenSourceIds, container.todayEpochDay) { m, a, s, h, t ->
+            combine(_viewMode, _anchorDate, _selectedDate, hiddenLayerIdsFlow, container.todayEpochDay) { m, a, s, h, t ->
                 NavParams(m, a, s, h, t)
             },
-            deviceCalendarFlow
-        ) { windowBundle, allDbs, params, deviceSnap ->
+            deviceCalendarFlow,
+            notebookMapFlow
+        ) { windowBundle, allDbs, params, deviceSnap, notebookMap ->
             val hasPerm = deviceSnap.hasPermission
             val gcalEnabled = deviceSnap.enabled && hasPerm
             val deviceCalendars = deviceSnap.calendars
@@ -169,6 +209,22 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 db.showInCalendar && allSchemasById[db.id]?.properties?.any { it.type == PropertyType.DATE } == true
             }
             val dbMap = datedDbs.associateBy { it.id }
+
+            val googleCalendarLayers = deviceCalendars.map { cal ->
+                val layerId = googleCalendarLayerId(cal.id)
+                CalendarLayer(
+                    id = layerId,
+                    name = cal.displayName,
+                    icon = "🗓️",
+                    colorHex = cal.colorHex,
+                    isEventsLayer = false,
+                    isVisible = layerId !in params.hiddenIds,
+                    isGoogleCalendar = true,
+                    accountName = cal.accountName,
+                    isPrimary = cal.isPrimary,
+                    isWritable = cal.isWritable
+                )
+            }
 
             val layers = buildList {
                 add(
@@ -193,19 +249,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                         )
                     )
                 }
-                deviceCalendars.forEach { cal ->
-                    val layerId = "$GCAL_LAYER_PREFIX${cal.id}"
-                    add(
-                        CalendarLayer(
-                            id = layerId,
-                            name = cal.displayName,
-                            icon = "🗓️",
-                            colorHex = cal.colorHex,
-                            isEventsLayer = false,
-                            isVisible = layerId !in params.hiddenIds
-                        )
-                    )
-                }
+                addAll(googleCalendarLayers)
             }
 
             val items = mutableListOf<UnifiedCalendarItem>()
@@ -235,11 +279,11 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 // Recurring events expanded strictly into the active window
                 windowBundle.recurringEvents.forEach { ev ->
-                    val rule = runCatching { RecurrenceRule.valueOf(ev.recurrenceRule) }.getOrDefault(RecurrenceRule.NONE)
+                    val spec = RecurrenceSpec.parse(ev.recurrenceRule)
                     val occurrences = PlannerEngine.expandRecurrenceInWindow(
                         startEpochDay = ev.startDateEpochDay,
                         endEpochDay = ev.endDateEpochDay,
-                        recurrenceRule = rule,
+                        recurrenceSpec = spec,
                         windowStart = winStart,
                         windowEnd = winEnd
                     )
@@ -268,13 +312,23 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
             }
 
             // Database rows with dates
+            val rowsById = mutableMapOf<String, RowModel>()
             windowBundle.datedRows.forEach { row ->
-                if (row.databaseId in params.hiddenIds) return@forEach
                 val db = dbMap[row.databaseId] ?: return@forEach
-                val start = row.primaryDateEpochDay ?: return@forEach
-                val end = maxOf(start, row.primaryEndDateEpochDay ?: start)
                 val schema = allSchemasById[db.id] ?: return@forEach
                 val props = PlannerSerializer.decodeProps(row.propsJson)
+                rowsById[row.id] = RowModel(
+                    id = row.id,
+                    databaseId = row.databaseId,
+                    title = row.title,
+                    props = props,
+                    sortOrder = row.sortOrder,
+                    createdAt = row.createdAt,
+                    updatedAt = row.updatedAt
+                )
+                if (row.databaseId in params.hiddenIds) return@forEach
+                val start = row.primaryDateEpochDay ?: return@forEach
+                val end = maxOf(start, row.primaryEndDateEpochDay ?: start)
                 val statusProp = schema.properties.firstOrNull { it.type == PropertyType.STATUS }
                 val isCompleted = if (statusProp != null) {
                     val optId = props[statusProp.id]?.optionId
@@ -350,11 +404,15 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 anchorDate = params.anchor,
                 selectedDate = params.selected,
                 layers = layers,
+                googleCalendarLayers = googleCalendarLayers,
                 datedDatabases = datedDbs,
+                databasesById = dbMap,
+                rowsById = rowsById,
+                notebookMap = notebookMap,
                 isGoogleCalendarEnabled = gcalEnabled,
                 hasCalendarPermission = hasPerm,
                 writableGoogleCalendars = if (gcalEnabled && deviceCalendarRepo.hasWritePermission()) {
-                    deviceCalendars.filter { it.isWritable }
+                    visibleWritableGoogleCalendars(deviceCalendars, params.hiddenIds)
                 } else emptyList(),
                 items = items,
                 itemsByDay = sortedByDay,
@@ -398,8 +456,17 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun toggleLayer(layerId: String) {
-        val cur = _hiddenSourceIds.value
-        _hiddenSourceIds.value = if (layerId in cur) cur - layerId else cur + layerId
+        viewModelScope.launch {
+            prefsRepo.toggleCalendarLayerHidden(layerId)
+        }
+    }
+
+    fun setAllGoogleCalendarsVisible(visible: Boolean) {
+        val gcalIds = uiState.value.googleCalendarLayers.map { it.id }
+        if (gcalIds.isEmpty()) return
+        viewModelScope.launch {
+            prefsRepo.setCalendarLayersVisibility(gcalIds, visible)
+        }
     }
 
     fun saveEvent(
@@ -430,6 +497,13 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                     recurrenceRule = recurrenceRule
                 )
             } else {
+                val previousSpec = RecurrenceSpec.parse(existing.recurrenceRule)
+                val updatedSpec = when {
+                    recurrenceRule == RecurrenceRule.NONE -> RecurrenceSpec()
+                    recurrenceRule != previousSpec.rule || startEpochDay != existing.startDateEpochDay ->
+                        RecurrenceSpec.forNewEvent(recurrenceRule, startEpochDay)
+                    else -> previousSpec
+                }
                 plannerRepo.updateCalendarEvent(
                     existing.copy(
                         title = title,
@@ -441,7 +515,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                         startTimeMinutes = startTimeMinutes,
                         endTimeMinutes = endTimeMinutes,
                         isAllDay = isAllDay,
-                        recurrenceRule = recurrenceRule.name
+                        recurrenceRule = updatedSpec.encode()
                     )
                 )
             }
@@ -451,6 +525,16 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     fun deleteEvent(eventId: String) {
         viewModelScope.launch {
             plannerRepo.deleteCalendarEvent(eventId)
+        }
+    }
+
+    fun deleteEventOccurrence(
+        eventId: String,
+        occurrenceStartEpochDay: Long,
+        scope: RecurringDeleteScope
+    ) {
+        viewModelScope.launch {
+            plannerRepo.deleteCalendarEventOccurrence(eventId, occurrenceStartEpochDay, scope)
         }
     }
 
@@ -489,7 +573,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         endEpochDay: Long,
         startTimeMinutes: Int?,
         endTimeMinutes: Int?,
-        isAllDay: Boolean
+        isAllDay: Boolean,
+        recurrenceRule: RecurrenceRule = RecurrenceRule.NONE
     ) {
         viewModelScope.launch {
             deviceCalendarRepo.insertEvent(
@@ -501,7 +586,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 endEpochDay = endEpochDay,
                 startTimeMinutes = startTimeMinutes,
                 endTimeMinutes = endTimeMinutes,
-                isAllDay = isAllDay
+                isAllDay = isAllDay,
+                recurrenceRule = recurrenceRule
             )
             _deviceRefreshTick.value += 1
         }
@@ -533,6 +619,49 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 finalProps[dateProp.id] = (existingDateCell ?: CellValue()).copy(dateEpochDay = fallbackEpochDay)
             }
             plannerRepo.createRow(databaseId, title, finalProps)
+        }
+    }
+
+    fun updateDatabaseRow(
+        databaseId: String,
+        rowId: String,
+        title: String,
+        props: Map<String, CellValue>
+    ) {
+        viewModelScope.launch {
+            plannerRepo.updateRow(databaseId, rowId, title, props)
+        }
+    }
+
+    fun deleteDatabaseRow(databaseId: String, rowId: String) {
+        viewModelScope.launch {
+            plannerRepo.deleteRow(databaseId, rowId)
+        }
+    }
+
+    fun saveRowAndOpenNotebook(
+        databaseId: String,
+        rowId: String,
+        title: String,
+        props: Map<String, CellValue>,
+        propertyId: String,
+        onOpenNotebook: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            val nbId = plannerRepo.saveRowAndCreateOrGetNotebook(
+                databaseId = databaseId,
+                rowId = rowId,
+                title = title,
+                props = props,
+                propertyId = propertyId
+            )
+            if (nbId != null) onOpenNotebook(nbId)
+        }
+    }
+
+    fun unlinkNotebookFromRow(databaseId: String, rowId: String, propertyId: String) {
+        viewModelScope.launch {
+            plannerRepo.unlinkNotebookFromCell(databaseId, rowId, propertyId)
         }
     }
 
@@ -581,5 +710,33 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     companion object {
         const val EVENTS_LAYER_ID = "__events__"
         const val GCAL_LAYER_PREFIX = "gcal_"
+
+        fun googleCalendarLayerId(calendarId: Long): String = "$GCAL_LAYER_PREFIX$calendarId"
+
+        fun visibleGoogleCalendarIds(
+            calendars: List<DeviceCalendarInfo>,
+            hiddenLayerIds: Set<String>
+        ): Set<Long> = calendars
+            .asSequence()
+            .filter { googleCalendarLayerId(it.id) !in hiddenLayerIds }
+            .map { it.id }
+            .toSet()
+
+        fun visibleWritableGoogleCalendars(
+            calendars: List<DeviceCalendarInfo>,
+            hiddenLayerIds: Set<String>
+        ): List<DeviceCalendarInfo> = calendars.filter {
+            it.isWritable && googleCalendarLayerId(it.id) !in hiddenLayerIds
+        }
+
+        fun applyLayerVisibility(
+            currentHiddenIds: Set<String>,
+            targetLayerIds: Collection<String>,
+            visible: Boolean
+        ): Set<String> = if (visible) {
+            currentHiddenIds - targetLayerIds.toSet()
+        } else {
+            currentHiddenIds + targetLayerIds
+        }
     }
 }

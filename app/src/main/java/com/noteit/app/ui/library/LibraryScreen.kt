@@ -1760,7 +1760,9 @@ private fun NewNotebookDialog(
     var coverHex by remember { mutableStateOf(CoverColorPalette.options.first()) }
     var coverStyle by remember { mutableStateOf(CoverStyle.GRADIENT) }
     var template by remember(defaultTemplate) { mutableStateOf(defaultTemplate) }
-    var paperHex by remember(defaultPaperColorHex) { mutableStateOf(defaultPaperColorHex) }
+    var paperHex by remember(defaultPaperColorHex) {
+        mutableStateOf(PaperColorPalette.normalizePaperColorHex(defaultPaperColorHex))
+    }
     var notionStarter by remember { mutableStateOf<NotionPageTemplate?>(null) }
     var isLandscape by remember { mutableStateOf(false) }
     var pages by remember { mutableIntStateOf(3) }
@@ -1826,7 +1828,7 @@ private fun NewNotebookDialog(
                 ) {
                     PaperColorPalette.options.forEach { (hex, _) ->
                         val c = parseHexColor(hex)
-                        val selected = paperHex == hex
+                        val selected = paperHex.equals(hex, ignoreCase = true)
                         Box(
                             modifier = Modifier
                                 .size(30.dp)

@@ -6,7 +6,9 @@ import android.content.ComponentCallbacks2
 import android.content.Context
 import com.noteit.app.data.local.NoteItDatabase
 import com.noteit.app.ink.InkStrokeBridge
+import com.noteit.app.ink.PageRasterCacheBudgets
 import com.noteit.app.ink.StrokeCanvasRenderer
+import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.pdf.PdfPageCache
 import com.noteit.app.update.AppVersionComparator
@@ -32,8 +34,12 @@ class NoteItApplication : Application() {
         )
 
         PageContentStorage.init(filesDir)
-        container = AppContainer(this)
+        PageBinaryCache.init(cacheDir)
+        container = AppContainer(this).apply {
+            this.memoryClassMb = memoryClassMb
+        }
         container.pdfPageCache.configureCacheCapacity(PdfPageCache.computeRecommendedCacheBytes(memoryClassMb))
+        container.pageRasterCache.configureMemoryBudget(PageRasterCacheBudgets.memoryBudgetBytes(memoryClassMb))
         appScope.launch {
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
@@ -78,6 +84,10 @@ class NoteItApplication : Application() {
                 }
             }
         }
+        PageBinaryCache.pruneDiskCache()
+        if (::container.isInitialized) {
+            container.pageRasterCache.pruneDiskCache()
+        }
     }
 
     override fun onTrimMemory(level: Int) {
@@ -87,6 +97,9 @@ class NoteItApplication : Application() {
             level == ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN -> {
                 InkStrokeBridge.trimCache(0.5f)
                 StrokeCanvasRenderer.trimStrokePathCache(0.5f)
+                if (::container.isInitialized) {
+                    container.pageRasterCache.trimMemory(0.5f)
+                }
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
                 level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND -> {
@@ -96,6 +109,8 @@ class NoteItApplication : Application() {
                 if (::container.isInitialized) {
                     container.pdfPageCache.clear()
                     container.pdfTextService.trimMemory()
+                    container.pageRasterCache.trimMemory(0.25f)
+                    container.sharedPageContentCache.trimCleanEntries(0) { false }
                     container.notifyMemoryTrimmed()
                 }
             }

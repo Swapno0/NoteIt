@@ -45,6 +45,7 @@ data class UserPreferences(
     val penPresetsUpdatedAtMs: Long = 0L,
     val editorTabs: EditorTabsState = EditorTabsState(),
     val googleCalendarSyncEnabled: Boolean = false,
+    val hiddenCalendarLayerIds: Set<String> = emptySet(),
     val calendarEventsLastSyncedAtMs: Long = 0L,
     val syncedBlocksLastSyncedAtMs: Long = 0L,
     val penPresetsLastSyncedAtMs: Long = 0L,
@@ -77,6 +78,7 @@ class UserPreferencesRepository(private val context: Context) {
         val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
         val EDITOR_TABS_JSON = stringPreferencesKey("editor_tabs_json")
         val GOOGLE_CALENDAR_SYNC = booleanPreferencesKey("google_calendar_sync_enabled")
+        val HIDDEN_CALENDAR_LAYER_IDS = stringSetPreferencesKey("hidden_calendar_layer_ids")
         val CALENDAR_EVENTS_LAST_SYNCED_AT = longPreferencesKey("calendar_events_last_synced_at")
         val SYNCED_BLOCKS_LAST_SYNCED_AT = longPreferencesKey("synced_blocks_last_synced_at")
         val PEN_PRESETS_LAST_SYNCED_AT = longPreferencesKey("pen_presets_last_synced_at")
@@ -111,6 +113,7 @@ class UserPreferencesRepository(private val context: Context) {
             penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
             editorTabs = editorTabs,
             googleCalendarSyncEnabled = p[Keys.GOOGLE_CALENDAR_SYNC] ?: false,
+            hiddenCalendarLayerIds = p[Keys.HIDDEN_CALENDAR_LAYER_IDS].orEmpty(),
             calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L,
             syncedBlocksLastSyncedAtMs = p[Keys.SYNCED_BLOCKS_LAST_SYNCED_AT] ?: 0L,
             penPresetsLastSyncedAtMs = p[Keys.PEN_PRESETS_LAST_SYNCED_AT] ?: 0L,
@@ -225,6 +228,21 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setGoogleCalendarSyncEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.GOOGLE_CALENDAR_SYNC] = enabled }
+    }
+
+    suspend fun toggleCalendarLayerHidden(layerId: String) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_CALENDAR_LAYER_IDS].orEmpty()
+            prefs[Keys.HIDDEN_CALENDAR_LAYER_IDS] = if (layerId in current) current - layerId else current + layerId
+        }
+    }
+
+    suspend fun setCalendarLayersVisibility(layerIds: Collection<String>, visible: Boolean) {
+        if (layerIds.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            val current = prefs[Keys.HIDDEN_CALENDAR_LAYER_IDS].orEmpty()
+            prefs[Keys.HIDDEN_CALENDAR_LAYER_IDS] = if (visible) current - layerIds.toSet() else current + layerIds
+        }
     }
 
     suspend fun setCalendarEventsLastSyncedAt(timestampMs: Long) {

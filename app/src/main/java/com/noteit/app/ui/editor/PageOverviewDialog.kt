@@ -57,6 +57,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -80,7 +81,8 @@ fun PageOverviewDialog(
     onInsertPdf: () -> Unit,
     onDuplicatePage: (String) -> Unit,
     onDeletePage: (String) -> Unit,
-    onMovePage: (from: Int, to: Int) -> Unit
+    onMovePage: (from: Int, to: Int) -> Unit,
+    notebookTitle: String? = null
 ) {
     val gridState = rememberLazyGridState()
     val haptics = LocalHapticFeedback.current
@@ -144,9 +146,15 @@ fun PageOverviewDialog(
                             style = MaterialTheme.typography.headlineSmall
                         )
                         Text(
-                            "Long-press and drag any page to reorder",
+                            if (!notebookTitle.isNullOrBlank()) {
+                                "$notebookTitle · Long-press and drag any page to reorder"
+                            } else {
+                                "Long-press and drag any page to reorder"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     BookmarkListButton(pages, container.noteRepository) { index ->
@@ -261,15 +269,48 @@ fun PageOverviewDialog(
                     itemsIndexed(localPages, key = { _, p -> p.id }) { idx, page ->
                         val isDragged = page.id == draggingPageId
                         val isCurrent = page.id == pages.getOrNull(currentPageIndex)?.id
-                        val paperColor = parseHexColor(page.paperColorHex)
+                        val paperColor = parseHexColor(
+                            com.noteit.app.model.PaperColorPalette.normalizePaperColorHex(page.paperColorHex)
+                        )
                         val pdfFileName = page.effectivePdfFileName(notebookPdfFileName)
                         val pdfPageNum = page.pdfPageIndex
 
-                        var thumbBitmap by remember(pdfFileName, pdfPageNum) { mutableStateOf<Bitmap?>(null) }
+                        var thumbBitmap by remember(page.id, page.contentJson, page.template, page.paperColorHex, pdfFileName, pdfPageNum) {
+                            mutableStateOf<Bitmap?>(null)
+                        }
                         if (pdfFileName != null && pdfPageNum != null) {
                             LaunchedEffect(pdfFileName, pdfPageNum) {
                                 val file = container.noteRepository.pdfFile(pdfFileName)
                                 thumbBitmap = container.pdfPageCache.renderPage(file, pdfPageNum, targetWidthPx = 260)
+                            }
+                        } else if (page.contentJson.isNotEmpty() && page.contentJson != "{}") {
+                            LaunchedEffect(page.id, page.contentJson, page.template, page.paperColorHex) {
+                                val tpl = com.noteit.app.model.PaperTemplate.entries
+                                    .find { it.name == page.template } ?: com.noteit.app.model.PaperTemplate.RULED
+                                val primaryKey = com.noteit.app.ink.PageRasterKey.create(
+                                    pageId = page.id,
+                                    contentStamp = page.contentJson,
+                                    template = tpl,
+                                    paperColorHex = page.paperColorHex,
+                                    widthPt = page.widthPt,
+                                    heightPt = page.heightPt,
+                                    targetWidthPx = 1200,
+                                    syncedBlocksHash = 0
+                                )
+                                val secondaryKey = com.noteit.app.ink.PageRasterKey.create(
+                                    pageId = page.id,
+                                    contentStamp = page.contentJson,
+                                    template = tpl,
+                                    paperColorHex = page.paperColorHex,
+                                    widthPt = page.widthPt,
+                                    heightPt = page.heightPt,
+                                    targetWidthPx = 900,
+                                    syncedBlocksHash = 0
+                                )
+                                thumbBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                    container.pageRasterCache.loadFromDisk(primaryKey)
+                                        ?: container.pageRasterCache.loadFromDisk(secondaryKey)
+                                }
                             }
                         }
 

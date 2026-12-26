@@ -36,15 +36,15 @@ object InkStrokeBridge {
 
     fun computeRecommendedCacheSize(memoryClassMb: Int): Int {
         return when {
-            memoryClassMb >= 512 -> 4000
-            memoryClassMb >= 256 -> 2800
-            memoryClassMb >= 192 -> 2000
-            else -> 1500
+            memoryClassMb >= 512 -> 10000
+            memoryClassMb >= 256 -> 6000
+            memoryClassMb >= 192 -> 3500
+            else -> 2000
         }
     }
 
     fun configureCacheCapacity(maxEntries: Int) {
-        val clamped = maxEntries.coerceIn(500, 6000)
+        val clamped = maxEntries.coerceIn(500, 12000)
         synchronized(cacheLock) {
             maxCacheEntries = clamped
             strokeCache.resize(clamped)
@@ -118,6 +118,18 @@ object InkStrokeBridge {
             strokeCache.put(cacheKey(model, isDarkPaper), CachedNativeStroke(stroke, bounds))
         }
         return model
+    }
+
+    /**
+     * Non-blocking cache-only lookup for a pre-built native [Stroke]. Returns `null` on a cache
+     * miss without running native C++ tessellation on the calling thread.
+     */
+    fun getCachedNativeStroke(model: InkStroke, isDarkPaper: Boolean = false): CachedNativeStroke? {
+        if (!InkRuntime.isAvailable) return null
+        val key = cacheKey(model, isDarkPaper)
+        synchronized(cacheLock) {
+            return strokeCache.get(key)
+        }
     }
 
     /**

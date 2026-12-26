@@ -23,6 +23,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.NotionTemplates
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
@@ -534,6 +535,11 @@ class NoteRepository(
         return withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
             val stored = PageContentStorage.writeIfLarge(pageId, encoded, now)
+            if (PageContentStorage.isExternalRef(stored) || content.strokes.size >= 25) {
+                PageBinaryCache.write(pageId, stored, content)
+            } else {
+                PageBinaryCache.delete(pageId)
+            }
             db.withTransaction {
                 pageDao.updateContent(pageId, stored, content.strokes.size, now)
                 notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
@@ -651,6 +657,7 @@ class NoteRepository(
         }
         if (deleted) {
             deletedJson?.let { PageContentStorage.deleteExternalFile(it) }
+            PageBinaryCache.delete(pageId)
             orphanPdfToDelete?.let { runCatching { File(pdfDir, it).delete() } }
         }
         return deleted

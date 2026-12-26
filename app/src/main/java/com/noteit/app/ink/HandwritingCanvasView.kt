@@ -88,7 +88,8 @@ data class PagePreviewData(
     val template: PaperTemplate,
     val paperColorHex: String,
     val content: PageContent,
-    val pdfBitmap: Bitmap? = null
+    val pdfBitmap: Bitmap? = null,
+    val rasterBitmap: Bitmap? = null
 )
 
 data class CapturedRegion(
@@ -179,6 +180,10 @@ internal class PagePendingStrokeBuffer {
         }
     }
 
+    fun hasPendingForPage(pageKey: String): Boolean {
+        return byPage[pageKey]?.isNotEmpty() == true
+    }
+
     fun clearAll() {
         byPage.clear()
     }
@@ -236,6 +241,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
         var recordedScale: Float = -1f,
         var recordedWidth: Int = -1,
         var recordedHeight: Int = -1
+    )
+
+    private class PooledPageSheetNode(
+        val node: RenderNode,
+        var key: PageSheetRenderKey? = null,
+        var content: PageContent? = null,
+        var usedFallbackStrokes: Boolean = false,
+        var recordedWarmVersion: Long = -1L,
+        var recordedImageGen: Long = -1L
     )
 
     // Front-buffered Jetpack Ink wet-stroke overlay (owned by HandwritingCanvasContainer)
@@ -405,6 +419,66 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val textLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         RenderNode("NoteItText")
     } else null
+    private var pageSheetNodes: RenderNodeLruPolicy<String, PooledPageSheetNode> = createPageSheetNodePool(5)
+    private var cacheWarmVersion = 0L
+    private var imageLoadedGeneration = 0L
+    private var lastAppliedJumpToken = 0
+    private var lastMemoryTrimGeneration = 0
+    private var wasFlinging = false
+    private var pendingFocusSync = false
+    private val sheetPdfRect = RectF()
+    private var sheetRecordedFallback = false
+    private val onSheetNativeCacheMiss: () -> Unit = { sheetRecordedFallback = true }
+    var onScrollPageHint: ((Int) -> Unit)? = null
+
+    private fun createPageSheetNodePool(maxEntries: Int): RenderNodeLruPolicy<String, PooledPageSheetNode> {
+        return RenderNodeLruPolicy(maxEntries) { _, evicted ->
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                evicted.node.setUseCompositingLayer(false, null)
+                evicted.node.discardDisplayList()
+            }
+        }
+    }
+
+    fun setMaxCachedPageNodes(maxEntries: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        val clamped = maxEntries.coerceIn(2, 8)
+        val old = pageSheetNodes
+        old.clear()
+        pageSheetNodes = createPageSheetNodePool(clamped)
+    }
+
+    fun setCacheWarmVersion(version: Long) {
+        if (version == cacheWarmVersion) return
+        cacheWarmVersion = version
+        invalidate()
+    }
+
+    fun onBackgroundPageCacheUpdated() {
+        cacheWarmVersion++
+        postInvalidateOnAnimation()
+    }
+
+    private fun flushPendingFocusSync() {
+        if (!pendingFocusSync) return
+        pendingFocusSync = false
+        val sheet = pageAt(currentPageIndex)
+        if (sheet != null && sheet.pageId == currentPageId) {
+            pageContent = pendingStrokeBuffer.mergeForPage(currentPageTarget().key, sheet.content)
+        }
+        onFocusPage(currentPageIndex, pageContent)
+    }
+
+    fun onMemoryTrimmed(generation: Int) {
+        if (generation == lastMemoryTrimGeneration) return
+        lastMemoryTrimGeneration = generation
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val keepIds = HashSet<String>(4)
+            currentPageId?.let { keepIds.add(it) }
+            visitNeighbors { _, sheet, _ -> keepIds.add(sheet.pageId) }
+            pageSheetNodes.trimKeeping(keepIds)
+        }
+    }
     // Page edits replace the stroke list. Reuse the two ordered layers between edits.
     private var partitionedStrokes: List<InkStroke>? = null
     private var strokeGeneration = 0L
@@ -427,6 +501,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var recordedTextHeight = -1
     private var recordedTextList: List<CanvasTextBox> = emptyList()
     private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pageRasterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val activeRasterRect = RectF()
+    private val sheetRasterRect = RectF()
     private val liveVectorPath = Path()
     private val liveVectorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var liveSmoothX = 0f
@@ -441,6 +518,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var bgImageDirty = false
     private val imageLoadedListener: () -> Unit = {
         bgImageDirty = true
+        imageLoadedGeneration++
         invalidate()
     }
     private var hasLiveLayerInk = false
@@ -644,10 +722,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val pullAddProgressRect = RectF()
     private val pullAddClipPath = Path()
 
-    private val pageShadowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(42, 15, 23, 42)
-        style = Paint.Style.FILL
-    }
     private val pageBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.argb(38, 100, 116, 139)
         style = Paint.Style.STROKE
@@ -756,12 +830,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pdfBitmap: Bitmap?,
         imagesDir: File?
     ) {
+        val normalizedColorHex = PaperColorPalette.normalizePaperColorHex(colorHex)
         val sizeChanged = widthPt != pageWidth || heightPt != pageHeight
-        val styleChanged = template != paperTemplate || colorHex != paperColorHex || pdfBitmap !== pdfBackgroundBitmap
+        val styleChanged = template != paperTemplate || normalizedColorHex != paperColorHex || pdfBitmap !== pdfBackgroundBitmap
         pageWidth = widthPt.coerceAtLeast(300f)
         pageHeight = heightPt.coerceAtLeast(300f)
         paperTemplate = template
-        paperColorHex = colorHex
+        paperColorHex = normalizedColorHex
         pdfBackgroundBitmap = pdfBitmap
         imageDir = imagesDir
         if (sizeChanged) {
@@ -886,13 +961,31 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun setPages(index: Int, lookup: (Int) -> PagePreviewData?, images: File?) {
+    fun setPages(
+        index: Int,
+        lookup: (Int) -> PagePreviewData?,
+        images: File?,
+        jumpToken: Int = lastAppliedJumpToken
+    ) {
         val lookupChanged = pageAt !== lookup
         pageAt = lookup
+        imageDir = images
         val sheet = lookup(index) ?: return
-        val indexJumped = index != currentPageIndex
-        val jumped = indexJumped || (currentPageId != null && sheet.pageId != currentPageId)
-        if (jumped) {
+        val decision = PageJumpPolicy.decide(
+            requestedIndex = index,
+            requestedPageId = sheet.pageId,
+            currentPageIndex = currentPageIndex,
+            currentPageId = currentPageId,
+            jumpToken = jumpToken,
+            lastAppliedJumpToken = lastAppliedJumpToken
+        )
+        if (decision == PageJumpAction.IGNORE_STALE_INDEX) {
+            if (lookupChanged) invalidate()
+            return
+        }
+        val switchedSheet = decision == PageJumpAction.JUMP_AND_RESET || decision == PageJumpAction.REBIND_SHEET
+        if (switchedSheet) {
+            pendingFocusSync = false
             cancelPagePress()
             resetPdfTextGestureState()
             finalizeOrCancelPageTransientWorkBeforeSwitch()
@@ -909,10 +1002,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         currentPageIndex = index
         currentPageId = sheet.pageId
+        lastAppliedJumpToken = jumpToken
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
-        if (indexJumped) {
+        if (decision == PageJumpAction.JUMP_AND_RESET) {
             resetZoom()
-        } else if (lookupChanged) {
+        } else if (lookupChanged || decision == PageJumpAction.REBIND_SHEET) {
             invalidate()
         }
     }
@@ -960,7 +1054,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
-    private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF) {
+    private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF, deferComposeSync: Boolean = false) {
         finalizeOrCancelPageTransientWorkBeforeSwitch()
         flushWetStrokesBeforeTransform()
         currentPageIndex = index
@@ -980,15 +1074,24 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         laserTrail.clear()
         cacheDirty = true
-        onFocusPage(index, pageContent)
+        if (deferComposeSync) {
+            pendingFocusSync = true
+            onScrollPageHint?.invoke(index)
+        } else {
+            pendingFocusSync = false
+            onFocusPage(index, pageContent)
+        }
         invalidate()
     }
 
     private fun focusAt(x: Float, y: Float): Boolean {
-        if (currentBounds().contains(x, y)) return true
+        if (currentBounds().contains(x, y)) {
+            flushPendingFocusSync()
+            return true
+        }
         visitNeighbors { index, sheet, bounds ->
             if (bounds.contains(x, y)) {
-                focusSheet(index, sheet, bounds)
+                focusSheet(index, sheet, bounds, deferComposeSync = false)
                 return true
             }
         }
@@ -1020,7 +1123,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
                 val index = currentPageIndex + step
                 val sheet = pageAt(index) ?: break
-                focusSheet(index, sheet, neighborBounds(bounds, sheet, step))
+                val scrollingNow = isFingerSwipingPage || !panFlingScroller.isFinished
+                focusSheet(index, sheet, neighborBounds(bounds, sheet, step), deferComposeSync = scrollingNow)
             }
         }
         val bounds = currentBounds()
@@ -1060,12 +1164,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun computeScroll() {
         if (panFlingScroller.computeScrollOffset()) {
+            wasFlinging = true
             val x = panFlingScroller.currX
             val y = panFlingScroller.currY
             moveViewport((x - lastFlingX).toFloat(), (y - lastFlingY).toFloat())
             lastFlingX = x
             lastFlingY = y
             postInvalidateOnAnimation()
+        } else if (wasFlinging) {
+            wasFlinging = false
+            flushPendingFocusSync()
+            invalidate()
         }
     }
 
@@ -1506,6 +1615,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        canvas.drawColor(PaperColorPalette.NOTEBOOK_CANVAS_BG_COLOR_INT)
         val isLastPage = pageAt(currentPageIndex + 1) == null
         val overscroll = if (isLastPage) endOverscrollPx else 0f
         val rubber = if (overscroll > 4f) {
@@ -1525,22 +1635,26 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.save()
         canvas.concat(drawMatrix)
 
-        // Subtle elevation shadow around the paper sheet
-        canvas.drawRoundRect(
-            RectF(6f, 10f, pageWidth + 10f, pageHeight + 14f),
-            12f,
-            12f,
-            pageShadowPaint
-        )
-
         canvas.clipRect(0f, 0f, pageWidth, pageHeight)
 
-        // Draw committed page as pure vectors (chunked GPU RenderNode display lists on API 29+, direct fallback on API 26-28)
+        if (pendingFocusSync && pageContent.isEmpty) {
+            val latestSheet = pageAt(currentPageIndex)
+            if (latestSheet != null && latestSheet.pageId == currentPageId && !latestSheet.content.isEmpty) {
+                pageContent = pendingStrokeBuffer.mergeForPage(currentPageTarget().key, latestSheet.content)
+            }
+        }
+        // Draw committed page: use pre-rendered crisp page raster when clean & at fit zoom (or while
+        // vector strokes are still loading) for instant 0-10 ms entry and locked 120 Hz scrolling;
+        // switch seamlessly to resolution-independent chunked vector RenderNodes when zoomed in or editing.
         val totalScale = (baseFitScale * viewScale).coerceAtLeast(0.1f)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated &&
+        if (tryDrawActivePageFromRaster(canvas)) {
+            // Crisp pre-rendered page bitmap drawn in a single GPU quad blit.
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated &&
             backgroundLayerNode != null && shapesLayerNode != null && textLayerNode != null
         ) {
-            drawChunkedPageLayers(canvas, isDarkPaper, totalScale)
+            if (!tryDrawActivePageFromPoolDuringScroll(canvas, isDarkPaper, totalScale)) {
+                drawChunkedPageLayers(canvas, isDarkPaper, totalScale)
+            }
         } else {
             screenBoundsRect.set(0f, 0f, width.toFloat(), height.toFloat())
             inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
@@ -1970,36 +2084,165 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun tryDrawActivePageFromRaster(canvas: Canvas): Boolean {
+        if (pdfBackgroundBitmap != null) return false
+        if (!activeSelection.isEmpty || selectedBlockId != null || selectedImageId != null ||
+            floatingBlock != null || floatingImage != null || lastEraserPoint != null ||
+            pendingStrokeBuffer.hasPendingForPage(currentPageTarget().key)
+        ) {
+            return false
+        }
+        val activeSheet = pageAt(currentPageIndex) ?: return false
+        if (activeSheet.pageId != currentPageId) return false
+        val raster = activeSheet.rasterBitmap?.takeIf { !it.isRecycled } ?: return false
+        val contentPendingLoad = pageContent.isEmpty
+        if (viewScale > 1.15f && !contentPendingLoad) return false
+        activeRasterRect.set(0f, 0f, pageWidth, pageHeight)
+        canvas.drawBitmap(raster, null, activeRasterRect, pageRasterPaint)
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun tryDrawActivePageFromPoolDuringScroll(
+        canvas: Canvas,
+        isDarkPaper: Boolean,
+        totalScale: Float
+    ): Boolean {
+        val activelyScrolling = (isFingerSwipingPage && fingerMovedSignificantly) || !panFlingScroller.isFinished
+        if (!activelyScrolling || viewScale > 1.15f || livePointerId != -1 || hasLiveLayerInk ||
+            !activeSelection.isEmpty || selectedBlockId != null || selectedImageId != null
+        ) {
+            return false
+        }
+        val pageId = currentPageId ?: return false
+        val activeSheet = PagePreviewData(
+            pageId = pageId,
+            widthPt = pageWidth,
+            heightPt = pageHeight,
+            template = paperTemplate,
+            paperColorHex = paperColorHex,
+            content = pageContent,
+            pdfBitmap = pdfBackgroundBitmap
+        )
+        val pooled = getOrRecordPooledPageNode(activeSheet, isDarkPaper, totalScale)
+        canvas.drawRenderNode(pooled.node)
+        return true
+    }
+
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun getOrRecordPooledPageNode(
+        sheet: PagePreviewData,
+        isDark: Boolean,
+        sheetScale: Float
+    ): PooledPageSheetNode {
+        val w = ceil(sheet.widthPt).toInt().coerceAtLeast(1)
+        val h = ceil(sheet.heightPt).toInt().coerceAtLeast(1)
+        val pdf = sheet.pdfBitmap?.takeIf { !it.isRecycled }
+        val key = PageSheetRenderKey(
+            pageId = sheet.pageId,
+            widthInt = w,
+            heightInt = h,
+            template = sheet.template,
+            paperColorHex = sheet.paperColorHex,
+            pdfBitmapIdentity = pdf?.let { System.identityHashCode(it) } ?: 0,
+            isDarkPaper = isDark,
+            scaleBucket = PageSheetRenderKey.computeScaleBucket(sheetScale)
+        )
+        val existing = pageSheetNodes.get(sheet.pageId)
+        if (existing != null &&
+            existing.node.hasDisplayList() &&
+            existing.key == key &&
+            existing.recordedImageGen == imageLoadedGeneration &&
+            (existing.content === sheet.content || existing.content == sheet.content) &&
+            (!existing.usedFallbackStrokes || existing.recordedWarmVersion == cacheWarmVersion)
+        ) {
+            return existing
+        }
+
+        val entry = existing ?: PooledPageSheetNode(
+            RenderNode("NoteItSheet-${sheet.pageId}").apply {
+                setUseCompositingLayer(true, null)
+            }
+        ).also {
+            pageSheetNodes.put(sheet.pageId, it)
+        }
+        entry.node.setUseCompositingLayer(true, null)
+        entry.node.setPosition(0, 0, w, h)
+        entry.node.clipToBounds = true
+        adjacentScaleMatrix.setScale(sheetScale, sheetScale)
+        sheetRecordedFallback = false
+        val c = entry.node.beginRecording(w, h)
+        try {
+            if (pdf != null) {
+                c.drawColor(Color.WHITE)
+                sheetPdfRect.set(0f, 0f, sheet.widthPt, sheet.heightPt)
+                c.drawBitmap(pdf, null, sheetPdfRect, pdfBitmapPaint)
+            } else {
+                PageTemplateRenderer.drawTemplate(c, sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex)
+            }
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = c,
+                content = sheet.content,
+                imageDir = imageDir,
+                isDarkPaper = isDark,
+                strokeToScreenMatrix = adjacentScaleMatrix,
+                viewportBounds = null,
+                useInkRenderer = true,
+                allowSyncNativeBuild = true
+            )
+        } finally {
+            entry.node.endRecording()
+        }
+        entry.key = key
+        entry.content = sheet.content
+        entry.usedFallbackStrokes = sheetRecordedFallback
+        entry.recordedWarmVersion = cacheWarmVersion
+        entry.recordedImageGen = imageLoadedGeneration
+        return entry
+    }
+
     private fun drawAdjacentPageSheet(canvas: Canvas, sheet: PagePreviewData, bounds: RectF) {
         val w = sheet.widthPt
         val h = sheet.heightPt
         canvas.save()
         canvas.translate(bounds.left, bounds.top)
         canvas.scale(bounds.width() / w, bounds.height() / h)
-        canvas.drawRoundRect(RectF(6f, 10f, w + 10f, h + 14f), 12f, 12f, pageShadowPaint)
         canvas.clipRect(0f, 0f, w, h)
-        val pdf = sheet.pdfBitmap
-        if (pdf != null && !pdf.isRecycled) {
-            canvas.drawBitmap(pdf, null, RectF(0f, 0f, w, h), pdfBitmapPaint)
-        } else {
-            PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
-        }
+        val pdf = sheet.pdfBitmap?.takeIf { !it.isRecycled }
+        val raster = if (pdf == null) sheet.rasterBitmap?.takeIf { !it.isRecycled } else null
         val isDark = pdf == null && PaperColorPalette.isDarkPaper(sheet.paperColorHex)
         val sheetScale = (bounds.width() / w).coerceAtLeast(0.1f)
-        adjacentScaleMatrix.setScale(sheetScale, sheetScale)
-        val visLeft = ((0f - bounds.left) / sheetScale).coerceAtLeast(0f)
-        val visTop = ((0f - bounds.top) / sheetScale).coerceAtLeast(0f)
-        val visRight = ((width - bounds.left) / sheetScale).coerceAtMost(w)
-        val visBottom = ((height - bounds.top) / sheetScale).coerceAtMost(h)
-        sheetVisibleRect.set(visLeft, visTop, visRight, visBottom)
-        StrokeCanvasRenderer.renderPageContent(
-            canvas = canvas,
-            content = sheet.content,
-            imageDir = imageDir,
-            isDarkPaper = isDark,
-            strokeToScreenMatrix = adjacentScaleMatrix,
-            viewportBounds = sheetVisibleRect
-        )
+
+        if (raster != null) {
+            sheetRasterRect.set(0f, 0f, w, h)
+            canvas.drawBitmap(raster, null, sheetRasterRect, pageRasterPaint)
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated) {
+            val pooled = getOrRecordPooledPageNode(sheet, isDark, sheetScale)
+            canvas.drawRenderNode(pooled.node)
+        } else {
+            if (pdf != null) {
+                canvas.drawColor(Color.WHITE)
+                sheetPdfRect.set(0f, 0f, w, h)
+                canvas.drawBitmap(pdf, null, sheetPdfRect, pdfBitmapPaint)
+            } else {
+                PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
+            }
+            adjacentScaleMatrix.setScale(sheetScale, sheetScale)
+            val visLeft = ((0f - bounds.left) / sheetScale).coerceAtLeast(0f)
+            val visTop = ((0f - bounds.top) / sheetScale).coerceAtLeast(0f)
+            val visRight = ((width - bounds.left) / sheetScale).coerceAtMost(w)
+            val visBottom = ((height - bounds.top) / sheetScale).coerceAtMost(h)
+            sheetVisibleRect.set(visLeft, visTop, visRight, visBottom)
+            StrokeCanvasRenderer.renderPageContent(
+                canvas = canvas,
+                content = sheet.content,
+                imageDir = imageDir,
+                isDarkPaper = isDark,
+                strokeToScreenMatrix = adjacentScaleMatrix,
+                viewportBounds = sheetVisibleRect,
+                allowSyncNativeBuild = false
+            )
+        }
         canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
         canvas.restore()
     }
@@ -2120,6 +2363,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             pendingEraseSnapshot = null
         }
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        flushPendingFocusSync()
         show(press)
     }
 
@@ -2521,6 +2765,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     val now = SystemClock.uptimeMillis()
                     if (now - lastAutoAddPageMs > 600L) {
                         lastAutoAddPageMs = now
+                        flushPendingFocusSync()
                         onPullAddPage?.invoke(paperTemplate, paperColorHex)
                     }
                     invalidate()
@@ -2528,6 +2773,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
 
                 if (!fingerMovedSignificantly) {
+                    flushPendingFocusSync()
                     if (pdfTextOverlay?.isSelection == true) {
                         onPdfSelectionDismiss?.invoke()
                         invalidate()
@@ -2575,6 +2821,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         Int.MIN_VALUE, Int.MAX_VALUE, Int.MIN_VALUE, Int.MAX_VALUE
                     )
                     postInvalidateOnAnimation()
+                } else {
+                    flushPendingFocusSync()
+                    invalidate()
                 }
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -2583,6 +2832,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 isFingerSwipingPage = false
                 endOverscrollPx = 0f
                 pullAddArmedHapticFired = false
+                flushPendingFocusSync()
                 invalidate()
             }
         }
@@ -4036,6 +4286,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        flushPendingFocusSync()
         cancelPagePress()
         resetPdfTextGestureState()
         StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
@@ -4055,6 +4306,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             backgroundLayerNode?.discardDisplayList()
             shapesLayerNode?.discardDisplayList()
             textLayerNode?.discardDisplayList()
+            pageSheetNodes.clear()
             highlighterChunkNodes.forEach { it.node.discardDisplayList() }
             highlighterChunkNodes.clear()
             partitionedStrokes = null
@@ -4090,6 +4342,7 @@ class HandwritingCanvasContainer(
     }
 
     init {
+        canvasView.setMaxCachedPageNodes(if (enableFrontBuffer) 5 else 4)
         addView(
             canvasView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -4130,6 +4383,11 @@ fun HandwritingCanvas(
     selectedImageId: String? = null,
     resetZoomTrigger: Int = 0,
     currentPageIndex: Int = 0,
+    pageJumpToken: Int = 0,
+    cacheWarmVersion: Long = 0L,
+    memoryTrimGeneration: Int = 0,
+    onScrollPageHint: ((Int) -> Unit)? = null,
+    registerCacheInvalidator: ((() -> Unit) -> (() -> Unit))? = null,
     onContentMutated: (previous: PageContent, updated: PageContent) -> Unit,
     onStrokesCommittedToPage: (pageIndex: Int, pageId: String?, strokes: List<InkStroke>) -> Unit = { _, _, _ -> },
     onSelectionChanged: (SelectionSet) -> Unit,
@@ -4161,19 +4419,31 @@ fun HandwritingCanvas(
     onPdfSelectionAnchorChanged: ((RectF?) -> Unit)? = null,
     onPageHold: ((PagePress) -> Unit)? = null,
 ) {
+    val containerRef = androidx.compose.runtime.remember { arrayOfNulls<HandwritingCanvasContainer>(1) }
+    androidx.compose.runtime.DisposableEffect(registerCacheInvalidator) {
+        val unregister = registerCacheInvalidator?.invoke {
+            containerRef[0]?.canvasView?.onBackgroundPageCacheUpdated()
+        }
+        onDispose { unregister?.invoke() }
+    }
     AndroidView(
         modifier = modifier,
         factory = { ctx ->
             HandwritingCanvasContainer(ctx, enableFrontBuffer = enableFrontBuffer).apply {
                 canvasView.tag = resetZoomTrigger
+                containerRef[0] = this
             }
         },
         update = { container ->
+            containerRef[0] = container
             val view = container.canvasView
             view.onFocusPage = onFocusPage
+            view.onScrollPageHint = onScrollPageHint
             view.onContentMutated = onContentMutated
             view.onStrokesCommittedToPage = onStrokesCommittedToPage
-            view.setPages(currentPageIndex, pageAt, imageDir)
+            view.setPages(currentPageIndex, pageAt, imageDir, pageJumpToken)
+            view.setCacheWarmVersion(cacheWarmVersion)
+            view.onMemoryTrimmed(memoryTrimGeneration)
             view.setToolConfig(toolConfig)
             view.setContent(content, contentVersion)
             view.setSelection(selection)

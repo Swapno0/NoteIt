@@ -1,5 +1,6 @@
 package com.noteit.app.ui.editor
 
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.LruCache
 import androidx.lifecycle.ViewModel
@@ -12,6 +13,7 @@ import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.InkStrokeBridge
 import com.noteit.app.ink.LassoGeometry
+import com.noteit.app.ink.PageRasterKey
 import com.noteit.app.ink.SelectionSet
 import com.noteit.app.ink.StrokeCanvasRenderer
 import com.noteit.app.ink.SyncedBlockMerger
@@ -37,8 +39,10 @@ import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -52,6 +56,8 @@ import java.io.File
 import java.security.MessageDigest
 import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CopyOnWriteArraySet
 
 internal fun computeContentFingerprint(raw: String): String {
     if (raw.isEmpty()) return "0:"
@@ -82,6 +88,7 @@ data class EditorUiState(
     val hasClipboard: Boolean = false,
     val zoomPercent: Int = 100,
     val resetZoomTrigger: Int = 0,
+    val pageJumpToken: Int = 0,
     val isFullscreen: Boolean = false,
     val toolbarDock: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
     val toolbarConfig: ToolbarConfig = ToolbarConfig(),
@@ -117,39 +124,50 @@ class EditorViewModel(
 ) : ViewModel() {
 
     companion object {
-        private const val MAX_CACHED_PAGES = 16
         private const val MAX_UNDO_PAGES = 8
         private const val UNDO_STACK_LIMIT = 40
-        private const val MAX_SAVED_JSON_ENTRIES = 32
-        private const val PREFETCH_RADIUS = 3
+        private const val MAX_SAVED_JSON_ENTRIES = 256
+        private const val PREFETCH_AHEAD_RADIUS = 5
+        private const val PREFETCH_BEHIND_RADIUS = 2
+        private const val RASTER_PREFETCH_AHEAD = 10
+        private const val RASTER_PREFETCH_BEHIND = 5
+        private const val PRIMARY_RASTER_WIDTH_PX = 1200
+        private const val TAB_PAGE_INDEX_DEBOUNCE_MS = 250L
     }
 
     private val repo = container.noteRepository
     private val prefsRepo = container.preferencesRepository
 
+    private val primaryCacheBudgetBytes = PageContentCacheBudgets.primaryBudgetBytes(container.memoryClassMb)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val decodeDispatcher = Dispatchers.Default.limitedParallelism(2)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val rasterIoDispatcher = Dispatchers.IO.limitedParallelism(2)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val idleWarmupDispatcher = Dispatchers.Default.limitedParallelism(1)
+    private val inFlightRasterLoads = ConcurrentHashMap.newKeySet<String>()
+    private var idleWarmupJob: Job? = null
+    private val cacheUpdatedListeners = CopyOnWriteArraySet<() -> Unit>()
     private val undoManagers = LruCache<String, UndoRedoManager>(MAX_UNDO_PAGES)
     private val dirtyPageIds: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
     private val inFlightDetachedSaves = mutableMapOf<String, Int>()
     private val failedReads = mutableSetOf<String>()
-    private val inFlightDecodes: MutableSet<String> = Collections.synchronizedSet(mutableSetOf())
-    private val pageContentCache = object : LruCache<String, PageContent>(MAX_CACHED_PAGES) {
-        override fun entryRemoved(
-            evicted: Boolean,
-            key: String?,
-            oldValue: PageContent?,
-            newValue: PageContent?
-        ) {
-            if (evicted && key != null && oldValue != null && dirtyPageIds.remove(key)) {
+    private val decodeTracker = PageDecodeJobTracker()
+    private val pageContentCache = WeightedPageContentCache(
+        maxBytes = primaryCacheBudgetBytes,
+        onEvicted = { key, oldValue ->
+            if (dirtyPageIds.remove(key)) {
                 repo.savePageContentDetached(notebookId, key, oldValue)
             }
         }
-    }
+    )
 
     private fun hasInFlightSave(pageId: String): Boolean =
         synchronized(inFlightDetachedSaves) { (inFlightDetachedSaves[pageId] ?: 0) > 0 }
     private var latestSyncedBlocks: Map<String, SyncedBlockPayload> = emptyMap()
     private val lastSavedFingerprintByPage = LruCache<String, String>(MAX_SAVED_JSON_ENTRIES)
     private var saveJob: Job? = null
+    private var tabIndexDebounceJob: Job? = null
     private var versionCounter = 1L
 
     private val _state = MutableStateFlow(
@@ -157,8 +175,35 @@ class EditorViewModel(
     )
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
+    private var lastFocusedPageIndex = _state.value.currentPageIndex
+    private var scrollDirection = ScrollDirection.NONE
+
     private val _cachedPageVersion = MutableStateFlow(0L)
     val cachedPageVersion: StateFlow<Long> = _cachedPageVersion.asStateFlow()
+
+    fun registerCacheInvalidator(listener: () -> Unit): () -> Unit {
+        cacheUpdatedListeners.add(listener)
+        return { cacheUpdatedListeners.remove(listener) }
+    }
+
+    private fun notifyCacheUpdated() {
+        for (listener in cacheUpdatedListeners) {
+            listener()
+        }
+    }
+
+    /**
+     * Lightweight scroll-seam hint from HandwritingCanvasView during active drags/flings:
+     * updates directional prefetch without mutating Compose UI state or triggering recomposition.
+     */
+    fun onScrollPageHint(index: Int) {
+        val pages = _state.value.pages
+        if (pages.isEmpty()) return
+        val safe = index.coerceIn(pages.indices)
+        scrollDirection = PagePrefetchPlanner.computeDirection(lastFocusedPageIndex, safe)
+        lastFocusedPageIndex = safe
+        prefetchNeighbors(pages, safe)
+    }
 
     val penPresets: StateFlow<List<PenPresetEntity>> = repo.observePenPresets()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
@@ -208,28 +253,62 @@ class EditorViewModel(
         }
 
         viewModelScope.launch {
-            // Recover any page whose inline JSON grew past SQLite's ~2 MB CursorWindow limit
-            if (initialState == null) repo.externalizeOversizedPageRows()
+            container.memoryTrimGeneration.collect { gen ->
+                if (gen > 0) {
+                    val activeId = currentPage()?.id
+                    pageContentCache.trimCleanEntries(primaryCacheBudgetBytes / 4) { id ->
+                        id == activeId || id in dirtyPageIds || hasInFlightSave(id)
+                    }
+                }
+            }
+        }
+
+        viewModelScope.launch {
             combine(repo.observePages(notebookId), repo.observeSyncedBlocks()) { pages, syncedMap ->
                 pages to syncedMap
             }.collect { (pages, syncedMap) ->
                 latestSyncedBlocks = syncedMap
                 val curBefore = _state.value
-                // Discard stale cached ink when another pane edits a neighboring page.
+                // Compute fingerprints off the Main thread so Room updates never stall active scrolling.
+                val changedNeighbors = ArrayList<PageEntity>()
                 pages.forEachIndexed { index, page ->
                     val before = curBefore.pages.getOrNull(index)
                     if (before?.id == page.id && before.contentJson != page.contentJson &&
-                        page.id !in dirtyPageIds && !hasInFlightSave(page.id) &&
-                        computeContentFingerprint(page.contentJson) != lastSavedFingerprintByPage.get(page.id)
+                        page.id !in dirtyPageIds && !hasInFlightSave(page.id)
                     ) {
-                        failedReads.remove(page.id)
-                        pageContentCache.remove(page.id)
+                        changedNeighbors.add(page)
                     }
                 }
                 val safeIdxBefore = curBefore.currentPageIndex.coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 val page = pages.getOrNull(safeIdxBefore)
+
+                // Publish the page list immediately on notebook entry so cached L1/L2 page rasters
+                // paint on frame 1-2 (~8-12 ms) instead of waiting behind JSON/binary decoding.
+                if (curBefore.pages.isEmpty() && pages.isNotEmpty()) {
+                    _state.value = curBefore.copy(
+                        pages = pages,
+                        currentPageIndex = safeIdxBefore
+                    )
+                    prefetchRastersFromDisk(pages, safeIdxBefore)
+                }
+
+                val (neighborFingerprints, pageFingerprint) = withContext(Dispatchers.Default) {
+                    val map = if (changedNeighbors.isNotEmpty()) {
+                        changedNeighbors.associate { it.id to computeContentFingerprint(it.contentJson) }
+                    } else emptyMap()
+                    val activeFp = page?.let { map[it.id] ?: computeContentFingerprint(it.contentJson) }
+                    map to activeFp
+                }
+                // Discard stale cached ink when another pane edits a neighboring page.
+                for (changed in changedNeighbors) {
+                    if (changed.id !in dirtyPageIds && !hasInFlightSave(changed.id) &&
+                        neighborFingerprints[changed.id] != lastSavedFingerprintByPage.get(changed.id)
+                    ) {
+                        failedReads.remove(changed.id)
+                        pageContentCache.remove(changed.id)
+                    }
+                }
                 val isNewPage = page?.id != curBefore.pages.getOrNull(curBefore.currentPageIndex)?.id
-                val pageFingerprint = page?.let { computeContentFingerprint(it.contentJson) }
 
                 val needsDecode = page != null &&
                     page.id !in dirtyPageIds && !hasInFlightSave(page.id) &&
@@ -237,9 +316,11 @@ class EditorViewModel(
                 val decodedBase = if (page == null) {
                     PageContent()
                 } else if (needsDecode) {
-                    // Decode large JSON off the Main Thread so opening a rich notebook never freezes or ANRs
-                    val decoded = withContext(Dispatchers.Default) {
-                        PageContentSerializer.decodeOrNull(page.contentJson)
+                    // Check app-wide shared L1 content cache first (0 ms hit on tab switch / re-open),
+                    // otherwise use PageBinaryCache (~15 ms) falling back to canonical JSON.
+                    val sharedHit = container.getSharedPageContent(page.id, page.contentJson)
+                    val decoded = sharedHit ?: withContext(decodeDispatcher) {
+                        PageContentSerializer.decodeFast(page.id, page.contentJson)
                     }
                     if (decoded == null) {
                         val latest = _state.value
@@ -256,6 +337,7 @@ class EditorViewModel(
                     }
                     failedReads.remove(page.id)
                     if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                        container.putSharedPageContent(page.id, page.contentJson, decoded)
                         if (pageFingerprint != null) {
                             lastSavedFingerprintByPage.put(page.id, pageFingerprint)
                         }
@@ -280,15 +362,22 @@ class EditorViewModel(
                     if (mergedDecoded.images.isNotEmpty()) {
                         StrokeCanvasRenderer.preloadImages(imageDir, mergedDecoded.images)
                     }
-                    // Pre-warm native Jetpack Ink stroke meshes off the Main Thread before the first onDraw()
+                    // Pre-warm native Jetpack Ink strokes + raster bitmap off-thread so the Main thread
+                    // never stalls building 900+ strokes on entry or scroll.
                     val isDark = page.pdfPageIndex == null &&
                         PaperColorPalette.isDarkPaper(page.paperColorHex)
-                    if (mergedDecoded.strokes.isNotEmpty()) {
-                        withContext(Dispatchers.Default) {
-                            mergedDecoded.strokes.forEach { stroke ->
-                                InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                    if (page.pdfPageIndex == null && !mergedDecoded.isEmpty) {
+                        val key = rasterKeyFor(page)
+                        if (container.pageRasterCache.getMemoryCached(key) == null) {
+                            withContext(decodeDispatcher) {
+                                container.pageRasterCache.loadFromDisk(key)
+                                    ?: container.pageRasterCache.renderAndCache(key, mergedDecoded, imageDir)
                             }
+                            notifyCacheUpdated()
                         }
+                    }
+                    if (mergedDecoded.strokes.isNotEmpty()) {
+                        scheduleNativeWarm(page.id, mergedDecoded, isDark)
                     }
                 }
 
@@ -304,10 +393,12 @@ class EditorViewModel(
                     cur.contentVersion == curBefore.contentVersion
                 val contentChanged = canApplyToActive && (isNewPage || mergedDecoded != cur.currentContent)
                 val nextVersion = if (contentChanged) ++versionCounter else cur.contentVersion
+                val indexClamped = safeIdx != cur.currentPageIndex
 
                 _state.value = cur.copy(
                     pages = pages,
                     currentPageIndex = safeIdx,
+                    pageJumpToken = if (indexClamped) cur.pageJumpToken + 1 else cur.pageJumpToken,
                     pageRead = if (canApplyToActive && needsDecode) PageRead.READY else cur.pageRead,
                     currentContent = if (contentChanged) mergedDecoded!! else cur.currentContent,
                     contentVersion = nextVersion,
@@ -315,8 +406,9 @@ class EditorViewModel(
                     canRedo = activePage?.let { undoManager(it.id).canRedo } ?: false
                 )
 
-                // Pre-decode neighboring pages off-thread so scrolling never decodes in onDraw()
+                // Pre-decode neighboring pages & rasters off-thread so scrolling stays locked 120 Hz.
                 prefetchNeighbors(pages, safeIdx)
+                scheduleNotebookWarmup(pages)
             }
         }
     }
@@ -329,12 +421,124 @@ class EditorViewModel(
 
     private fun currentPage(): PageEntity? = _state.value.pages.getOrNull(_state.value.currentPageIndex)
 
+    private fun rasterKeyFor(page: PageEntity, contentJsonOverride: String = page.contentJson): PageRasterKey {
+        val template = PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
+        return PageRasterKey.create(
+            pageId = page.id,
+            contentStamp = contentJsonOverride,
+            template = template,
+            paperColorHex = page.paperColorHex,
+            widthPt = page.widthPt,
+            heightPt = page.heightPt,
+            targetWidthPx = PRIMARY_RASTER_WIDTH_PX,
+            syncedBlocksHash = latestSyncedBlocks.hashCode()
+        )
+    }
+
+    /**
+     * Non-blocking O(1) L1 raster bitmap lookup safe inside `onDraw()`.
+     * Never returns a stale raster when the page has local uncommitted edits.
+     */
+    fun pageRasterOrSchedule(page: PageEntity): Bitmap? {
+        if (page.pdfPageIndex != null) return null
+        if (page.id in dirtyPageIds || hasInFlightSave(page.id)) return null
+        if (page.contentJson.isEmpty() || page.contentJson == "{}") return null
+        val key = rasterKeyFor(page)
+        container.pageRasterCache.getMemoryCached(key)?.let { return it }
+        scheduleRasterDiskLoad(page, key)
+        return null
+    }
+
+    private fun scheduleRasterDiskLoad(page: PageEntity, key: PageRasterKey) {
+        if (!inFlightRasterLoads.add(key.memoryKey)) return
+        viewModelScope.launch(rasterIoDispatcher) {
+            try {
+                val loaded = container.pageRasterCache.loadFromDisk(key)
+                if (loaded != null) {
+                    notifyCacheUpdated()
+                } else {
+                    // Not rasterized on disk yet — trigger binary/JSON decode + off-thread rasterize.
+                    withContext(Dispatchers.Main) {
+                        schedulePageDecode(page)
+                    }
+                }
+            } finally {
+                inFlightRasterLoads.remove(key.memoryKey)
+            }
+        }
+    }
+
+    private fun prefetchRastersFromDisk(pages: List<PageEntity>, centerIndex: Int) {
+        if (pages.isEmpty()) return
+        val window = PagePrefetchPlanner.planDecodeWindow(
+            totalPages = pages.size,
+            activeIndex = centerIndex,
+            direction = scrollDirection,
+            aheadRadius = RASTER_PREFETCH_AHEAD,
+            behindRadius = RASTER_PREFETCH_BEHIND
+        )
+        for (idx in window) {
+            val p = pages.getOrNull(idx) ?: continue
+            if (p.pdfPageIndex != null || p.id in dirtyPageIds || hasInFlightSave(p.id)) continue
+            if (p.contentJson.isEmpty() || p.contentJson == "{}") continue
+            val key = rasterKeyFor(p)
+            if (container.pageRasterCache.getMemoryCached(key) == null) {
+                scheduleRasterDiskLoad(p, key)
+            }
+        }
+    }
+
+    private fun schedulePostSaveRasterRefresh(pageId: String, storedJson: String, content: PageContent) {
+        val page = _state.value.pages.firstOrNull { it.id == pageId } ?: return
+        if (page.pdfPageIndex != null || content.isEmpty) return
+        val key = rasterKeyFor(page, contentJsonOverride = storedJson)
+        val merged = SyncedBlockMerger.mergeIntoPage(content, latestSyncedBlocks)
+        viewModelScope.launch(decodeDispatcher) {
+            container.pageRasterCache.renderAndCache(key, merged, imageDir, persistToDisk = true)
+            notifyCacheUpdated()
+        }
+    }
+
+    private fun scheduleNotebookWarmup(pages: List<PageEntity>) {
+        if (pages.isEmpty() || idleWarmupJob?.isActive == true) return
+        val snapshot = pages.toList()
+        idleWarmupJob = viewModelScope.launch(idleWarmupDispatcher) {
+            delay(650L)
+            for (p in snapshot) {
+                ensureActive()
+                if (p.pdfPageIndex != null || p.contentJson.isEmpty() || p.contentJson == "{}") continue
+                if (p.id in dirtyPageIds || hasInFlightSave(p.id)) continue
+                val key = rasterKeyFor(p)
+                if (container.pageRasterCache.hasDiskCache(key)) continue
+                val decoded = container.getSharedPageContent(p.id, p.contentJson)
+                    ?: PageContentSerializer.decodeFast(p.id, p.contentJson)
+                    ?: continue
+                ensureActive()
+                if (!decoded.isEmpty) {
+                    val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+                    container.pageRasterCache.renderAndCache(
+                        key = key,
+                        content = merged,
+                        imageDir = imageDir,
+                        persistToDisk = true,
+                        storeInMemory = false
+                    )
+                }
+            }
+        }
+    }
+
     /**
      * Non-blocking page content accessor safe to call from `onDraw()`:
      * returns cached content immediately, or schedules background decode and returns empty placeholder.
      */
     fun pageContentOrSchedule(page: PageEntity): PageContent {
         val cached = pageContentCache.get(page.id)
+            ?: container.getSharedPageContent(page.id, page.contentJson)?.also {
+                if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                    pageContentCache.put(page.id, it)
+                }
+            }
         if (cached != null) {
             return SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
         }
@@ -347,6 +551,24 @@ class EditorViewModel(
         return PageContent()
     }
 
+    private fun scheduleNativeWarm(pageId: String, content: PageContent, isDark: Boolean) {
+        if (content.strokes.isEmpty()) return
+        val warmJob = viewModelScope.launch(decodeDispatcher) {
+            var warmedAny = false
+            for (stroke in content.strokes) {
+                ensureActive()
+                if (InkStrokeBridge.getCachedNativeStroke(stroke, isDark) == null) {
+                    InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                    warmedAny = true
+                }
+            }
+            if (warmedAny) {
+                notifyCacheUpdated()
+            }
+        }
+        decodeTracker.registerWarm(pageId, warmJob)
+    }
+
     private fun schedulePageDecode(page: PageEntity) {
         if (page.id in failedReads) return
         if (pageContentCache.get(page.id) != null) return
@@ -354,69 +576,113 @@ class EditorViewModel(
             pageContentCache.put(page.id, PageContent())
             return
         }
-        if (!inFlightDecodes.add(page.id)) return
+        if (decodeTracker.isDecoding(page.id)) return
         val isDark = page.pdfPageIndex == null &&
             PaperColorPalette.isDarkPaper(page.paperColorHex)
-        viewModelScope.launch(Dispatchers.Default) {
-            try {
-                val decoded = PageContentSerializer.decodeOrNull(page.contentJson)
-                val fingerprint = computeContentFingerprint(page.contentJson)
-                val accepted = withContext(Dispatchers.Main) {
-                    val cur = _state.value
-                    if (page.id in dirtyPageIds || hasInFlightSave(page.id) ||
-                        cur.pages.getOrNull(page.pageIndex)?.contentJson != page.contentJson ||
-                        cur.pages.getOrNull(page.pageIndex)?.id != page.id
-                    ) return@withContext false
-                    if (decoded == null) {
-                        failedReads.add(page.id)
-                        if (currentPage()?.id == page.id && cur.pageRead != PageRead.READY) {
-                            _state.value = cur.copy(pageRead = PageRead.FAILED)
-                        }
-                        return@withContext false
-                    }
-                    failedReads.remove(page.id)
-                    pageContentCache.put(page.id, decoded)
-                    lastSavedFingerprintByPage.put(page.id, fingerprint)
-                    true
-                }
-                if (!accepted || decoded == null) return@launch
+        val rasterKey = if (page.pdfPageIndex == null) rasterKeyFor(page) else null
+        val job = viewModelScope.launch(decodeDispatcher) {
+            val decoded = container.getSharedPageContent(page.id, page.contentJson)
+                ?: PageContentSerializer.decodeFast(page.id, page.contentJson)
+            ensureActive()
+            val fingerprint = computeContentFingerprint(page.contentJson)
+            if (decoded != null) {
+                container.putSharedPageContent(page.id, page.contentJson, decoded)
                 if (decoded.images.isNotEmpty()) {
                     StrokeCanvasRenderer.preloadImages(imageDir, decoded.images)
+                }
+                // Render & persist crisp raster bitmap off-thread (simultaneously warms Jetpack Ink
+                // native C++ strokes via offscreenInkRenderer so Main thread never tessellates).
+                if (rasterKey != null && !decoded.isEmpty &&
+                    container.pageRasterCache.getMemoryCached(rasterKey) == null
+                ) {
+                    val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+                    container.pageRasterCache.loadFromDisk(rasterKey)
+                        ?: container.pageRasterCache.renderAndCache(rasterKey, merged, imageDir, persistToDisk = true)
+                    notifyCacheUpdated()
+                } else if (decoded.strokes.isNotEmpty()) {
+                    for (stroke in decoded.strokes) {
+                        ensureActive()
+                        if (InkStrokeBridge.getCachedNativeStroke(stroke, isDark) == null) {
+                            InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+                        }
+                    }
                 }
                 if (page.strokeCount != decoded.strokes.size) {
                     runCatching { repo.updatePageStrokeCount(page.id, decoded.strokes.size) }
                 }
-                if (decoded.strokes.isNotEmpty()) {
-                    decoded.strokes.forEach { stroke ->
-                        InkStrokeBridge.getOrCreateNativeStroke(stroke, isDark)
+            }
+            ensureActive()
+            withContext(Dispatchers.Main) {
+                val cur = _state.value
+                if (page.id in dirtyPageIds || hasInFlightSave(page.id) ||
+                    cur.pages.getOrNull(page.pageIndex)?.contentJson != page.contentJson ||
+                    cur.pages.getOrNull(page.pageIndex)?.id != page.id
+                ) return@withContext
+                if (decoded == null) {
+                    failedReads.add(page.id)
+                    if (currentPage()?.id == page.id && cur.pageRead != PageRead.READY) {
+                        _state.value = cur.copy(pageRead = PageRead.FAILED)
+                    }
+                    return@withContext
+                }
+                failedReads.remove(page.id)
+                pageContentCache.put(page.id, decoded)
+                lastSavedFingerprintByPage.put(page.id, fingerprint)
+                notifyCacheUpdated()
+                val activePage = cur.pages.getOrNull(cur.currentPageIndex)
+                if (activePage?.id == page.id && pageContentCache.get(page.id) === decoded) {
+                    val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
+                    if (merged != cur.currentContent || cur.pageRead != PageRead.READY) {
+                        _state.value = cur.copy(
+                            pageRead = PageRead.READY,
+                            currentContent = merged,
+                            contentVersion = ++versionCounter
+                        )
                     }
                 }
-                withContext(Dispatchers.Main) {
-                    _cachedPageVersion.value = _cachedPageVersion.value + 1L
-                    val cur = _state.value
-                    val activePage = cur.pages.getOrNull(cur.currentPageIndex)
-                    if (activePage?.id == page.id && pageContentCache.get(page.id) === decoded &&
-                        page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
-                        val merged = SyncedBlockMerger.mergeIntoPage(decoded, latestSyncedBlocks)
-                        if (merged != cur.currentContent || cur.pageRead != PageRead.READY) {
-                            _state.value = cur.copy(
-                                pageRead = PageRead.READY,
-                                currentContent = merged,
-                                contentVersion = ++versionCounter
-                            )
-                        }
-                    }
-                }
-            } finally {
-                inFlightDecodes.remove(page.id)
             }
         }
+        decodeTracker.registerDecode(page.id, job)
     }
 
     private fun prefetchNeighbors(pages: List<PageEntity>, centerIndex: Int) {
-        for (dist in 1..PREFETCH_RADIUS) {
-            pages.getOrNull(centerIndex - dist)?.let(::schedulePageDecode)
-            pages.getOrNull(centerIndex + dist)?.let(::schedulePageDecode)
+        if (pages.isEmpty()) return
+        // Stage 1: Load disk PNG rasters across a wide directional window (~10 ms each on IO).
+        prefetchRastersFromDisk(pages, centerIndex)
+        // Stage 2: Decode vector content & warm native strokes for nearby pages.
+        val window = PagePrefetchPlanner.planDecodeWindow(
+            totalPages = pages.size,
+            activeIndex = centerIndex,
+            direction = scrollDirection,
+            aheadRadius = PREFETCH_AHEAD_RADIUS,
+            behindRadius = PREFETCH_BEHIND_RADIUS
+        )
+        val keepIds = HashSet<String>(window.size)
+        for (idx in window) {
+            pages.getOrNull(idx)?.let { keepIds.add(it.id) }
+        }
+        decodeTracker.cancelOutsideWindow(keepIds)
+        for (idx in window) {
+            pages.getOrNull(idx)?.let { page ->
+                val cached = pageContentCache.get(page.id)
+                    ?: container.getSharedPageContent(page.id, page.contentJson)?.also {
+                        if (page.id !in dirtyPageIds && !hasInFlightSave(page.id)) {
+                            pageContentCache.put(page.id, it)
+                        }
+                    }
+                if (cached == null) {
+                    schedulePageDecode(page)
+                } else if (cached.strokes.isNotEmpty() && !decodeTracker.isWarming(page.id)) {
+                    val isDark = page.pdfPageIndex == null &&
+                        PaperColorPalette.isDarkPaper(page.paperColorHex)
+                    val firstCold = cached.strokes.firstOrNull {
+                        InkStrokeBridge.getCachedNativeStroke(it, isDark) == null
+                    }
+                    if (firstCold != null) {
+                        scheduleNativeWarm(page.id, cached, isDark)
+                    }
+                }
+            }
         }
     }
 
@@ -431,7 +697,7 @@ class EditorViewModel(
     private suspend fun loadForEdit(page: PageEntity): PageContent? {
         val cached = pageContentCache.get(page.id)
         if (cached != null) return SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
-        val decoded = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(page.contentJson) }
+        val decoded = withContext(decodeDispatcher) { PageContentSerializer.decodeFast(page.id, page.contentJson) }
         if (decoded == null) {
             _state.value = _state.value.copy(statusMessage = "Could not read page ${page.pageIndex + 1}. Edit cancelled.")
             return null
@@ -450,14 +716,24 @@ class EditorViewModel(
         val pages = _state.value.pages
         if (pages.isEmpty()) return
         val target = index.coerceIn(pages.indices)
-        focusPage(target, pageContentOrSchedule(pages[target]))
+        focusPage(target, pageContentOrSchedule(pages[target]), isProgrammaticJump = true)
         resetZoom()
     }
 
     // Scrolling changes the editing target without moving the viewport.
     fun focusPage(index: Int, content: PageContent) {
+        focusPage(index, content, isProgrammaticJump = false)
+    }
+
+    private fun focusPage(index: Int, content: PageContent, isProgrammaticJump: Boolean) {
         val pages = _state.value.pages
         val page = pages.getOrNull(index) ?: return
+        scrollDirection = if (isProgrammaticJump) {
+            ScrollDirection.NONE
+        } else {
+            PagePrefetchPlanner.computeDirection(lastFocusedPageIndex, index)
+        }
+        lastFocusedPageIndex = index
         flushSaveImmediately()
         val um = undoManager(page.id)
         val effectiveContent = pageContentCache.get(page.id)?.let {
@@ -470,8 +746,10 @@ class EditorViewModel(
         } else {
             content
         }
-        _state.value = _state.value.copy(
+        val cur = _state.value
+        _state.value = cur.copy(
             currentPageIndex = index,
+            pageJumpToken = if (isProgrammaticJump) cur.pageJumpToken + 1 else cur.pageJumpToken,
             currentContent = effectiveContent,
             pageRead = when {
                 pageContentCache.get(page.id) != null || page.contentJson.isBlank() || page.contentJson == "{}" -> PageRead.READY
@@ -485,7 +763,15 @@ class EditorViewModel(
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
-        container.tabsManager.updatePageIndex(notebookId, index)
+        tabIndexDebounceJob?.cancel()
+        if (isProgrammaticJump) {
+            container.tabsManager.updatePageIndex(notebookId, index)
+        } else {
+            tabIndexDebounceJob = viewModelScope.launch {
+                delay(TAB_PAGE_INDEX_DEBOUNCE_MS)
+                container.tabsManager.updatePageIndex(notebookId, index)
+            }
+        }
         prefetchNeighbors(pages, index)
     }
 
@@ -493,7 +779,7 @@ class EditorViewModel(
         // Room may publish the new list before or after the insert call returns.
         val updated = state.first { value -> value.pages.any { it.id == page.id } }
         pageContentCache.put(page.id, content)
-        focusPage(updated.pages.indexOfFirst { it.id == page.id }, content)
+        focusPage(updated.pages.indexOfFirst { it.id == page.id }, content, isProgrammaticJump = true)
         resetZoom()
     }
 
@@ -570,6 +856,8 @@ class EditorViewModel(
             } else {
                 container.driveSyncManager.markEditedInEditor()
                 pageContentCache.remove(pageId)
+                container.removeSharedPageContent(pageId)
+                container.pageRasterCache.deletePage(pageId)
                 undoManagers.remove(pageId)
             }
         }
@@ -580,7 +868,11 @@ class EditorViewModel(
             repo.reorderPage(notebookId, fromIndex, toIndex)
             container.driveSyncManager.markEditedInEditor()
             if (_state.value.currentPageIndex == fromIndex) {
-                _state.value = _state.value.copy(currentPageIndex = toIndex)
+                val cur = _state.value
+                _state.value = cur.copy(
+                    currentPageIndex = toIndex,
+                    pageJumpToken = cur.pageJumpToken + 1
+                )
             }
         }
     }
@@ -1297,8 +1589,10 @@ class EditorViewModel(
 
             val targetUm = undoManager(targetPage.id)
             container.tabsManager.updatePageIndex(notebookId, targetIndex)
-            _state.value = _state.value.copy(
+            val curState = _state.value
+            _state.value = curState.copy(
                 currentPageIndex = targetIndex,
+                pageJumpToken = curState.pageJumpToken + 1,
                 pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
@@ -1362,8 +1656,10 @@ class EditorViewModel(
             container.tabsManager.updatePageIndex(notebookId, targetIndex)
 
             val targetUm = undoManager(targetPage.id)
-            _state.value = _state.value.copy(
+            val curState = _state.value
+            _state.value = curState.copy(
                 currentPageIndex = targetIndex,
+                pageJumpToken = curState.pageJumpToken + 1,
                 pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
@@ -1427,8 +1723,10 @@ class EditorViewModel(
             container.tabsManager.updatePageIndex(notebookId, targetIndex)
 
             val targetUm = undoManager(targetPage.id)
-            _state.value = _state.value.copy(
+            val curState = _state.value
+            _state.value = curState.copy(
                 currentPageIndex = targetIndex,
+                pageJumpToken = curState.pageJumpToken + 1,
                 pageRead = PageRead.READY,
                 currentContent = targetAfter,
                 contentVersion = ++versionCounter,
@@ -1692,9 +1990,11 @@ class EditorViewModel(
                 val latest = pageContentCache.get(id) ?: if (id == pageId) content else continue
                 val stored = repo.savePageContent(notebookId, id, latest)
                 lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored))
+                container.putSharedPageContent(id, stored, latest)
                 if (pageContentCache.get(id) === latest) {
                     dirtyPageIds.remove(id)
                 }
+                schedulePostSaveRasterRefresh(id, stored, latest)
             }
         }
     }
@@ -1710,6 +2010,8 @@ class EditorViewModel(
             val content = pageContentCache.get(pageId) ?: continue
             val stored = repo.savePageContent(notebookId, pageId, content)
             lastSavedFingerprintByPage.put(pageId, computeContentFingerprint(stored))
+            container.putSharedPageContent(pageId, stored, content)
+            schedulePostSaveRasterRefresh(pageId, stored, content)
         }
     }
 
@@ -1731,7 +2033,11 @@ class EditorViewModel(
                 notebookId = notebookId,
                 pageId = id,
                 content = content,
-                onStored = { stored -> lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored)) },
+                onStored = { stored ->
+                    lastSavedFingerprintByPage.put(id, computeContentFingerprint(stored))
+                    container.putSharedPageContent(id, stored, content)
+                    schedulePostSaveRasterRefresh(id, stored, content)
+                },
                 onComplete = {
                     synchronized(inFlightDetachedSaves) {
                         val next = (inFlightDetachedSaves[id] ?: 1) - 1
@@ -1759,11 +2065,17 @@ class EditorViewModel(
 
     fun prepareTabSwitch() {
         switchingTabs = true
+        tabIndexDebounceJob?.cancel()
+        container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         flushSaveImmediately()
     }
 
     override fun onCleared() {
         saveJob?.cancel()
+        tabIndexDebounceJob?.cancel()
+        idleWarmupJob?.cancel()
+        decodeTracker.cancelAll()
+        container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         if (switchingTabs) {
             // Shared PDF cache stays bounded and the workspace is still actively editing.
             // In particular, don't schedule a Drive sync between tabs.

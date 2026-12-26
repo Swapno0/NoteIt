@@ -94,9 +94,18 @@ object StrokeCanvasRenderer {
     }
     private val imageScratchRect = RectF()
 
-    // Single reused CanvasStrokeRenderer across all frames (never recreated per frame).
+    // Single reused CanvasStrokeRenderer across all frames on Main thread, plus a dedicated
+    // synchronized instance for off-thread page rasterization (identical Jetpack Ink geometry).
     private val sharedTextureStore = TextureBitmapStore { null }
     private val inkStrokeRenderer: CanvasStrokeRenderer? by lazy {
+        if (!InkRuntime.isAvailable) {
+            null
+        } else {
+            runCatching { CanvasStrokeRenderer.create(sharedTextureStore) }.getOrNull()
+        }
+    }
+    private val offscreenInkRendererLock = Any()
+    private val offscreenInkRenderer: CanvasStrokeRenderer? by lazy {
         if (!InkRuntime.isAvailable) {
             null
         } else {
@@ -243,7 +252,9 @@ object StrokeCanvasRenderer {
         isDarkPaper: Boolean,
         strokeToScreenMatrix: Matrix = identityMatrix,
         viewportBounds: RectF? = null,
-        useInkRenderer: Boolean = true
+        useInkRenderer: Boolean = true,
+        allowSyncNativeBuild: Boolean = true,
+        onNativeCacheMiss: (() -> Unit)? = null
     ) {
         // Draw images first (behind blocks, ink & annotations)
         if (imageDir != null) {
@@ -260,7 +271,16 @@ object StrokeCanvasRenderer {
         // Draw highlighters beneath regular ink so black ink stays crisp over yellow highlighter
         content.strokes.forEach { stroke ->
             if (stroke.toolType == ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds, useInkRenderer)
+                drawStroke(
+                    canvas,
+                    stroke,
+                    isDarkPaper,
+                    strokeToScreenMatrix,
+                    viewportBounds,
+                    useInkRenderer,
+                    allowSyncNativeBuild,
+                    onNativeCacheMiss
+                )
             }
         }
 
@@ -272,7 +292,16 @@ object StrokeCanvasRenderer {
         // Draw ink strokes (Fountain, Ballpoint, Brush, Pencil)
         content.strokes.forEach { stroke ->
             if (stroke.toolType != ToolType.HIGHLIGHTER) {
-                drawStroke(canvas, stroke, isDarkPaper, strokeToScreenMatrix, viewportBounds, useInkRenderer)
+                drawStroke(
+                    canvas,
+                    stroke,
+                    isDarkPaper,
+                    strokeToScreenMatrix,
+                    viewportBounds,
+                    useInkRenderer,
+                    allowSyncNativeBuild,
+                    onNativeCacheMiss
+                )
             }
         }
 
@@ -456,25 +485,51 @@ object StrokeCanvasRenderer {
         isDarkPaper: Boolean,
         strokeToScreenMatrix: Matrix = identityMatrix,
         viewportBounds: RectF? = null,
-        useInkRenderer: Boolean = true
+        useInkRenderer: Boolean = true,
+        allowSyncNativeBuild: Boolean = true,
+        onNativeCacheMiss: (() -> Unit)? = null
     ) {
         if (stroke.points.isEmpty() && stroke.inkInputBatchBase64.isNullOrBlank()) return
 
         val isMainThread = Looper.myLooper() == Looper.getMainLooper()
-        val renderer = if (useInkRenderer && isMainThread) inkStrokeRenderer else null
+        val renderer = if (useInkRenderer) {
+            if (isMainThread) inkStrokeRenderer else offscreenInkRenderer
+        } else {
+            null
+        }
         if (renderer != null) {
-            val cached = InkStrokeBridge.getOrCreateNativeStroke(stroke, isDarkPaper)
+            val cached = if (allowSyncNativeBuild) {
+                InkStrokeBridge.getOrCreateNativeStroke(stroke, isDarkPaper)
+            } else {
+                InkStrokeBridge.getCachedNativeStroke(stroke, isDarkPaper).also {
+                    if (it == null) onNativeCacheMiss?.invoke()
+                }
+            }
             if (cached != null) {
                 if (viewportBounds != null && !RectF.intersects(viewportBounds, cached.bounds)) {
                     return
                 }
-                canvas.save()
-                try {
-                    renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
-                } finally {
-                    canvas.restore()
+                if (isMainThread) {
+                    canvas.save()
+                    try {
+                        renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                    } finally {
+                        canvas.restore()
+                    }
+                    return
+                } else {
+                    val drawn = synchronized(offscreenInkRendererLock) {
+                        runCatching {
+                            canvas.save()
+                            try {
+                                renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                            } finally {
+                                canvas.restore()
+                            }
+                        }.isSuccess
+                    }
+                    if (drawn) return
                 }
-                return
             }
         }
 

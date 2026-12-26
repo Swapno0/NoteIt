@@ -28,9 +28,7 @@ import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -90,7 +88,6 @@ fun SettingsScreen(
     val message by viewModel.message.collectAsState()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
-    var showSetupGuide by remember { mutableStateOf(false) }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
 
     LaunchedEffect(updateState) {
@@ -190,9 +187,6 @@ fun SettingsScreen(
                         Button(onClick = { signInLauncher.launch(viewModel.getSignInIntent()) }) {
                             Text("Connect Google Drive")
                         }
-                    }
-                    IconButton(onClick = { showSetupGuide = true }) {
-                        Icon(Icons.Default.Info, contentDescription = "OAuth Setup Guide")
                     }
                 }
 
@@ -501,26 +495,6 @@ fun SettingsScreen(
                 }
             }
         }
-    }
-
-    if (showSetupGuide) {
-        AlertDialog(
-            onDismissRequest = { showSetupGuide = false },
-            title = { Text("Google Drive Setup") },
-            text = {
-                Text(
-                    "To connect your personal Google Drive account:\n\n" +
-                        "1. Open Google Cloud Console and create a project.\n" +
-                        "2. Enable the Google Drive API.\n" +
-                        "3. Configure the OAuth consent screen with scope:\n   .../auth/drive.file\n" +
-                        "4. Create an Android OAuth 2.0 Client ID using:\n   Package: com.noteit.app\n   SHA-1: from your debug/release keystore\n\n" +
-                        "Full commands are in GOOGLE_DRIVE_SETUP.md in the project root."
-                )
-            },
-            confirmButton = {
-                TextButton(onClick = { showSetupGuide = false }) { Text("Got it") }
-            }
-        )
     }
 
     if (showCustomizeToolbar) {

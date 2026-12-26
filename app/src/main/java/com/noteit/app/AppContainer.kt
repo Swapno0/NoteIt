@@ -6,7 +6,11 @@ import com.noteit.app.data.preferences.UserPreferencesRepository
 import com.noteit.app.data.repository.DeviceCalendarRepository
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.data.repository.PlannerRepository
+import com.noteit.app.ink.PageRasterCache
+import com.noteit.app.ink.PageRasterCacheBudgets
 import com.noteit.app.model.AppClipboardItem
+import com.noteit.app.model.PageBinaryCache
+import com.noteit.app.model.PageContent
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.pdf.PdfImportManager
 import com.noteit.app.pdf.PdfPageCache
@@ -14,12 +18,17 @@ import com.noteit.app.sync.DriveSyncManager
 import com.noteit.app.sync.GoogleDriveApiClient
 import com.noteit.app.sync.GoogleDriveAuthManager
 import com.noteit.app.ui.editor.EditorTabsManager
+import com.noteit.app.ui.editor.PageContentCacheBudgets
+import com.noteit.app.ui.editor.WeightedPageContentCache
 import com.noteit.app.update.AppUpdateManager
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.time.LocalDate
+import java.util.concurrent.ConcurrentHashMap
 
 class AppContainer(context: Context) {
     private val appContext = context.applicationContext
+
+    @Volatile var memoryClassMb: Int = 256
 
     val clipboard: MutableStateFlow<AppClipboardItem?> = MutableStateFlow(null)
     val todayEpochDay: MutableStateFlow<Long> = MutableStateFlow(LocalDate.now().toEpochDay())
@@ -47,6 +56,29 @@ class AppContainer(context: Context) {
     val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore) }
     val pdfTextService by lazy { com.noteit.app.pdf.PdfTextService(appContext, noteRepository::pdfFile) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
+    val pageRasterCache: PageRasterCache by lazy {
+        PageRasterCache(appContext.cacheDir, PageRasterCacheBudgets.memoryBudgetBytes(memoryClassMb))
+    }
+    val sharedPageContentCache: WeightedPageContentCache by lazy {
+        WeightedPageContentCache(maxBytes = PageContentCacheBudgets.sharedBudgetBytes(memoryClassMb))
+    }
+    private val sharedPageContentStamps = ConcurrentHashMap<String, String>()
+
+    fun getSharedPageContent(pageId: String, rawContentJson: String): PageContent? {
+        val expectedStamp = PageBinaryCache.computeContentStamp(rawContentJson)
+        if (sharedPageContentStamps[pageId] != expectedStamp) return null
+        return sharedPageContentCache.get(pageId)
+    }
+
+    fun putSharedPageContent(pageId: String, rawContentJson: String, content: PageContent) {
+        sharedPageContentStamps[pageId] = PageBinaryCache.computeContentStamp(rawContentJson)
+        sharedPageContentCache.put(pageId, content)
+    }
+
+    fun removeSharedPageContent(pageId: String) {
+        sharedPageContentStamps.remove(pageId)
+        sharedPageContentCache.remove(pageId)
+    }
     val pdfImportManager: PdfImportManager by lazy {
         PdfImportManager(appContext, database, noteRepository, pdfPageCache, preferencesRepository)
     }

@@ -14,10 +14,13 @@ import com.noteit.app.model.PlannerEngine
 import com.noteit.app.model.PropertyOption
 import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RecurrenceSpec
+import com.noteit.app.model.RecurringDeleteScope
 import com.noteit.app.model.RowModel
 import com.noteit.app.model.StatusGroup
 import com.noteit.app.model.TimelineEventItem
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.LocalDate
@@ -243,5 +246,89 @@ class PlannerEngineTest {
         val multi = PlannerEngine.convertAllDayUtcRangeToEpochDays(dec22Utc, dec25Utc)
         assertEquals(LocalDate.of(2026, 12, 22).toEpochDay(), multi.first)
         assertEquals(LocalDate.of(2026, 12, 24).toEpochDay(), multi.second)
+    }
+
+    @Test
+    fun recurrenceDailyAndWeekly_boundToSixMonthsByDefault() {
+        val start = LocalDate.of(2026, 12, 25).toEpochDay()
+        val sixMonthsLater = LocalDate.of(2027, 6, 25).toEpochDay()
+        val farEnd = LocalDate.of(2027, 9, 1).toEpochDay()
+
+        val weeklySpec = RecurrenceSpec.forNewEvent(RecurrenceRule.WEEKLY, start)
+        assertEquals(sixMonthsLater, weeklySpec.untilEpochDay)
+        val weeklyOcc = PlannerEngine.expandRecurrenceInWindow(start, start, weeklySpec, start, farEnd)
+        assertEquals(start, weeklyOcc.first().first)
+        assertEquals(sixMonthsLater, weeklyOcc.last().first)
+        assertEquals(27, weeklyOcc.size)
+
+        val dailySpec = RecurrenceSpec.forNewEvent(RecurrenceRule.DAILY, start)
+        assertEquals(sixMonthsLater, dailySpec.untilEpochDay)
+        val dailyOcc = PlannerEngine.expandRecurrenceInWindow(start, start, dailySpec, start, farEnd)
+        assertEquals(start, dailyOcc.first().first)
+        assertEquals(sixMonthsLater, dailyOcc.last().first)
+        assertEquals((sixMonthsLater - start + 1).toInt(), dailyOcc.size)
+    }
+
+    @Test
+    fun recurrenceSpec_roundTripsAndSupportsPartialDeletion() {
+        val start = LocalDate.of(2026, 12, 25).toEpochDay()
+        val week2 = start + 7L
+        val week3 = start + 14L
+        val week4 = start + 21L
+        val windowEnd = LocalDate.of(2027, 8, 1).toEpochDay()
+
+        val initial = RecurrenceSpec.forNewEvent(RecurrenceRule.WEEKLY, start)
+        // Delete only week 2
+        val afterSkipWeek2 = PlannerEngine.applyRecurringDelete(
+            startEpochDay = start,
+            endEpochDay = start,
+            spec = initial,
+            occurrenceStartEpochDay = week2,
+            scope = RecurringDeleteScope.THIS_ONLY
+        )!!
+        val reparsed = RecurrenceSpec.parse(afterSkipWeek2.encode())
+        assertEquals(afterSkipWeek2, reparsed)
+        val occAfterSkip = PlannerEngine.expandRecurrenceInWindow(start, start, reparsed, start, week4).map { it.first }
+        assertEquals(listOf(start, week3, week4), occAfterSkip)
+
+        // Delete week 4 and all subsequent occurrences
+        val afterTruncate = PlannerEngine.applyRecurringDelete(
+            startEpochDay = start,
+            endEpochDay = start,
+            spec = reparsed,
+            occurrenceStartEpochDay = week4,
+            scope = RecurringDeleteScope.THIS_AND_FOLLOWING
+        )!!
+        val occAfterTruncate = PlannerEngine.expandRecurrenceInWindow(start, start, afterTruncate, start, windowEnd).map { it.first }
+        assertEquals(listOf(start, week3), occAfterTruncate)
+
+        // Deleting from the first occurrence onward deletes the whole series
+        assertNull(
+            PlannerEngine.applyRecurringDelete(
+                startEpochDay = start,
+                endEpochDay = start,
+                spec = afterTruncate,
+                occurrenceStartEpochDay = start,
+                scope = RecurringDeleteScope.THIS_AND_FOLLOWING
+            )
+        )
+
+        // Deleting the last remaining occurrences individually deletes the whole series
+        val onlyWeek3Left = PlannerEngine.applyRecurringDelete(
+            startEpochDay = start,
+            endEpochDay = start,
+            spec = afterTruncate,
+            occurrenceStartEpochDay = start,
+            scope = RecurringDeleteScope.THIS_ONLY
+        )!!
+        assertNull(
+            PlannerEngine.applyRecurringDelete(
+                startEpochDay = start,
+                endEpochDay = start,
+                spec = onlyWeek3Left,
+                occurrenceStartEpochDay = week3,
+                scope = RecurringDeleteScope.THIS_ONLY
+            )
+        )
     }
 }

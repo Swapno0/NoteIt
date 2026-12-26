@@ -197,7 +197,7 @@ private fun InkPreviewCanvas(
         }
     }
     Canvas(Modifier.fillMaxWidth().height(168.dp).clip(MaterialTheme.shapes.medium)
-        .background(parseHexColor(request.page.paperColorHex, Color.White))
+        .background(parseHexColor(PaperColorPalette.normalizePaperColorHex(request.page.paperColorHex), Color.White))
         .then(gapInput)
         .semantics { contentDescription = "Handwriting preview" }) {
         val canvas = drawContext.canvas.nativeCanvas

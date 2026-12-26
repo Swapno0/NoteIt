@@ -224,6 +224,8 @@ fun RowDetailDialog(
     schema: DatabaseSchema,
     notebookMap: Map<String, NotebookMeta>,
     todayEpochDay: Long,
+    headerSubtitle: String? = null,
+    onOpenDatabase: (() -> Unit)? = null,
     onDismiss: () -> Unit,
     onSave: (title: String, props: Map<String, CellValue>) -> Unit,
     onDelete: () -> Unit,
@@ -258,6 +260,17 @@ fun RowDetailDialog(
             tonalElevation = 4.dp
         ) {
             Column(modifier = Modifier.padding(20.dp)) {
+                if (!headerSubtitle.isNullOrBlank()) {
+                    Text(
+                        headerSubtitle,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(bottom = 6.dp)
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         value = title,
@@ -507,8 +520,18 @@ fun RowDetailDialog(
                 Spacer(Modifier.height(14.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.End
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (onOpenDatabase != null) {
+                        TextButton(onClick = {
+                            onSave(title, props)
+                            onDismiss()
+                            onOpenDatabase()
+                        }) {
+                            Text("Open DB")
+                        }
+                    }
+                    Spacer(Modifier.weight(1f))
                     TextButton(onClick = onDismiss) { Text("Cancel") }
                     Spacer(Modifier.width(8.dp))
                     Button(onClick = {

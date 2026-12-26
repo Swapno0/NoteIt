@@ -8,12 +8,15 @@ import android.content.pm.PackageManager
 import android.provider.CalendarContract
 import androidx.core.content.ContextCompat
 import com.noteit.app.model.PlannerEngine
+import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RecurrenceSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
 import java.util.TimeZone
 
 data class DeviceCalendarInfo(
@@ -73,7 +76,7 @@ class DeviceCalendarRepository(private val context: Context) {
             context.contentResolver.query(
                 CalendarContract.Calendars.CONTENT_URI,
                 projection,
-                "${CalendarContract.Calendars.VISIBLE} = 1",
+                "(${CalendarContract.Calendars.VISIBLE} = 1 OR ${CalendarContract.Calendars.SYNC_EVENTS} = 1) AND ${CalendarContract.Calendars.DELETED} = 0",
                 null,
                 null
             )?.use { cursor ->
@@ -108,9 +111,11 @@ class DeviceCalendarRepository(private val context: Context) {
     suspend fun queryInstancesInWindow(
         startEpochDay: Long,
         endEpochDay: Long,
-        calendarsById: Map<Long, DeviceCalendarInfo>
+        calendarsById: Map<Long, DeviceCalendarInfo>,
+        includedCalendarIds: Set<Long>? = null
     ): List<DeviceCalendarEvent> = withContext(Dispatchers.IO) {
         if (!hasReadPermission()) return@withContext emptyList()
+        if (includedCalendarIds != null && includedCalendarIds.isEmpty()) return@withContext emptyList()
         val zone = ZoneId.systemDefault()
         // Pad window by 1 day on each side so UTC all-day boundaries never clip in +/- timezones.
         val beginMillis = LocalDate.ofEpochDay(startEpochDay - 1).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
@@ -134,12 +139,18 @@ class DeviceCalendarRepository(private val context: Context) {
             CalendarContract.Instances.ALL_DAY
         )
 
+        val selection = if (includedCalendarIds != null) {
+            "${CalendarContract.Instances.CALENDAR_ID} IN (${includedCalendarIds.joinToString(",")})"
+        } else {
+            "${CalendarContract.Instances.VISIBLE} = 1"
+        }
+
         val events = mutableListOf<DeviceCalendarEvent>()
         runCatching {
             context.contentResolver.query(
                 uri,
                 projection,
-                "${CalendarContract.Instances.VISIBLE} = 1",
+                selection,
                 null,
                 "${CalendarContract.Instances.BEGIN} ASC"
             )?.use { cursor ->
@@ -215,17 +226,21 @@ class DeviceCalendarRepository(private val context: Context) {
         endEpochDay: Long,
         startTimeMinutes: Int?,
         endTimeMinutes: Int?,
-        isAllDay: Boolean
+        isAllDay: Boolean,
+        recurrenceRule: RecurrenceRule = RecurrenceRule.NONE
     ): Long? = withContext(Dispatchers.IO) {
         if (!hasWritePermission()) return@withContext null
         val safeEnd = maxOf(startEpochDay, endEpochDay)
         val dtStart: Long
         val dtEnd: Long
         val tz: String
+        val durationIso: String
         if (isAllDay) {
             dtStart = LocalDate.ofEpochDay(startEpochDay).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
             dtEnd = LocalDate.ofEpochDay(safeEnd + 1L).atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
             tz = "UTC"
+            val days = (safeEnd - startEpochDay + 1L).coerceAtLeast(1L)
+            durationIso = "P${days}D"
         } else {
             val zone = ZoneId.systemDefault()
             val sMin = (startTimeMinutes ?: 9 * 60).coerceIn(0, 1439)
@@ -238,7 +253,11 @@ class DeviceCalendarRepository(private val context: Context) {
                 .atZone(zone).toInstant().toEpochMilli()
             dtEnd = maxOf(rawEnd, dtStart + 15 * 60_000L)
             tz = TimeZone.getDefault().id
+            val mins = ((dtEnd - dtStart) / 60_000L).coerceAtLeast(15L)
+            durationIso = "PT${mins}M"
         }
+
+        val rrule = buildGoogleRrule(recurrenceRule, startEpochDay)
 
         val values = ContentValues().apply {
             put(CalendarContract.Events.CALENDAR_ID, calendarId)
@@ -246,7 +265,12 @@ class DeviceCalendarRepository(private val context: Context) {
             put(CalendarContract.Events.DESCRIPTION, description.trim())
             put(CalendarContract.Events.EVENT_LOCATION, location.trim())
             put(CalendarContract.Events.DTSTART, dtStart)
-            put(CalendarContract.Events.DTEND, dtEnd)
+            if (rrule != null) {
+                put(CalendarContract.Events.DURATION, durationIso)
+                put(CalendarContract.Events.RRULE, rrule)
+            } else {
+                put(CalendarContract.Events.DTEND, dtEnd)
+            }
             put(CalendarContract.Events.ALL_DAY, if (isAllDay) 1 else 0)
             put(CalendarContract.Events.EVENT_TIMEZONE, tz)
         }
@@ -254,6 +278,20 @@ class DeviceCalendarRepository(private val context: Context) {
             val inserted = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
             inserted?.lastPathSegment?.toLongOrNull()
         }.getOrNull()
+    }
+
+    private fun buildGoogleRrule(rule: RecurrenceRule, startEpochDay: Long): String? {
+        val untilSuffix = RecurrenceSpec.defaultUntilEpochDay(rule, startEpochDay)?.let { untilDay ->
+            val formatted = LocalDate.ofEpochDay(untilDay).format(DateTimeFormatter.BASIC_ISO_DATE)
+            ";UNTIL=${formatted}T235959Z"
+        }.orEmpty()
+        return when (rule) {
+            RecurrenceRule.NONE -> null
+            RecurrenceRule.DAILY -> "FREQ=DAILY$untilSuffix"
+            RecurrenceRule.WEEKDAYS -> "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
+            RecurrenceRule.WEEKLY -> "FREQ=WEEKLY$untilSuffix"
+            RecurrenceRule.MONTHLY -> "FREQ=MONTHLY"
+        }
     }
 
     suspend fun deleteEvent(eventId: Long): Boolean = withContext(Dispatchers.IO) {

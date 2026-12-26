@@ -156,7 +156,7 @@ fun EditorScreen(
         pdfText.onActivePageChanged(state.pages.getOrNull(state.currentPageIndex)?.id)
     }
     val tabsState by container.tabsManager.state.collectAsState()
-    val cachedPageVersion by key(viewModel) { viewModel.cachedPageVersion.collectAsState() }
+    val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
     val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
     val preferences by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
@@ -458,6 +458,7 @@ fun EditorScreen(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .background(Color(PaperColorPalette.NOTEBOOK_CANVAS_BG_ARGB))
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
@@ -486,7 +487,12 @@ fun EditorScreen(
             }
 
             // Main editing workspace (supports Left/Right docked toolbar + Split/Popup secondary note)
-            Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .background(Color(PaperColorPalette.NOTEBOOK_CANVAS_BG_ARGB))
+            ) {
                 if (state.toolbarDock == ToolbarDockPosition.LEFT && !state.isFullscreen) {
                     FloatingPenToolbar(
                         modifier = Modifier.padding(6.dp),
@@ -550,8 +556,10 @@ fun EditorScreen(
                                 onPdfSelectionAnchorChanged = { pdfText.selectionAnchorRect = it },
                                 pageAt = rememberPageLookup(
                                     container, state.notebook?.pdfFileName, state.pages,
-                                    state.currentPageIndex, 2000, cachedPageVersion,
-                                    prefetchRadius = 2, content = viewModel::pageContentOrSchedule
+                                    state.currentPageIndex, 2000, 0L,
+                                    prefetchRadius = 2,
+                                    rasterAt = viewModel::pageRasterOrSchedule,
+                                    content = viewModel::pageContentOrSchedule
                                 ),
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,
@@ -562,6 +570,10 @@ fun EditorScreen(
                                 selectedImageId = state.selectedImageId,
                                 resetZoomTrigger = state.resetZoomTrigger,
                                 currentPageIndex = state.currentPageIndex,
+                                pageJumpToken = state.pageJumpToken,
+                                memoryTrimGeneration = memoryTrimGen,
+                                onScrollPageHint = viewModel::onScrollPageHint,
+                                registerCacheInvalidator = viewModel::registerCacheInvalidator,
                                 onFocusPage = viewModel::focusPage,
                                 onContentMutated = viewModel::onContentMutated,
                                 onStrokesCommittedToPage = viewModel::onStrokesCommittedToPage,
@@ -604,6 +616,14 @@ fun EditorScreen(
                                 onCaptureDragCancel = {
                                     activeCaptureDrag = null
                                 }
+                            )
+
+                            PageScrubberOverlay(
+                                currentPageIndex = state.currentPageIndex,
+                                pageCount = state.pages.size,
+                                direction = state.toolConfig.pageScrollDirection,
+                                onJumpToPage = viewModel::goToPage,
+                                modifier = Modifier.zIndex(15f)
                             )
 
                             if (currentPage != null) pagePress?.let { press ->
@@ -1233,7 +1253,8 @@ fun EditorScreen(
             },
             onDuplicatePage = viewModel::duplicateCurrentPage,
             onDeletePage = viewModel::deletePage,
-            onMovePage = viewModel::movePage
+            onMovePage = viewModel::movePage,
+            notebookTitle = state.notebook?.title
         )
     }
 
@@ -1461,7 +1482,9 @@ internal fun AddPageDialog(
     onAdd: (PaperTemplate, String) -> Unit
 ) {
     var template by remember(defaultTemplate) { mutableStateOf(defaultTemplate) }
-    var color by remember(defaultPaperColorHex) { mutableStateOf(defaultPaperColorHex) }
+    var color by remember(defaultPaperColorHex) {
+        mutableStateOf(PaperColorPalette.normalizePaperColorHex(defaultPaperColorHex))
+    }
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Add after page ${pageIndex + 1}") },
@@ -1532,8 +1555,9 @@ private fun PaperPicker(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         modifier = Modifier.horizontalScroll(rememberScrollState())
     ) {
+        val normalizedColor = PaperColorPalette.normalizePaperColorHex(color)
         PaperColorPalette.options.forEach { (hex, name) ->
-            val selected = hex == color
+            val selected = hex.equals(normalizedColor, ignoreCase = true)
             Box(
                 modifier = Modifier.size(34.dp)
                     .clip(MaterialTheme.shapes.small)
@@ -1569,7 +1593,9 @@ private fun PageOptionsDialog(
     onClearPage: () -> Unit
 ) {
     var selectedTemplate by remember { mutableStateOf(currentTemplate) }
-    var selectedColor by remember { mutableStateOf(currentPaperColor) }
+    var selectedColor by remember {
+        mutableStateOf(PaperColorPalette.normalizePaperColorHex(currentPaperColor))
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,

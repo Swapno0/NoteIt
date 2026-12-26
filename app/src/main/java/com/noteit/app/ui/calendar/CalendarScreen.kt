@@ -95,10 +95,13 @@ import com.noteit.app.model.PlannerEngine
 import com.noteit.app.model.PropertyOption
 import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RecurrenceSpec
+import com.noteit.app.model.RecurringDeleteScope
 import com.noteit.app.model.RowModel
 import com.noteit.app.model.StatusGroup
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
+import com.noteit.app.ui.databases.RowDetailDialog
 import com.noteit.app.ui.planner.DueCountdownPill
 import com.noteit.app.ui.planner.showAndroidDatePicker
 import com.noteit.app.ui.planner.showAndroidTimePicker
@@ -130,13 +133,18 @@ fun CalendarScreen(
 
     var showEventDialog by remember { mutableStateOf(false) }
     var editingEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
+    var editingEventOccurrenceDay by remember { mutableStateOf<Long?>(null) }
     var viewingDeviceEvent by remember { mutableStateOf<Pair<DeviceCalendarEvent, Boolean>?>(null) }
     var confirmDeleteEvent by remember { mutableStateOf<CalendarEventEntity?>(null) }
+    var confirmDeleteRecurringEvent by remember { mutableStateOf<Pair<CalendarEventEntity, Long>?>(null) }
     var confirmDeleteDeviceEvent by remember { mutableStateOf<DeviceCalendarEvent?>(null) }
+    var editingDatabaseRowTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
     var showAddChooser by remember { mutableStateOf(false) }
     var showTopDbChooser by remember { mutableStateOf(false) }
     var showAgendaDbChooser by remember { mutableStateOf(false) }
     var addToDatabaseTargetId by remember { mutableStateOf<String?>(null) }
+    var showGoogleCalendarDialog by remember { mutableStateOf(false) }
+    var openGoogleCalendarChooserAfterConnect by remember { mutableStateOf(false) }
 
     val openDbEntryPicker: (onMultiple: () -> Unit) -> Unit = { onMultiple ->
         when {
@@ -151,6 +159,10 @@ fun CalendarScreen(
     ) { grants ->
         val readGranted = grants[Manifest.permission.READ_CALENDAR] == true
         viewModel.onGoogleCalendarPermissionResult(readGranted)
+        if (readGranted && openGoogleCalendarChooserAfterConnect) {
+            showGoogleCalendarDialog = true
+        }
+        openGoogleCalendarChooserAfterConnect = false
     }
 
     val handleItemClick: (UnifiedCalendarItem) -> Unit = { item ->
@@ -158,7 +170,11 @@ fun CalendarScreen(
             item.deviceEvent != null -> viewingDeviceEvent = item.deviceEvent to item.deviceCalendarWritable
             item.eventEntity != null -> {
                 editingEvent = item.eventEntity
+                editingEventOccurrenceDay = item.startEpochDay
                 showEventDialog = true
+            }
+            item.databaseId != null && item.rowId != null && item.rowId in state.rowsById -> {
+                editingDatabaseRowTarget = item.databaseId to item.rowId
             }
             item.databaseId != null -> onOpenDatabase(item.databaseId)
         }
@@ -172,6 +188,7 @@ fun CalendarScreen(
                     onClick = {
                         if (state.datedDatabases.isEmpty()) {
                             editingEvent = null
+                            editingEventOccurrenceDay = null
                             showEventDialog = true
                         } else {
                             showAddChooser = true
@@ -188,6 +205,7 @@ fun CalendarScreen(
                         onClick = {
                             showAddChooser = false
                             editingEvent = null
+                            editingEventOccurrenceDay = null
                             showEventDialog = true
                         }
                     )
@@ -281,12 +299,16 @@ fun CalendarScreen(
                                 Icon(Icons.Default.Refresh, contentDescription = "Refresh Google Calendar")
                             }
                         }
+                        val totalGcalCount = state.googleCalendarLayers.size
+                        val visibleGcalCount = state.googleCalendarLayers.count { it.isVisible }
                         FilterChip(
                             selected = state.isGoogleCalendarEnabled,
                             onClick = {
                                 if (state.isGoogleCalendarEnabled) {
-                                    viewModel.disconnectGoogleCalendar()
+                                    viewModel.refreshDeviceCalendars()
+                                    showGoogleCalendarDialog = true
                                 } else {
+                                    openGoogleCalendarChooserAfterConnect = true
                                     calendarPermissionLauncher.launch(
                                         arrayOf(Manifest.permission.READ_CALENDAR, Manifest.permission.WRITE_CALENDAR)
                                     )
@@ -300,15 +322,18 @@ fun CalendarScreen(
                                 )
                             },
                             label = {
-                                Text(
-                                    if (state.isGoogleCalendarEnabled) "Google Cal" else "Connect Google Cal",
-                                    maxLines = 1
-                                )
+                                val labelText = when {
+                                    !state.isGoogleCalendarEnabled -> "Connect Google Cal"
+                                    totalGcalCount == 0 -> "Google Cal"
+                                    visibleGcalCount == totalGcalCount -> "Google Cal ($totalGcalCount)"
+                                    else -> "Google Cal ($visibleGcalCount/$totalGcalCount)"
+                                }
+                                Text(labelText, maxLines = 1)
                             }
                         )
                         Spacer(Modifier.width(8.dp))
-                        // Layer toggles
-                        state.layers.forEach { layer ->
+                        // NoteIt layer toggles (Events + dated Databases; Google calendars are managed via Google Cal chooser)
+                        state.layers.filterNot { it.isGoogleCalendar }.forEach { layer ->
                             FilterChip(
                                 selected = layer.isVisible,
                                 onClick = { viewModel.toggleLayer(layer.id) },
@@ -337,6 +362,7 @@ fun CalendarScreen(
                     onDailyNote = { viewModel.openOrCreateDailyNote(state.selectedDate) { nbId -> onOpenNotebook(nbId, null) } },
                     onAddEventOnSelectedDate = {
                         editingEvent = null
+                        editingEventOccurrenceDay = null
                         showEventDialog = true
                     },
                     showDbEntryDropdown = showAgendaDbChooser,
@@ -367,20 +393,31 @@ fun CalendarScreen(
     if (showEventDialog) {
         CalendarEventEditorDialog(
             initial = editingEvent,
+            occurrenceEpochDay = editingEventOccurrenceDay,
             defaultEpochDay = state.selectedDate.toEpochDay(),
             writableGoogleCalendars = if (editingEvent == null) state.writableGoogleCalendars else emptyList(),
-            onDismiss = { showEventDialog = false },
+            onDismiss = {
+                showEventDialog = false
+                editingEventOccurrenceDay = null
+            },
             onSave = { title, desc, loc, color, startDay, endDay, startMin, endMin, isAllDay, recurrence ->
                 viewModel.saveEvent(editingEvent, title, desc, loc, color, startDay, endDay, startMin, endMin, isAllDay, recurrence)
                 showEventDialog = false
+                editingEventOccurrenceDay = null
             },
-            onSaveToGoogleCalendar = { calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay ->
-                viewModel.saveEventToGoogleCalendar(calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay)
+            onSaveToGoogleCalendar = { calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay, recurrence ->
+                viewModel.saveEventToGoogleCalendar(calId, title, desc, loc, startDay, endDay, startMin, endMin, isAllDay, recurrence)
                 showEventDialog = false
+                editingEventOccurrenceDay = null
             },
             onDelete = editingEvent?.let { ev ->
                 {
-                    confirmDeleteEvent = ev
+                    val spec = RecurrenceSpec.parse(ev.recurrenceRule)
+                    if (spec.isRepeating) {
+                        confirmDeleteRecurringEvent = ev to (editingEventOccurrenceDay ?: ev.startDateEpochDay)
+                    } else {
+                        confirmDeleteEvent = ev
+                    }
                 }
             }
         )
@@ -453,6 +490,59 @@ fun CalendarScreen(
         }
     }
 
+    if (showGoogleCalendarDialog && state.isGoogleCalendarEnabled) {
+        GoogleCalendarSyncDialog(
+            calendars = state.googleCalendarLayers,
+            onToggleCalendar = viewModel::toggleLayer,
+            onShowAll = { viewModel.setAllGoogleCalendarsVisible(true) },
+            onHideAll = { viewModel.setAllGoogleCalendarsVisible(false) },
+            onRefresh = viewModel::refreshDeviceCalendars,
+            onDisconnect = {
+                viewModel.disconnectGoogleCalendar()
+                showGoogleCalendarDialog = false
+            },
+            onDismiss = { showGoogleCalendarDialog = false }
+        )
+    }
+
+    editingDatabaseRowTarget?.let { (dbId, rowId) ->
+        val db = state.databasesById[dbId]
+        val row = state.rowsById[rowId]
+        if (db != null && row != null) {
+            val schema = remember(db.id, db.schemaJson) { viewModel.schemaForDatabase(db) }
+            RowDetailDialog(
+                row = row,
+                schema = schema,
+                notebookMap = state.notebookMap,
+                todayEpochDay = state.todayEpochDay,
+                headerSubtitle = "${db.icon}  ${db.name}",
+                onOpenDatabase = { onOpenDatabase(db.id) },
+                onDismiss = { editingDatabaseRowTarget = null },
+                onSave = { title, props ->
+                    viewModel.updateDatabaseRow(db.id, row.id, title, props)
+                },
+                onDelete = {
+                    viewModel.deleteDatabaseRow(db.id, row.id)
+                    editingDatabaseRowTarget = null
+                },
+                onSaveAndOpenNotebook = { title, props, propertyId ->
+                    editingDatabaseRowTarget = null
+                    viewModel.saveRowAndOpenNotebook(db.id, row.id, title, props, propertyId) { nbId ->
+                        onOpenNotebook(nbId, null)
+                    }
+                },
+                onUnlinkNotebook = { propertyId ->
+                    viewModel.unlinkNotebookFromRow(db.id, row.id, propertyId)
+                },
+                onAddOption = { propertyId, option ->
+                    viewModel.addOptionToDatabaseProperty(db.id, propertyId, option)
+                }
+            )
+        } else {
+            editingDatabaseRowTarget = null
+        }
+    }
+
     confirmDeleteEvent?.let { ev ->
         ConfirmDeleteDialog(
             title = "Delete Event?",
@@ -461,8 +551,23 @@ fun CalendarScreen(
                 viewModel.deleteEvent(ev.id)
                 confirmDeleteEvent = null
                 showEventDialog = false
+                editingEventOccurrenceDay = null
             },
             onDismiss = { confirmDeleteEvent = null }
+        )
+    }
+
+    confirmDeleteRecurringEvent?.let { (ev, occDay) ->
+        DeleteRepeatingEventDialog(
+            eventTitle = ev.title,
+            occurrenceEpochDay = occDay,
+            onSelectScope = { scope ->
+                viewModel.deleteEventOccurrence(ev.id, occDay, scope)
+                confirmDeleteRecurringEvent = null
+                showEventDialog = false
+                editingEventOccurrenceDay = null
+            },
+            onDismiss = { confirmDeleteRecurringEvent = null }
         )
     }
 
@@ -945,6 +1050,7 @@ private fun CalendarItemCard(
 @Composable
 fun CalendarEventEditorDialog(
     initial: CalendarEventEntity?,
+    occurrenceEpochDay: Long? = null,
     defaultEpochDay: Long,
     writableGoogleCalendars: List<DeviceCalendarInfo> = emptyList(),
     onDismiss: () -> Unit,
@@ -969,11 +1075,13 @@ fun CalendarEventEditorDialog(
         endEpochDay: Long,
         startTimeMinutes: Int?,
         endTimeMinutes: Int?,
-        isAllDay: Boolean
+        isAllDay: Boolean,
+        recurrenceRule: RecurrenceRule
     ) -> Unit)? = null,
     onDelete: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val initialSpec = remember(initial) { RecurrenceSpec.parse(initial?.recurrenceRule) }
     var title by remember(initial) { mutableStateOf(initial?.title.orEmpty()) }
     var description by remember(initial) { mutableStateOf(initial?.description.orEmpty()) }
     var location by remember(initial) { mutableStateOf(initial?.location.orEmpty()) }
@@ -984,21 +1092,26 @@ fun CalendarEventEditorDialog(
     var startMin by remember(initial) { mutableStateOf(initial?.startTimeMinutes ?: 9 * 60) }
     var endMin by remember(initial) { mutableStateOf(initial?.endTimeMinutes ?: 10 * 60) }
     var targetGoogleCalendarId by remember(initial) { mutableStateOf<Long?>(null) }
-    var recurrence by remember(initial) {
-        mutableStateOf(
-            initial?.recurrenceRule?.let { runCatching { RecurrenceRule.valueOf(it) }.getOrNull() } ?: RecurrenceRule.NONE
-        )
-    }
+    var recurrence by remember(initial) { mutableStateOf(initialSpec.rule) }
 
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text(if (initial == null) "New Event" else "Edit Event", modifier = Modifier.weight(1f))
-                if (onDelete != null) {
-                    IconButton(onClick = onDelete) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete event", tint = MaterialTheme.colorScheme.error)
+            Column(modifier = Modifier.fillMaxWidth()) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text(if (initial == null) "New Event" else "Edit Event", modifier = Modifier.weight(1f))
+                    if (onDelete != null) {
+                        IconButton(onClick = onDelete) {
+                            Icon(Icons.Default.Delete, contentDescription = "Delete event", tint = MaterialTheme.colorScheme.error)
+                        }
                     }
+                }
+                if (initial != null && initialSpec.isRepeating && occurrenceEpochDay != null) {
+                    Text(
+                        "Occurrence: ${PlannerEngine.formatEpochDay(occurrenceEpochDay)}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
             }
         },
@@ -1078,6 +1191,24 @@ fun CalendarEventEditorDialog(
                         FilterChip(selected = recurrence == r, onClick = { recurrence = r }, label = { Text(r.displayName) })
                     }
                 }
+                val effectiveUntilDay = when {
+                    recurrence == RecurrenceRule.NONE -> null
+                    initial != null && recurrence == initialSpec.rule && startDay == initial.startDateEpochDay ->
+                        initialSpec.untilEpochDay ?: RecurrenceSpec.defaultUntilEpochDay(recurrence, startDay)
+                    else -> RecurrenceSpec.defaultUntilEpochDay(recurrence, startDay)
+                }
+                if (effectiveUntilDay != null) {
+                    val isDefaultSixMonths = effectiveUntilDay == RecurrenceSpec.defaultUntilEpochDay(recurrence, startDay)
+                    Text(
+                        if (isDefaultSixMonths) {
+                            "Repeats for 6 months (until ${PlannerEngine.formatEpochDay(effectiveUntilDay)})"
+                        } else {
+                            "Repeats until ${PlannerEngine.formatEpochDay(effectiveUntilDay)}"
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text("Color", style = MaterialTheme.typography.labelMedium)
                 Row(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1122,7 +1253,8 @@ fun CalendarEventEditorDialog(
                         endDay,
                         if (isAllDay) null else startMin,
                         if (isAllDay) null else endMin,
-                        isAllDay
+                        isAllDay,
+                        recurrence
                     )
                 } else {
                     onSave(
@@ -1473,4 +1605,189 @@ private fun NewDatabaseEntryDialog(
             dismissButton = { TextButton(onClick = { newOptionForPropId = null }) { Text("Cancel") } }
         )
     }
+}
+
+@Composable
+private fun GoogleCalendarSyncDialog(
+    calendars: List<CalendarLayer>,
+    onToggleCalendar: (String) -> Unit,
+    onShowAll: () -> Unit,
+    onHideAll: () -> Unit,
+    onRefresh: () -> Unit,
+    onDisconnect: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val visibleCount = calendars.count { it.isVisible }
+    val grouped = remember(calendars) {
+        calendars.groupBy { it.accountName.ifBlank { "Device Calendars" } }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    "Google Calendar Sync",
+                    style = MaterialTheme.typography.titleLarge,
+                    modifier = Modifier.weight(1f)
+                )
+                IconButton(onClick = onRefresh) {
+                    Icon(Icons.Default.Refresh, contentDescription = "Refresh calendars")
+                }
+            }
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Choose which calendars to show. Your selection is remembered when the app closes.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                if (calendars.isEmpty()) {
+                    Text(
+                        "No synced calendars found on this device. Make sure a Google account is signed in and Calendar sync is enabled in Android Settings.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 12.dp)
+                    )
+                } else {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            "$visibleCount of ${calendars.size} shown",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onShowAll,
+                            enabled = visibleCount < calendars.size,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("All") }
+                        TextButton(
+                            onClick = onHideAll,
+                            enabled = visibleCount > 0,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)
+                        ) { Text("None") }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        grouped.forEach { (account, accountCalendars) ->
+                            Text(
+                                account,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                            )
+                            accountCalendars.forEach { layer ->
+                                val badges = buildList {
+                                    if (layer.isPrimary) add("Primary")
+                                    if (!layer.isWritable) add("Read-only")
+                                }.joinToString(" · ")
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(MaterialTheme.shapes.small)
+                                        .clickable { onToggleCalendar(layer.id) }
+                                        .padding(horizontal = 4.dp, vertical = 4.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(12.dp)
+                                            .clip(CircleShape)
+                                            .background(parseHexColor(layer.colorHex))
+                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            layer.name,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = if (layer.isVisible) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (badges.isNotEmpty()) {
+                                            Text(
+                                                badges,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
+                                    Checkbox(
+                                        checked = layer.isVisible,
+                                        onCheckedChange = { onToggleCalendar(layer.id) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onDismiss) { Text("Done") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDisconnect) {
+                Text("Disconnect", color = MaterialTheme.colorScheme.error)
+            }
+        }
+    )
+}
+
+@Composable
+private fun DeleteRepeatingEventDialog(
+    eventTitle: String,
+    occurrenceEpochDay: Long,
+    onSelectScope: (RecurringDeleteScope) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val dateLabel = PlannerEngine.formatEpochDay(occurrenceEpochDay)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Delete Repeating Event") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "How would you like to delete \"$eventTitle\" ($dateLabel)?",
+                    style = MaterialTheme.typography.bodyMedium
+                )
+                OutlinedButton(
+                    onClick = { onSelectScope(RecurringDeleteScope.THIS_ONLY) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("This event only ($dateLabel)")
+                }
+                OutlinedButton(
+                    onClick = { onSelectScope(RecurringDeleteScope.THIS_AND_FOLLOWING) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("This and all following events")
+                }
+                OutlinedButton(
+                    onClick = { onSelectScope(RecurringDeleteScope.ALL) },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("All events in series", color = MaterialTheme.colorScheme.error)
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
 }

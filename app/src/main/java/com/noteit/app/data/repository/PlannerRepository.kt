@@ -16,9 +16,12 @@ import com.noteit.app.model.DatabaseSchema
 import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.MergedDatabaseResult
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.PlannerEngine
 import com.noteit.app.model.PlannerSerializer
 import com.noteit.app.model.PropertyType
 import com.noteit.app.model.RecurrenceRule
+import com.noteit.app.model.RecurrenceSpec
+import com.noteit.app.model.RecurringDeleteScope
 import com.noteit.app.model.SavedDatabaseView
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.UserDatabaseExportBundle
@@ -607,7 +610,7 @@ class PlannerRepository(
             startTimeMinutes = if (isAllDay) null else startTimeMinutes,
             endTimeMinutes = if (isAllDay) null else endTimeMinutes,
             isAllDay = isAllDay,
-            recurrenceRule = recurrenceRule.name,
+            recurrenceRule = com.noteit.app.model.RecurrenceSpec.forNewEvent(recurrenceRule, startDateEpochDay).encode(),
             linkedNotebookId = linkedNotebookId,
             linkedPageIndex = linkedPageIndex,
             isDeleted = false,
@@ -635,6 +638,34 @@ class PlannerRepository(
 
     suspend fun deleteCalendarEvent(id: String) {
         eventDao.markDeleted(id, System.currentTimeMillis())
+        notifyChanged()
+    }
+
+    suspend fun deleteCalendarEventOccurrence(
+        id: String,
+        occurrenceStartEpochDay: Long,
+        scope: com.noteit.app.model.RecurringDeleteScope
+    ) {
+        val existing = eventDao.getById(id) ?: return
+        val spec = com.noteit.app.model.RecurrenceSpec.parse(existing.recurrenceRule)
+        val updatedSpec = PlannerEngine.applyRecurringDelete(
+            startEpochDay = existing.startDateEpochDay,
+            endEpochDay = existing.endDateEpochDay,
+            spec = spec,
+            occurrenceStartEpochDay = occurrenceStartEpochDay,
+            scope = scope
+        )
+        val now = System.currentTimeMillis()
+        if (updatedSpec == null) {
+            eventDao.markDeleted(id, now)
+        } else {
+            eventDao.upsert(
+                existing.copy(
+                    recurrenceRule = updatedSpec.encode(),
+                    updatedAt = now
+                )
+            )
+        }
         notifyChanged()
     }
     // endregion

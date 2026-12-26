@@ -8,7 +8,9 @@ import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -30,6 +32,7 @@ class EditorTabsManager(
     val state: StateFlow<EditorTabsState> = _state.asStateFlow()
 
     @Volatile private var hydrated = false
+    private var pageIndexPersistJob: Job? = null
 
     init {
         scope.launch {
@@ -97,7 +100,24 @@ class EditorTabsManager(
     fun tabKindFor(id: String): EditorTabKind = _state.value.tabKindFor(id)
 
     fun updatePageIndex(notebookId: String, pageIndex: Int) {
-        updateAndPersist { it.updatePageIndex(notebookId, pageIndex) }
+        val changed = synchronized(this) {
+            val cur = _state.value
+            val updated = cur.updatePageIndex(notebookId, pageIndex)
+            if (updated != cur) {
+                _state.value = updated
+                true
+            } else {
+                false
+            }
+        }
+        if (changed && hydrated) {
+            pageIndexPersistJob?.cancel()
+            pageIndexPersistJob = scope.launch {
+                delay(250L)
+                val latest = synchronized(this@EditorTabsManager) { _state.value }
+                runCatching { prefsRepo.setEditorTabs(latest) }
+            }
+        }
     }
 
     fun closeTab(notebookId: String): String? {
@@ -132,6 +152,7 @@ class EditorTabsManager(
             }
         }
         if (changed && hydrated) {
+            pageIndexPersistJob?.cancel()
             scope.launch {
                 runCatching { prefsRepo.setEditorTabs(next) }
             }
