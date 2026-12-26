@@ -498,7 +498,7 @@ object PageContentSerializer {
         when {
             raw.isBlank() -> PageContent()
             PageContentStorage.isExternalRef(raw) ->
-                PageContentStorage.readExternal(raw) { json.decodeFromStream<PageContent>(it) }
+                PageContentStorage.readExternalContent(raw) { json.decodeFromStream<PageContent>(it) }
             else -> json.decodeFromString<PageContent>(raw)
         }
     } catch (_: Exception) {
@@ -517,6 +517,7 @@ object PageContentSerializer {
      */
     fun decodeFast(pageId: String, raw: String): PageContent? {
         if (raw.isEmpty() || raw == "{}") return PageContent()
+        if (PageContentStorage.isBinaryRef(raw)) return decodeOrNull(raw)
         PageBinaryCache.readIfFresh(pageId, raw)?.let { return it }
         val decoded = decodeOrNull(raw) ?: return null
         if (PageContentStorage.isExternalRef(raw) || decoded.strokes.size >= 25) {

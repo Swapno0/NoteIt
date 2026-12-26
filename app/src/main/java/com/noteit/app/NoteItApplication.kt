@@ -28,18 +28,33 @@ class NoteItApplication : Application() {
         super.onCreate()
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memoryClassMb = activityManager?.let { maxOf(it.largeMemoryClass, it.memoryClass) } ?: 256
-        InkStrokeBridge.configureCacheCapacity(InkStrokeBridge.computeRecommendedCacheSize(memoryClassMb))
+        val memInfo = ActivityManager.MemoryInfo()
+        val totalRamMb = if (activityManager != null) {
+            activityManager.getMemoryInfo(memInfo)
+            (memInfo.totalMem / (1024L * 1024L)).coerceAtLeast(1024L)
+        } else {
+            4096L
+        }
+        val isLowRamDevice = activityManager?.isLowRamDevice ?: false
+        val memoryProfile = DeviceMemoryProfile(
+            totalRamMb = totalRamMb,
+            memoryClassMb = memoryClassMb,
+            isLowRamDevice = isLowRamDevice
+        )
+        InkStrokeBridge.configureCacheCapacity(DeviceMemoryBudgets.nativeInkStrokeCacheEntries(memoryProfile))
         StrokeCanvasRenderer.configureImageCacheMaxBytes(
-            StrokeCanvasRenderer.computeRecommendedImageCacheKb(memoryClassMb) * 1024
+            DeviceMemoryBudgets.imageBitmapCacheBytes(memoryProfile)
         )
 
         PageContentStorage.init(filesDir)
         PageBinaryCache.init(cacheDir)
         container = AppContainer(this).apply {
             this.memoryClassMb = memoryClassMb
+            this.memoryProfile = memoryProfile
         }
-        container.pdfPageCache.configureCacheCapacity(PdfPageCache.computeRecommendedCacheBytes(memoryClassMb))
-        container.pageRasterCache.configureMemoryBudget(PageRasterCacheBudgets.memoryBudgetBytes(memoryClassMb))
+        container.pdfPageCache.configureCacheCapacity(DeviceMemoryBudgets.pdfPageCacheBytes(memoryProfile))
+        container.pageTileCache.configureMemoryBudget(DeviceMemoryBudgets.pageTileCacheBytes(memoryProfile))
+        container.pageRasterCache.configureMemoryBudget(DeviceMemoryBudgets.pageRasterCacheBytes(memoryProfile))
         appScope.launch {
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
@@ -74,11 +89,13 @@ class NoteItApplication : Application() {
                 }
             }
         }
+        val now = System.currentTimeMillis()
+        val staleMs = 5L * 60_000L
         runCatching {
             val syncTmpDir = File(cacheDir, "sync_tmp")
             if (syncTmpDir.isDirectory) {
                 syncTmpDir.listFiles()?.forEach { file ->
-                    if (file.isFile && file.name.endsWith(".noteit.gz")) {
+                    if (file.isFile && now - file.lastModified() > staleMs) {
                         runCatching { file.delete() }
                     }
                 }
@@ -99,6 +116,8 @@ class NoteItApplication : Application() {
                 StrokeCanvasRenderer.trimStrokePathCache(0.5f)
                 if (::container.isInitialized) {
                     container.pageRasterCache.trimMemory(0.5f)
+                    container.pdfPageCache.trimMemory(0.5f)
+                    container.pageTileCache.trimMemory(0.5f)
                 }
             }
             level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW ||
@@ -108,9 +127,10 @@ class NoteItApplication : Application() {
                 StrokeCanvasRenderer.clearImageCache()
                 if (::container.isInitialized) {
                     container.pdfPageCache.clear()
+                    container.pageTileCache.clear()
                     container.pdfTextService.trimMemory()
                     container.pageRasterCache.trimMemory(0.25f)
-                    container.sharedPageContentCache.trimCleanEntries(0) { false }
+                    container.sharedEditorResources.trimCleanEntriesForLowMemory()
                     container.notifyMemoryTrimmed()
                 }
             }

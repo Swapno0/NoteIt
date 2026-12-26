@@ -7,6 +7,7 @@ import com.noteit.app.model.SyncStatus
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.sync.DriveSyncPlanner
 import com.noteit.app.sync.LocalFolderSnapshot
+import com.noteit.app.sync.LocalNotebookSnapshot
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.sync.ContentAction
 import com.noteit.app.sync.NotebookHistory
@@ -261,5 +262,35 @@ class DriveSyncPlannerTest {
         assertEquals(960, PdfExportManager.exportTargetWidthPx(60))
         assertEquals(768, PdfExportManager.exportTargetWidthPx(61))
         assertEquals(768, PdfExportManager.exportTargetWidthPx(100))
+    }
+
+    @Test
+    fun filtersManifestNotebooksAndExcludesPageAndImageBlobs() {
+        val items = listOf(
+            RemoteDriveItem("m-1", "n1.manifest.gz", "application/gzip", null, 10L, false, "n1", DriveSyncPlanner.KIND_NOTEBOOK_MANIFEST),
+            RemoteDriveItem("v1-1", "n2.noteit.gz", "application/gzip", null, 10L, false, "n2", "notebook"),
+            RemoteDriveItem("p-1", "page.n1.p1.abcd.nbin.gz", "application/gzip", null, 10L, false, "n1", DriveSyncPlanner.KIND_NOTEBOOK_PAGE),
+            RemoteDriveItem("i-1", "img.n1.photo.png", "image/png", null, 10L, false, "n1", DriveSyncPlanner.KIND_NOTEBOOK_IMAGE)
+        )
+        val filtered = DriveSyncPlanner.filterRemoteAppDataNotebooks(items)
+        assertEquals(listOf("m-1", "v1-1"), filtered.map { it.id })
+    }
+
+    @Test
+    fun untouchedFreshStarterRecognizesV2ManifestAsRemoteLibrary() {
+        val starterFolder = listOf(
+            LocalFolderSnapshot("folder-getting-started", "Getting Started", null, null, false, SyncStatus.LOCAL_ONLY, 10L, 0L)
+        )
+        val starterNotebook = listOf(
+            LocalNotebookSnapshot("notebook-welcome", "Welcome", "folder-getting-started", null, false, SyncStatus.LOCAL_ONLY, 10L, 0L)
+        )
+        val remoteManifestOnly = listOf(
+            RemoteDriveItem("m-1", "n1.manifest.gz", "application/gzip", null, 10L, false, "n1", DriveSyncPlanner.KIND_NOTEBOOK_MANIFEST)
+        )
+        val remotePageBlobOnly = listOf(
+            RemoteDriveItem("p-1", "page.n1.p1.abcd.nbin.gz", "application/gzip", null, 10L, false, "n1", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
+        )
+        assertTrue(DriveSyncPlanner.isUntouchedFreshStarter(starterFolder, starterNotebook, remoteManifestOnly))
+        assertFalse(DriveSyncPlanner.isUntouchedFreshStarter(starterFolder, starterNotebook, remotePageBlobOnly))
     }
 }

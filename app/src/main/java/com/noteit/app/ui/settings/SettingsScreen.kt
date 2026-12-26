@@ -342,6 +342,16 @@ fun SettingsScreen(
                 }
             }
 
+            // Developer Diagnostics
+            SettingsSectionCard(title = "Developer Diagnostics") {
+                SwitchSettingRow(
+                    title = "Show GPU tile grid overlay",
+                    subtitle = "Displays 512×512 page tiles, zoom bucket (1x/2x/4x), and vector vs. tiled mode",
+                    checked = prefs.showTileGridOverlay,
+                    onCheckedChange = viewModel::setShowTileGridOverlay
+                )
+            }
+
             // App Updates (GitHub Releases)
             SettingsSectionCard(title = "App Updates") {
                 Row(verticalAlignment = Alignment.CenterVertically) {

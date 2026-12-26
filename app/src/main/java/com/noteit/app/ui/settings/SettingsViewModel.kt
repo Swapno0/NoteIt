@@ -113,6 +113,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { prefsRepo.setAutoShapeSnap(enabled) }
     }
 
+    fun setShowTileGridOverlay(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setShowTileGridOverlay(enabled) }
+    }
+
     fun setToolbarDock(dock: ToolbarDockPosition) {
         viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
     }

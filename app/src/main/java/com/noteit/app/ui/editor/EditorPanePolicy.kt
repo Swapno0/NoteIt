@@ -1,0 +1,155 @@
+package com.noteit.app.ui.editor
+
+import com.noteit.app.model.PageContent
+
+/**
+ * Role played by an [EditorViewModel] instance inside the workspace.
+ * Under Option A, hardware front-buffered wet ink (`InProgressStrokesView`) is locked
+ * strictly to [PRIMARY] so SurfaceFlinger/HWC never juggles two front-buffered surfaces.
+ */
+enum class EditorPaneRole {
+    PRIMARY,
+    SPLIT_SECONDARY,
+    POPUP_SECONDARY
+}
+
+/**
+ * Focus-driven prefetch priority so the pane the user is actively interacting with receives
+ * full directional prefetching while a resting sibling stays lightweight.
+ */
+enum class PanePrefetchPriority {
+    ACTIVE,
+    RESTING
+}
+
+data class PanePrefetchBudget(
+    val decodeAhead: Int,
+    val decodeBehind: Int,
+    val rasterAhead: Int,
+    val rasterBehind: Int,
+    val pdfBitmapRadius: Int,
+    val rasterWidthPx: Int,
+    val pdfRenderWidthPx: Int,
+    val allowIdleNotebookWarmup: Boolean
+)
+
+object EditorPanePolicy {
+    /**
+     * Single shared raster width across Primary, Split, and Popup so `PageRasterKey`
+     * matches 1:1 when the same notebook is visible in multiple panes.
+     */
+    const val SHARED_RASTER_WIDTH_PX = 1200
+
+    /** Option A: strictly one hardware front-buffered surface, owned by [EditorPaneRole.PRIMARY]. */
+    fun enableFrontBuffer(role: EditorPaneRole): Boolean = role == EditorPaneRole.PRIMARY
+
+    fun maxCachedPageNodes(role: EditorPaneRole): Int =
+        if (role == EditorPaneRole.PRIMARY) 5 else 4
+
+    fun prefetchBudget(role: EditorPaneRole, priority: PanePrefetchPriority): PanePrefetchBudget =
+        when {
+            priority == PanePrefetchPriority.RESTING -> PanePrefetchBudget(
+                decodeAhead = 1,
+                decodeBehind = 1,
+                rasterAhead = 2,
+                rasterBehind = 1,
+                pdfBitmapRadius = 1,
+                rasterWidthPx = SHARED_RASTER_WIDTH_PX,
+                pdfRenderWidthPx = if (role == EditorPaneRole.PRIMARY) 2000 else 1200,
+                allowIdleNotebookWarmup = false
+            )
+            role == EditorPaneRole.PRIMARY -> PanePrefetchBudget(
+                decodeAhead = 5,
+                decodeBehind = 2,
+                rasterAhead = 10,
+                rasterBehind = 5,
+                pdfBitmapRadius = 2,
+                rasterWidthPx = SHARED_RASTER_WIDTH_PX,
+                pdfRenderWidthPx = 2000,
+                allowIdleNotebookWarmup = true
+            )
+            role == EditorPaneRole.SPLIT_SECONDARY -> PanePrefetchBudget(
+                decodeAhead = 4,
+                decodeBehind = 2,
+                rasterAhead = 6,
+                rasterBehind = 3,
+                pdfBitmapRadius = 2,
+                rasterWidthPx = SHARED_RASTER_WIDTH_PX,
+                pdfRenderWidthPx = 1600,
+                allowIdleNotebookWarmup = false
+            )
+            else -> PanePrefetchBudget(
+                decodeAhead = 3,
+                decodeBehind = 1,
+                rasterAhead = 4,
+                rasterBehind = 2,
+                pdfBitmapRadius = 1,
+                rasterWidthPx = SHARED_RASTER_WIDTH_PX,
+                pdfRenderWidthPx = 1200,
+                allowIdleNotebookWarmup = false
+            )
+        }
+}
+
+/**
+ * In-memory live mutation event broadcast across sibling panes sharing [SharedEditorResources]
+ * so same-notebook split/popup views update instantaneously without waiting on Room or disk.
+ */
+data class LivePageUpdate(
+    val notebookId: String,
+    val pageId: String,
+    val content: PageContent,
+    val sourcePaneId: String,
+    val revision: Long
+) {
+    fun shouldDeliverTo(targetNotebookId: String, targetPaneId: String): Boolean =
+        notebookId == targetNotebookId && sourcePaneId != targetPaneId
+}
+
+/**
+ * Pure-Kotlin registry tracking active page IDs and open PDF filenames across all live panes
+ * so cache eviction and PDF page cache cleanup remain reference-counted and race-free.
+ */
+class SharedPaneRegistry {
+    private val lock = Any()
+    private val activePageByPane = HashMap<String, String>()
+    private val openPdfsByPane = HashMap<String, Set<String>>()
+
+    fun setActivePage(paneId: String, pageId: String?) {
+        synchronized(lock) {
+            if (pageId == null) {
+                activePageByPane.remove(paneId)
+            } else {
+                activePageByPane[paneId] = pageId
+            }
+        }
+    }
+
+    fun isActiveInAnyPane(pageId: String): Boolean = synchronized(lock) {
+        activePageByPane.values.any { it == pageId }
+    }
+
+    fun setOpenPdfs(paneId: String, pdfNames: Set<String>) {
+        synchronized(lock) {
+            if (pdfNames.isEmpty()) {
+                openPdfsByPane.remove(paneId)
+            } else {
+                openPdfsByPane[paneId] = pdfNames.toSet()
+            }
+        }
+    }
+
+    /**
+     * Unregisters [paneId] and returns ONLY the PDF filenames no longer open in any remaining pane.
+     */
+    fun unregisterPane(paneId: String): Set<String> = synchronized(lock) {
+        activePageByPane.remove(paneId)
+        val removed = openPdfsByPane.remove(paneId) ?: return@synchronized emptySet()
+        if (removed.isEmpty()) return@synchronized emptySet()
+        val stillOpen = HashSet<String>()
+        for (pdfs in openPdfsByPane.values) {
+            stillOpen.addAll(pdfs)
+        }
+        removed.filterNotTo(LinkedHashSet()) { it in stillOpen }
+    }
+}

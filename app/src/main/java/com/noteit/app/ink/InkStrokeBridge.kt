@@ -11,6 +11,7 @@ import androidx.ink.strokes.MutableStrokeInputBatch
 import androidx.ink.strokes.Stroke
 import androidx.ink.strokes.StrokeInput
 import androidx.ink.strokes.StrokeInputBatch
+import com.noteit.app.model.CompactStrokePointList
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
@@ -44,12 +45,38 @@ object InkStrokeBridge {
     }
 
     fun configureCacheCapacity(maxEntries: Int) {
-        val clamped = maxEntries.coerceIn(500, 12000)
+        val clamped = maxEntries.coerceIn(500, 30000)
         synchronized(cacheLock) {
             maxCacheEntries = clamped
             strokeCache.resize(clamped)
         }
     }
+
+    internal fun brushSignature(
+        toolType: ToolType,
+        colorArgb: Long,
+        strokeWidth: Float,
+        opacity: Float,
+        pressureSensitivity: Float,
+        smoothing: Float
+    ): Int {
+        var h = toolType.ordinal
+        h = 31 * h + colorArgb.hashCode()
+        h = 31 * h + strokeWidth.toRawBits()
+        h = 31 * h + opacity.toRawBits()
+        h = 31 * h + pressureSensitivity.toRawBits()
+        h = 31 * h + smoothing.toRawBits()
+        return h
+    }
+
+    internal fun brushSignature(model: InkStroke): Int = brushSignature(
+        toolType = model.toolType,
+        colorArgb = model.colorArgb,
+        strokeWidth = model.strokeWidth,
+        opacity = model.opacity,
+        pressureSensitivity = model.pressureSensitivity,
+        smoothing = model.smoothing
+    )
 
     fun trimCache(targetFraction: Float = 0.5f) {
         val clampedFraction = targetFraction.coerceIn(0f, 1f)
@@ -85,7 +112,18 @@ object InkStrokeBridge {
         overridePoints: List<StrokePoint>? = null,
         baseTimestampMs: Long = System.currentTimeMillis()
     ): InkStroke {
-        val points = overridePoints ?: extractPoints(stroke.inputs, baseTimestampMs)
+        val bounds = computeBounds(stroke, overridePoints ?: emptyList())
+        val sig = brushSignature(toolType, colorArgb, strokeWidth, opacity, pressureSensitivity, smoothing)
+        val points: List<StrokePoint> = overridePoints ?: NativeStrokeInputPoints(
+            inputs = stroke.inputs,
+            baseTimestampMs = baseTimestampMs,
+            boundsLeft = bounds.left,
+            boundsTop = bounds.top,
+            boundsRight = bounds.right,
+            boundsBottom = bounds.bottom,
+            ownedStroke = stroke,
+            brushSignature = sig
+        )
         val encodedInputs = if (includeEncodedInputs) {
             runCatching {
                 Base64.encodeToString(stroke.inputs.encode(), Base64.NO_WRAP)
@@ -113,7 +151,6 @@ object InkStrokeBridge {
             inkInputBatchBase64 = encodedInputs,
             inkMeshBase64 = encodedMesh
         )
-        val bounds = computeBounds(stroke, points)
         synchronized(cacheLock) {
             strokeCache.put(cacheKey(model, isDarkPaper), CachedNativeStroke(stroke, bounds))
         }
@@ -128,8 +165,24 @@ object InkStrokeBridge {
         if (!InkRuntime.isAvailable) return null
         val key = cacheKey(model, isDarkPaper)
         synchronized(cacheLock) {
-            return strokeCache.get(key)
+            strokeCache.get(key)?.let { return it }
         }
+        val nativePts = model.points as? NativeStrokeInputPoints
+        val owned = nativePts?.ownedStroke
+        if (nativePts != null && owned != null &&
+            model.inkMeshBase64 == null &&
+            nativePts.brushSignature == brushSignature(model)
+        ) {
+            val cached = CachedNativeStroke(
+                owned,
+                RectF(nativePts.boundsLeft, nativePts.boundsTop, nativePts.boundsRight, nativePts.boundsBottom)
+            )
+            synchronized(cacheLock) {
+                strokeCache.put(key, cached)
+            }
+            return cached
+        }
+        return null
     }
 
     /**
@@ -138,10 +191,8 @@ object InkStrokeBridge {
      */
     fun getOrCreateNativeStroke(model: InkStroke, isDarkPaper: Boolean = false): CachedNativeStroke? {
         if (!InkRuntime.isAvailable) return null
+        getCachedNativeStroke(model, isDarkPaper)?.let { return it }
         val key = cacheKey(model, isDarkPaper)
-        synchronized(cacheLock) {
-            strokeCache.get(key)?.let { return it }
-        }
 
         val built = runCatching {
             val brush = InkBrushFactory.createBrush(
@@ -171,8 +222,7 @@ object InkStrokeBridge {
     }
 
     private fun cacheKey(model: InkStroke, isDarkPaper: Boolean): String {
-        val first = model.points.firstOrNull()
-        val last = model.points.lastOrNull()
+        val pts = model.points
         return buildString(112) {
             append(model.id).append('|')
             append(model.toolType.name).append('|')
@@ -181,10 +231,23 @@ object InkStrokeBridge {
             append(model.opacity).append('|')
             append(model.pressureSensitivity).append('|')
             append(model.smoothing).append('|')
-            append(model.points.size).append('|')
-            if (first != null) append(first.x).append(',').append(first.y)
-            append('|')
-            if (last != null) append(last.x).append(',').append(last.y)
+            append(pts.size).append('|')
+            if (pts is CompactStrokePointList) {
+                if (pts.isNotEmpty()) {
+                    append(pts.getX(0)).append(',').append(pts.getY(0))
+                    append('|')
+                    val lastIdx = pts.size - 1
+                    append(pts.getX(lastIdx)).append(',').append(pts.getY(lastIdx))
+                } else {
+                    append('|')
+                }
+            } else {
+                val first = pts.firstOrNull()
+                val last = pts.lastOrNull()
+                if (first != null) append(first.x).append(',').append(first.y)
+                append('|')
+                if (last != null) append(last.x).append(',').append(last.y)
+            }
             append('|')
             append(model.inkInputBatchBase64?.hashCode() ?: 0).append('|')
             append(model.inkMeshBase64?.hashCode() ?: 0).append('|')
@@ -270,6 +333,12 @@ object InkStrokeBridge {
      * enforcing monotonic clamped elapsed timestamps, duplicate rejection, and normalized sensor ranges.
      */
     fun buildInputBatchFromPoints(points: List<StrokePoint>): StrokeInputBatch? {
+        if (points is NativeStrokeInputPoints && !points.inputs.isEmpty()) {
+            return points.inputs
+        }
+        if (points is CompactStrokePointList) {
+            return buildInputBatchFromCompact(points)
+        }
         val safePoints = sanitizePointsForNative(points)
         if (safePoints.isEmpty()) return null
         val batch = MutableStrokeInputBatch()
@@ -320,6 +389,82 @@ object InkStrokeBridge {
                 prevElapsed = elapsed
                 prevX = p.x
                 prevY = p.y
+            }
+        }
+        return if (batch.isEmpty()) null else batch.toImmutable()
+    }
+
+    private fun buildInputBatchFromCompact(points: CompactStrokePointList): StrokeInputBatch? {
+        val count = points.size
+        if (count == 0) return null
+        val validIndices = IntArray(count)
+        var validCount = 0
+        var hasTilt = false
+        var hasOrientation = false
+        for (i in 0 until count) {
+            val x = points.getX(i)
+            val y = points.getY(i)
+            if (x.isFinite() && y.isFinite() && abs(x) <= 100_000f && abs(y) <= 100_000f) {
+                validIndices[validCount++] = i
+                if (!hasTilt && points.getTilt(i) != 0f) hasTilt = true
+                if (!hasOrientation && points.getOrientation(i) != 0f) hasOrientation = true
+            }
+        }
+        if (validCount == 0) return null
+
+        val targetCount = if (validCount > 3000) 2500 else validCount
+        val lastPos = validCount - 1
+        val batch = MutableStrokeInputBatch()
+        var prevRawTs = 0L
+        var elapsed = 0L
+        var prevElapsed = -1L
+        var prevX = Float.NaN
+        var prevY = Float.NaN
+
+        for (step in 0 until targetCount) {
+            val idx = if (validCount > 3000) {
+                if (step == targetCount - 1) validIndices[lastPos]
+                else validIndices[((step.toLong() * lastPos) / (targetCount - 1)).toInt()]
+            } else {
+                validIndices[step]
+            }
+            val x = points.getX(idx)
+            val y = points.getY(idx)
+            val ts = points.getTimestampMs(idx)
+            if (step == 0) {
+                prevRawTs = ts
+            } else {
+                val stepMs = (ts - prevRawTs).coerceIn(0L, 40L)
+                elapsed += stepMs
+                prevRawTs = ts
+            }
+            if (prevElapsed >= 0L && elapsed == prevElapsed &&
+                abs(x - prevX) < 0.001f && abs(y - prevY) < 0.001f
+            ) {
+                continue
+            }
+            val pressure = InkBrushFactory.normalizePressure(points.getPressure(idx))
+            val tilt = if (hasTilt) InkBrushFactory.normalizeTiltRadians(points.getTilt(idx)) else StrokeInput.NO_TILT
+            val orientation = if (hasOrientation) {
+                (points.getOrientation(idx).takeIf { it.isFinite() } ?: 0f).mod((Math.PI * 2.0).toFloat())
+            } else {
+                StrokeInput.NO_ORIENTATION
+            }
+            val added = runCatching {
+                batch.add(
+                    type = InputToolType.STYLUS,
+                    x = x,
+                    y = y,
+                    elapsedTimeMillis = elapsed,
+                    pressure = pressure,
+                    tiltRadians = tilt,
+                    orientationRadians = orientation
+                )
+            }.isSuccess
+            if (added) {
+                prevElapsed = elapsed
+                prevX = x
+                prevY = y
             }
         }
         return if (batch.isEmpty()) null else batch.toImmutable()

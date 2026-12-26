@@ -1,6 +1,7 @@
 package com.noteit.app
 
 import com.noteit.app.model.InkStroke
+import com.noteit.app.model.PackedStrokePoints
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
@@ -103,5 +104,19 @@ class PageContentCacheTest {
         assertNull(cache.get("clean-1"))
         assertNull(cache.get("clean-2"))
         assertEquals(listOf("clean-1", "clean-2"), evicted)
+    }
+
+    @Test
+    fun packedStrokePointsEstimateSignificantlyLessArtHeapWeight() {
+        val unpackedPage = makePage(50, 60)
+        val packedPage = unpackedPage.copy(
+            strokes = unpackedPage.strokes.map { s -> s.copy(points = PackedStrokePoints.fromList(s.points)) }
+        )
+        val unpackedBytes = PageContentCacheBudgets.estimatePageContentBytes(unpackedPage)
+        val packedBytes = PageContentCacheBudgets.estimatePageContentBytes(packedPage)
+        assertTrue(
+            "Expected packed weight ($packedBytes) to be < 25% of unpacked weight ($unpackedBytes)",
+            packedBytes * 4 < unpackedBytes
+        )
     }
 }

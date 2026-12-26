@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -65,6 +66,7 @@ import androidx.compose.ui.zIndex
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
+import com.noteit.app.pdf.PdfDarkModeFilter
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
 import kotlinx.coroutines.delay
@@ -82,7 +84,9 @@ fun PageOverviewDialog(
     onDuplicatePage: (String) -> Unit,
     onDeletePage: (String) -> Unit,
     onMovePage: (from: Int, to: Int) -> Unit,
-    notebookTitle: String? = null
+    notebookTitle: String? = null,
+    pdfDarkMode: Boolean = false,
+    onOpenPdfOutline: (() -> Unit)? = null
 ) {
     val gridState = rememberLazyGridState()
     val haptics = LocalHapticFeedback.current
@@ -156,6 +160,17 @@ fun PageOverviewDialog(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (onOpenPdfOutline != null) {
+                        IconButton(onClick = {
+                            onDismiss()
+                            onOpenPdfOutline()
+                        }) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.MenuBook,
+                                contentDescription = "Table of Contents"
+                            )
+                        }
                     }
                     BookmarkListButton(pages, container.noteRepository) { index ->
                         onSelectPage(index)
@@ -350,6 +365,7 @@ fun PageOverviewDialog(
                                         bitmap = bmp.asImageBitmap(),
                                         contentDescription = "PDF page ${idx + 1}",
                                         contentScale = ContentScale.Crop,
+                                        colorFilter = if (pdfDarkMode) PdfDarkModeFilter.composeColorFilter else null,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }

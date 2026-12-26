@@ -164,4 +164,100 @@ class NotebookProtocolTest {
         assertEquals(CompareResolution.APPLY_REMOTE, resolveCompare(base, fpRight, base, emptySet()))
         assertEquals(CompareResolution.MERGE_OR_CONFLICT, resolveCompare(fpLeft, fpRight, base, emptySet()))
     }
+
+    private fun toManifest(bundle: NotebookExportBundle, images: List<String> = emptyList()): NotebookManifestV2 {
+        val entries = bundle.pages.map { p ->
+            val hash = NotebookFingerprint.pageHash(p)
+            PageManifestEntry(
+                id = p.id,
+                pageIndex = p.pageIndex,
+                widthPt = p.widthPt,
+                heightPt = p.heightPt,
+                template = p.template,
+                paperColorHex = p.paperColorHex,
+                pdfPageIndex = p.pdfPageIndex,
+                pdfFileName = p.pdfFileName,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex,
+                updatedAt = p.updatedAt,
+                pageHash = hash,
+                pageBlobName = NotebookFingerprint.pageBlobName(bundle.id, p.id, hash)
+            )
+        }
+        return NotebookManifestV2(
+            schemaVersion = 2,
+            id = bundle.id,
+            title = bundle.title,
+            folderId = bundle.folderId,
+            coverColorHex = bundle.coverColorHex,
+            coverStyle = bundle.coverStyle,
+            defaultTemplate = bundle.defaultTemplate,
+            defaultPaperColorHex = bundle.defaultPaperColorHex,
+            isFavorite = bundle.isFavorite,
+            hasPdfBackground = bundle.hasPdfBackground,
+            pdfFileName = bundle.pdfFileName,
+            createdAt = bundle.createdAt,
+            updatedAt = bundle.updatedAt,
+            isDatabaseNotebook = bundle.isDatabaseNotebook,
+            pages = entries,
+            images = images
+        )
+    }
+
+    @Test fun manifestV2FingerprintMatchesV1Exactly() {
+        val v1Fp = NotebookFingerprint.of(original)
+        val v2Fp = NotebookFingerprint.of(toManifest(original))
+        assertEquals(v1Fp.metadata, v2Fp.metadata)
+        assertEquals(v1Fp.pages, v2Fp.pages)
+        assertEquals(v1Fp.digest(), v2Fp.digest())
+    }
+
+    @Test fun mergeManifestsMergesDisjointEditsAndFailsClosedOnConflicts() {
+        val mBase = NotebookFingerprint.of(original)
+        val mLeft = toManifest(left, images = listOf("a.png"))
+        val mRight = toManifest(right, images = listOf("b.png"))
+
+        val merged = mergeManifests(mBase, mLeft, mRight)!!
+        assertEquals("Renamed", merged.title)
+        assertEquals("Here", merged.pages.first { it.id == "page0" }.bookmarkLabel)
+        assertEquals("BLANK", merged.pages.first { it.id == "page1" }.template)
+        assertEquals(listOf("a.png", "b.png"), merged.images)
+
+        val competingSamePage = toManifest(original.copy(pages = listOf(pages[0].copy(bookmarkLabel = "There"), pages[1])))
+        assertNull(mergeManifests(mBase, mLeft, competingSamePage))
+        assertNull(mergeManifests(mBase, toManifest(left.copy(title = "Other")), mRight))
+        assertNull(mergeManifests(mBase, mLeft, toManifest(right.copy(pages = pages.take(1)))))
+    }
+
+    @Test fun deltaUploadAndOrphanCleanupOnlyTouchChangedOrUnusedBlobs() {
+        val m = toManifest(original, images = listOf("keep.png"))
+        val p0Blob = RemoteDriveItem("b0", m.pages[0].pageBlobName, "application/gzip", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
+        val staleBlob = RemoteDriveItem("bs", "page.a.page0.deadbeef.nbin.gz", "application/gzip", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
+        val keepImg = RemoteDriveItem("i0", NotebookFingerprint.imageBlobName("a", "keep.png"), "image/png", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_IMAGE)
+        val staleImg = RemoteDriveItem("is", NotebookFingerprint.imageBlobName("a", "old.png"), "image/png", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_IMAGE)
+
+        val toUploadPages = computePagesToUpload(m, setOf(p0Blob.name))
+        assertEquals(listOf("page1"), toUploadPages.map { it.id })
+
+        val toUploadImages = computeImagesToUpload("a", listOf("keep.png", "new.png", "new.png"), setOf(keepImg.name))
+        assertEquals(listOf("new.png"), toUploadImages)
+
+        val orphans = computeOrphanBlobsToDelete(m, listOf(p0Blob, staleBlob), listOf(keepImg, staleImg), listOf(file))
+        assertEquals(setOf("bs", "is", file.id), orphans.map { it.id }.toSet())
+    }
+
+    @Test fun selectCanonicalRemoteNotebookHandlesMigrationAndDuplicates() {
+        val manifest1 = RemoteDriveItem("m1", "a.manifest.gz", "application/gzip", null, 20, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_MANIFEST)
+        val manifest2 = manifest1.copy(id = "m2")
+        val v1b = file.copy(id = "v1b")
+
+        val migrated = selectCanonicalRemoteNotebook(listOf(file, manifest1))
+        assertEquals(manifest1, migrated.primary)
+        assertEquals(listOf(file), migrated.supersededV1)
+        assertFalse(migrated.hasDuplicateConflict)
+
+        assertTrue(selectCanonicalRemoteNotebook(listOf(manifest1, manifest2)).hasDuplicateConflict)
+        assertTrue(selectCanonicalRemoteNotebook(listOf(file, v1b)).hasDuplicateConflict)
+        assertEquals(file, selectCanonicalRemoteNotebook(listOf(file)).primary)
+    }
 }

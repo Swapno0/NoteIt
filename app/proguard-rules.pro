@@ -39,3 +39,9 @@
 }
 -keep class androidx.ink.** { *; }
 -keep class androidx.input.motionprediction.** { *; }
+
+# pdfbox-android (org.bouncycastle excluded; optional JPEG 2000 filter unused; NoteIt only exports unencrypted PDF overlays)
+-dontwarn org.bouncycastle.**
+-dontwarn com.tom_roush.pdfbox.pdmodel.encryption.**
+-dontwarn com.gemalto.jp2.JP2Decoder
+-dontwarn com.gemalto.jp2.JP2Encoder

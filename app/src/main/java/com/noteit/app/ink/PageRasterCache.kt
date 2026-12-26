@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Matrix
+import android.os.Build
 import android.util.LruCache
 import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContent
@@ -115,6 +116,17 @@ class PageRasterCache(
     cacheDir: File,
     maxMemoryBytes: Int = PageRasterCacheBudgets.memoryBudgetBytes(256)
 ) {
+    companion object {
+        fun canDrawBitmapOnCanvas(isHardwareBitmap: Boolean, isCanvasHardwareAccelerated: Boolean): Boolean =
+            !isHardwareBitmap || isCanvasHardwareAccelerated
+
+        fun canDrawOnCanvas(bitmap: Bitmap, canvas: Canvas): Boolean {
+            val isHw = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                bitmap.config == Bitmap.Config.HARDWARE
+            return canDrawBitmapOnCanvas(isHw, canvas.isHardwareAccelerated)
+        }
+    }
+
     private val rasterDir = File(cacheDir, "page_rasters").apply { mkdirs() }
     private val lock = Any()
     private var maxMemoryKb = (maxMemoryBytes / 1024).coerceAtLeast(16 * 1024)
@@ -149,14 +161,26 @@ class PageRasterCache(
     }
 
     /**
-     * Decodes an existing L2 disk raster PNG into L1 memory (~8-14 ms on flash storage).
-     * Returns `null` if the exact key is not cached on disk. Call from a background I/O thread.
+     * Decodes an existing L2 disk raster PNG into L1 memory (~8-14 ms on flash storage),
+     * preferring immutable GPU-backed [Bitmap.Config.HARDWARE] on API 26+ to avoid mid-scroll
+     * CPU→GPU texture upload hitches. Falls back to `ARGB_8888` if hardware decode fails.
+     * Call from a background I/O thread.
      */
     fun loadFromDisk(key: PageRasterKey): Bitmap? {
         getMemoryCached(key)?.let { return it }
         val file = File(rasterDir, key.diskFileName)
         if (!file.isFile || file.length() <= 64L) return null
-        val decoded = runCatching {
+        val decoded = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                val hwOpts = BitmapFactory.Options().apply {
+                    inPreferredConfig = Bitmap.Config.HARDWARE
+                    inMutable = false
+                }
+                BitmapFactory.decodeFile(file.absolutePath, hwOpts)
+            }.getOrNull()
+        } else {
+            null
+        } ?: runCatching {
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
@@ -214,12 +238,7 @@ class PageRasterCache(
         )
         canvas.restore()
 
-        if (storeInMemory) {
-            synchronized(lock) {
-                memoryCache.put(key.memoryKey, bitmap)
-            }
-        }
-
+        // Write disk PNG BEFORE promoting to immutable HARDWARE memory (compress needs software pixels).
         if (persistToDisk) {
             writeDiskPngAtomically(key, bitmap)
         }
@@ -227,7 +246,22 @@ class PageRasterCache(
             bitmap.recycle()
             return null
         }
-        return bitmap
+
+        val cachedBitmap = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val hw = runCatching { bitmap.copy(Bitmap.Config.HARDWARE, false) }.getOrNull()
+            if (hw != null) {
+                bitmap.recycle()
+                hw
+            } else {
+                bitmap
+            }
+        } else {
+            bitmap
+        }
+        synchronized(lock) {
+            memoryCache.put(key.memoryKey, cachedBitmap)
+        }
+        return cachedBitmap
     }
 
     private fun writeDiskPngAtomically(key: PageRasterKey, bitmap: Bitmap) {

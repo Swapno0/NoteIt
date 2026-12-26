@@ -120,11 +120,14 @@ internal fun rememberPageLookup(
                     (widthPt * bmpRatio).coerceAtLeast(300f)
                 } else storedHeight
             } else storedHeight
+            val resolvedPdfFile = resolvedPdf?.let { container.noteRepository.pdfFile(it) }
             return PagePreviewData(
                 page.id, widthPt, heightPt,
                 PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED,
                 com.noteit.app.model.PaperColorPalette.normalizePaperColorHex(page.paperColorHex),
-                latestContent, bmp, raster
+                latestContent, bmp, raster,
+                pdfFile = resolvedPdfFile,
+                pdfPageIndex = page.pdfPageIndex
             ).also { previews[position] = it }
         }
         ::lookup

@@ -42,4 +42,33 @@ object PageJumpPolicy {
         }
         return PageJumpAction.UPDATE_IN_PLACE
     }
+
+    fun shouldApplyContent(action: PageJumpAction): Boolean =
+        action != PageJumpAction.IGNORE_STALE_INDEX
+}
+
+object PageFlingPolicy {
+    fun shouldStopFling(
+        dx: Float,
+        dy: Float,
+        clampedX: Boolean,
+        clampedY: Boolean,
+        horizontal: Boolean,
+        zoomedIn: Boolean,
+        wasAlreadyFlinging: Boolean,
+        currVelocityPxPerSec: Float,
+        minVelocityPxPerSec: Float
+    ): Boolean {
+        if (wasAlreadyFlinging && currVelocityPxPerSec < minVelocityPxPerSec) {
+            return true
+        }
+        if (dx == 0f && dy == 0f) return false
+        return if (!zoomedIn) {
+            if (horizontal) dx != 0f && clampedX else dy != 0f && clampedY
+        } else {
+            val xBlocked = dx == 0f || clampedX
+            val yBlocked = dy == 0f || clampedY
+            xBlocked && yBlocked
+        }
+    }
 }

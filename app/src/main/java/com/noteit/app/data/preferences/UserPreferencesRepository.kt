@@ -50,7 +50,9 @@ data class UserPreferences(
     val syncedBlocksLastSyncedAtMs: Long = 0L,
     val penPresetsLastSyncedAtMs: Long = 0L,
     val legacyDriveMigrationDone: Boolean = false,
-    val splitSidesSwapped: Boolean = false
+    val splitSidesSwapped: Boolean = false,
+    val showTileGridOverlay: Boolean = false,
+    val pdfDarkMode: Boolean = false
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -83,6 +85,8 @@ class UserPreferencesRepository(private val context: Context) {
         val SYNCED_BLOCKS_LAST_SYNCED_AT = longPreferencesKey("synced_blocks_last_synced_at")
         val PEN_PRESETS_LAST_SYNCED_AT = longPreferencesKey("pen_presets_last_synced_at")
         val LEGACY_DRIVE_MIGRATION_DONE = booleanPreferencesKey("legacy_drive_migration_done")
+        val SHOW_TILE_GRID_OVERLAY = booleanPreferencesKey("show_tile_grid_overlay")
+        val PDF_DARK_MODE = booleanPreferencesKey("pdf_dark_mode")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
@@ -117,7 +121,9 @@ class UserPreferencesRepository(private val context: Context) {
             calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L,
             syncedBlocksLastSyncedAtMs = p[Keys.SYNCED_BLOCKS_LAST_SYNCED_AT] ?: 0L,
             penPresetsLastSyncedAtMs = p[Keys.PEN_PRESETS_LAST_SYNCED_AT] ?: 0L,
-            legacyDriveMigrationDone = p[Keys.LEGACY_DRIVE_MIGRATION_DONE] ?: false
+            legacyDriveMigrationDone = p[Keys.LEGACY_DRIVE_MIGRATION_DONE] ?: false,
+            showTileGridOverlay = p[Keys.SHOW_TILE_GRID_OVERLAY] ?: false,
+            pdfDarkMode = p[Keys.PDF_DARK_MODE] ?: false
         )
     }
 
@@ -137,6 +143,14 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoShapeSnap(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SHAPE_SNAP] = enabled }
+    }
+
+    suspend fun setShowTileGridOverlay(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SHOW_TILE_GRID_OVERLAY] = enabled }
+    }
+
+    suspend fun setPdfDarkMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.PDF_DARK_MODE] = enabled }
     }
 
     suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {

@@ -531,15 +531,10 @@ class NoteRepository(
     internal fun recentlyWrittenContent(page: PageEntity): PageContent? = recentWrite?.matchingContent(page)
 
     suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String {
-        val encoded = withContext(Dispatchers.Default) { PageContentSerializer.encode(content) }
         return withContext(Dispatchers.IO) {
             val now = System.currentTimeMillis()
-            val stored = PageContentStorage.writeIfLarge(pageId, encoded, now)
-            if (PageContentStorage.isExternalRef(stored) || content.strokes.size >= 25) {
-                PageBinaryCache.write(pageId, stored, content)
-            } else {
-                PageBinaryCache.delete(pageId)
-            }
+            val stored = PageContentStorage.writeBinary(pageId, content, now)
+            PageBinaryCache.delete(pageId)
             db.withTransaction {
                 pageDao.updateContent(pageId, stored, content.strokes.size, now)
                 notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
@@ -808,8 +803,8 @@ class NoteRepository(
         runCatching {
             val fileName = "capture_${UUID.randomUUID()}.png"
             val target = File(imageDir, fileName)
-            target.outputStream().use { out ->
-                if (!bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)) return@runCatching null
+            PageContentStorage.writeAtomically(target) { out ->
+                check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, out))
             }
             fileName
         }.getOrNull()
@@ -821,7 +816,9 @@ class NoteRepository(
             if (!source.exists()) return@runCatching null
             val fileName = "img_${UUID.randomUUID()}.png"
             val target = File(imageDir, fileName)
-            source.copyTo(target, overwrite = true)
+            PageContentStorage.writeAtomically(target) { out ->
+                source.inputStream().buffered().use { it.copyTo(out) }
+            }
             fileName
         }.getOrNull()
     }

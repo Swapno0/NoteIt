@@ -15,17 +15,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class EditorToolOptionsTest {
-    @Test fun onlySecondaryPanesRestrictWritingPens() {
+    @Test fun secondaryPanesExposeOnlyBallpointAndStreamlinedToolbar() {
         assertEquals(ToolType.BALLPOINT, SecondaryTools.pen)
-        assertEquals(listOf(ToolType.BALLPOINT), SecondaryTools.toolbar.filter { it.isInkPen })
-        assertEquals(listOf(ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.LASSO, ToolType.CAPTURE,
-            ToolType.SHAPE, ToolType.TEXT, ToolType.BLOCK, ToolType.IMAGE, ToolType.HAND),
-            SecondaryTools.toolbar.filterNot { it.isInkPen })
+        assertEquals(listOf(ToolType.BALLPOINT), SecondaryTools.inkPens)
+        assertEquals(
+            listOf(
+                ToolType.BALLPOINT, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.LASSO,
+                ToolType.CAPTURE, ToolType.SHAPE, ToolType.IMAGE
+            ),
+            SecondaryTools.toolbar
+        )
+        listOf(
+            ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.PENCIL, ToolType.BRUSH,
+            ToolType.HAND, ToolType.TEXT, ToolType.BLOCK
+        ).forEach { excluded ->
+            assertFalse("$excluded should be excluded from secondary toolbar", excluded in SecondaryTools.toolbar)
+        }
         assertEquals(ToolType.FOUNTAIN, CanvasToolConfig().toolType)
         assertTrue(ToolbarConfig().normalizedOrder().containsAll(ToolType.entries.filter { it.isInkPen }))
     }
 
-    @Test fun secondaryPresetsKeepBallpointAndHighlighterOnly() {
+    @Test fun secondaryPresetsAllowOnlyBallpointAndHighlighter() {
         for (tool in ToolType.entries) {
             val expected = tool.takeIf { it == ToolType.BALLPOINT || it == ToolType.HIGHLIGHTER }
             assertEquals(expected, SecondaryTools.presetTool(tool.name))

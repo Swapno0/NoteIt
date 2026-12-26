@@ -362,7 +362,13 @@ class GoogleDriveApiClient(
         canContinue = canContinue
     )
 
-    suspend fun downloadFileToFile(token: String, fileId: String, destFile: File, canContinue: () -> Boolean = { true }): Boolean = withContext(Dispatchers.IO) {
+    suspend fun downloadFileToFile(
+        token: String,
+        fileId: String,
+        destFile: File,
+        canContinue: () -> Boolean = { true },
+        onProgressBytes: ((Long) -> Unit)? = null
+    ): Boolean = withContext(Dispatchers.IO) {
         val parent = destFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
         val tempFile = File(parent, "${destFile.name}.part")
@@ -382,11 +388,22 @@ class GoogleDriveApiClient(
                 bodyStream.use { input ->
                     FileOutputStream(tempFile).use { output ->
                         val buffer = ByteArray(64 * 1024)
+                        var totalBytes = 0L
+                        var lastReportedBytes = 0L
+                        val reportStepBytes = 256L * 1024L
                         while (true) {
                             check(canContinue()) { "Download paused" }
                             val n = input.read(buffer)
                             if (n < 0) break
                             output.write(buffer, 0, n)
+                            totalBytes += n
+                            if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
+                                lastReportedBytes = totalBytes
+                                onProgressBytes(totalBytes)
+                            }
+                        }
+                        if (onProgressBytes != null && totalBytes > 0L && totalBytes != lastReportedBytes) {
+                            onProgressBytes(totalBytes)
                         }
                         output.flush()
                     }

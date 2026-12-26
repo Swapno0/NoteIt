@@ -431,6 +431,14 @@ class DriveSyncManager(
         manual: Boolean
     ): Boolean {
         // 1. Scan hidden compressed appDataFolder
+        runCatching {
+            val syncTmpDir = java.io.File(context.cacheDir, "sync_tmp")
+            if (syncTmpDir.isDirectory) {
+                syncTmpDir.listFiles()?.forEach { file ->
+                    if (file.isFile) runCatching { file.delete() }
+                }
+            }
+        }
         _uiState.value = _uiState.value.copy(progressMessage = "Scanning hidden cloud storage…")
         repository.awaitPendingSaves()
         val appDataItems = apiClient.listAppDataFiles(token)
@@ -491,8 +499,8 @@ class DriveSyncManager(
 
         checkpoint()
         var syncedCount = syncFoldersIndex(token, appDataItems)
-        syncedCount += notebooks.reconcileContent { index, total ->
-            _uiState.value = _uiState.value.copy(progressMessage = "Syncing notebook $index of $total…")
+        syncedCount += notebooks.reconcileContent { msg ->
+            _uiState.value = _uiState.value.copy(progressMessage = msg)
         }
         val uploadedNotebookIds = notebooks.uploaded
         checkpoint()

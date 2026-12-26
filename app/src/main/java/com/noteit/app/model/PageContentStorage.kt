@@ -1,24 +1,34 @@
 package com.noteit.app.model
 
 import com.noteit.app.sync.GzipCodec
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
+import java.io.FileOutputStream
 import java.io.InputStream
+import java.io.OutputStream
+import java.io.PushbackInputStream
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 /**
- * Spillover storage for large serialized [PageContent] JSON strings.
+ * Externalized crash-safe storage for serialized [PageContent] payloads.
  *
  * Android's SQLite `CursorWindow` enforces a hard ~2 MB row limit: if a single page's
- * `contentJson` exceeds that threshold (e.g., after duplicating lots of handwritten strokes),
- * `SELECT * FROM pages` throws `SQLiteBlobTooBigException` and permanently locks the notebook.
+ * `contentJson` exceeds that threshold, `SELECT * FROM pages` throws `SQLiteBlobTooBigException`.
  *
- * Pages >= [EXTERNALIZE_THRESHOLD_CHARS] are stored GZIP-compressed under `filesDir/pages/<pageId>.json.gz`,
- * while the Room column holds only a tiny `"@file:<pageId>.json.gz?v=<nonce>"` pointer (which still
- * triggers Room's `Flow` updates when changed).
+ * New saves write compact GZIP-compressed `NIB1` binary files (`filesDir/pages/<pageId>.nbin.gz`)
+ * atomically (temp file + `fd.sync()` + atomic rename — never deleting the target first).
+ * Legacy inline JSON and `.json.gz` references continue to decode transparently.
  */
 object PageContentStorage {
     const val FILE_PREFIX = "@file:"
     const val EXTERNALIZE_THRESHOLD_CHARS = 180_000
+    internal const val BINARY_GZIP_EXT = ".nbin.gz"
+    internal const val JSON_GZIP_EXT = ".json.gz"
 
     @Volatile
     private var pagesDir: File? = null
@@ -27,10 +37,61 @@ object PageContentStorage {
         pagesDir = File(filesDir, "pages").apply { mkdirs() }
     }
 
+    private fun safePageFileName(pageId: String): String =
+        pageId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+
     fun isExternalRef(stored: String): Boolean = stored.startsWith(FILE_PREFIX)
+
+    fun isBinaryRef(stored: String): Boolean =
+        isExternalRef(stored) && fileNameFromRef(stored).endsWith(BINARY_GZIP_EXT)
 
     fun fileNameFromRef(stored: String): String =
         stored.removePrefix(FILE_PREFIX).substringBefore("?")
+
+    /**
+     * Crash-safe atomic file writer using `fsync` + POSIX atomic rename.
+     * Works identically on Android API 26+ and JVM unit tests (no Android SDK stub issues).
+     * Never deletes [target] before moving the completed temp file into place.
+     */
+    internal fun writeAtomically(target: File, write: (OutputStream) -> Unit) {
+        val parent = target.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(
+            parent ?: File("."),
+            "${target.name}.${Thread.currentThread().id}.${System.nanoTime()}.tmp"
+        )
+        try {
+            FileOutputStream(tmp).use { fos ->
+                val nonClosing = object : OutputStream() {
+                    override fun write(b: Int) = fos.write(b)
+                    override fun write(b: ByteArray) = fos.write(b)
+                    override fun write(b: ByteArray, off: Int, len: Int) = fos.write(b, off, len)
+                    override fun flush() = fos.flush()
+                    override fun close() = fos.flush()
+                }
+                write(nonClosing)
+                fos.flush()
+                fos.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(
+                    tmp.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING
+                )
+            }
+        } catch (t: Throwable) {
+            runCatching { tmp.delete() }
+            throw t
+        }
+    }
 
     // Stream large pages directly into the JSON decoder. Avoid simultaneous compressed,
     // expanded and string copies of the page. Missing or truncated files must fail the read.
@@ -44,26 +105,130 @@ object PageContentStorage {
         }
     }
 
+    /**
+     * Reads an externalized page file, auto-detecting GZIP wrapping and `NIB1` binary magic vs JSON.
+     * Returns `null` on missing, truncated, or corrupted binary files (never confused with blank).
+     */
+    internal fun readExternalContent(ref: String, decodeJson: (InputStream) -> PageContent): PageContent? {
+        val file = File(checkNotNull(pagesDir), fileNameFromRef(ref))
+        return PushbackInputStream(BufferedInputStream(file.inputStream()), 4).use { outer ->
+            val gzMagic = ByteArray(2)
+            val gzRead = readUpTo(outer, gzMagic, 2)
+            if (gzRead > 0) outer.unread(gzMagic, 0, gzRead)
+            val isGzip = gzRead == 2 && gzMagic[0] == 0x1f.toByte() && gzMagic[1] == 0x8b.toByte()
+            val payload: InputStream = if (isGzip) GZIPInputStream(outer) else outer
+            payload.use { inner ->
+                val pb = PushbackInputStream(inner, 4)
+                val head = ByteArray(4)
+                val headRead = readUpTo(pb, head, 4)
+                if (headRead > 0) pb.unread(head, 0, headRead)
+                val isBinary = headRead == 4 &&
+                    head[0] == ((PageBinaryCache.BINARY_MAGIC ushr 24) and 0xFF).toByte() &&
+                    head[1] == ((PageBinaryCache.BINARY_MAGIC ushr 16) and 0xFF).toByte() &&
+                    head[2] == ((PageBinaryCache.BINARY_MAGIC ushr 8) and 0xFF).toByte() &&
+                    head[3] == (PageBinaryCache.BINARY_MAGIC and 0xFF).toByte()
+                if (isBinary) {
+                    PageBinaryCache.readContentFromStream(pb, expectedStamp = null)
+                } else {
+                    decodeJson(pb)
+                }
+            }
+        }
+    }
+
+    private fun readUpTo(stream: InputStream, buf: ByteArray, count: Int): Int {
+        var total = 0
+        while (total < count) {
+            val r = stream.read(buf, total, count - total)
+            if (r < 0) break
+            total += r
+        }
+        return total
+    }
+
     // A download must never replace the bytes referenced by a committed Room row.
     fun stage(raw: String): String {
         if (raw.length < EXTERNALIZE_THRESHOLD_CHARS) return raw
-        val name = "sync-${java.util.UUID.randomUUID()}.json.gz"
+        val name = "sync-${java.util.UUID.randomUUID()}$JSON_GZIP_EXT"
         val file = File(checkNotNull(pagesDir), name)
-        file.outputStream().buffered().use { out ->
-            java.util.zip.GZIPOutputStream(out).writer(Charsets.UTF_8).use { it.write(raw) }
+        writeAtomically(file) { out ->
+            GZIPOutputStream(BufferedOutputStream(out)).writer(Charsets.UTF_8).use { it.write(raw) }
         }
         return "$FILE_PREFIX$name"
     }
 
-    // Only collect files created by stage(). Normal page files have a different lifecycle.
+    /**
+     * Stages a downloaded or merged [PageContent] as a new immutable `sync-*.nbin.gz` file
+     * without touching any currently committed Room row reference.
+     */
+    fun stageBinary(content: PageContent): String {
+        if (content.isEmpty) return ""
+        val name = "sync-${java.util.UUID.randomUUID()}$BINARY_GZIP_EXT"
+        val file = File(checkNotNull(pagesDir), name)
+        writeAtomically(file) { out ->
+            GZIPOutputStream(BufferedOutputStream(out)).use { gz ->
+                PageBinaryCache.writeContentToStream(gz, content)
+                gz.finish()
+            }
+        }
+        return "$FILE_PREFIX$name"
+    }
+
+    /**
+     * Atomically copies an already-verified `.nbin.gz` file into `filesDir/pages/sync-<uuid>.nbin.gz`.
+     */
+    fun stageVerifiedBinaryFile(sourceFile: File): String {
+        val name = "sync-${java.util.UUID.randomUUID()}$BINARY_GZIP_EXT"
+        val file = File(checkNotNull(pagesDir), name)
+        writeAtomically(file) { out ->
+            sourceFile.inputStream().buffered().use { it.copyTo(out) }
+        }
+        return "$FILE_PREFIX$name"
+    }
+
+    // Only collect files created by stage()/stageBinary(). Normal page files have a different lifecycle.
     internal suspend fun collectStagedFiles(liveRefs: suspend () -> List<String>) {
         val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
         val candidates = pagesDir?.listFiles { file ->
-            file.name.startsWith("sync-") && file.name.endsWith(".json.gz") && file.lastModified() < cutoff
+            file.name.startsWith("sync-") &&
+                (file.name.endsWith(JSON_GZIP_EXT) || file.name.endsWith(BINARY_GZIP_EXT)) &&
+                file.lastModified() < cutoff
         } ?: return
         if (candidates.isEmpty()) return
         val live = liveRefs().mapTo(hashSetOf(), ::fileNameFromRef)
         candidates.filterNot { it.name in live }.forEach { it.delete() }
+    }
+
+    /**
+     * Writes canonical page content directly as a crash-safe GZIP-compressed `NIB1` binary file.
+     * Deletes any superseded legacy `.json.gz` only after the new binary file is atomically in place.
+     */
+    fun writeBinary(
+        pageId: String,
+        content: PageContent,
+        versionNonce: Long = System.currentTimeMillis()
+    ): String {
+        val dir = pagesDir ?: return PageContentSerializer.encode(content)
+        val safe = safePageFileName(pageId)
+        val binName = "$safe$BINARY_GZIP_EXT"
+        val binTarget = File(dir, binName)
+        val legacyJson = File(dir, "$safe$JSON_GZIP_EXT")
+        if (content.isEmpty) {
+            if (binTarget.exists()) runCatching { binTarget.delete() }
+            if (legacyJson.exists()) runCatching { legacyJson.delete() }
+            return ""
+        }
+        if (!dir.exists()) dir.mkdirs()
+        writeAtomically(binTarget) { out ->
+            GZIPOutputStream(BufferedOutputStream(out)).use { gz ->
+                PageBinaryCache.writeContentToStream(gz, content)
+                gz.finish()
+            }
+        }
+        if (legacyJson.exists()) {
+            runCatching { legacyJson.delete() }
+        }
+        return "$FILE_PREFIX$binName?v=$versionNonce"
     }
 
     fun writeIfLarge(
@@ -72,7 +237,7 @@ object PageContentStorage {
         versionNonce: Long = System.currentTimeMillis()
     ): String {
         val dir = pagesDir ?: return rawJson
-        val fileName = "$pageId.json.gz"
+        val fileName = "$pageId$JSON_GZIP_EXT"
         val target = File(dir, fileName)
         if (rawJson.length < EXTERNALIZE_THRESHOLD_CHARS) {
             if (target.exists()) runCatching { target.delete() }
@@ -81,12 +246,8 @@ object PageContentStorage {
         return runCatching {
             if (!dir.exists()) dir.mkdirs()
             val compressed = GzipCodec.compress(rawJson.toByteArray(Charsets.UTF_8))
-            val tmp = File(dir, "$fileName.tmp")
-            tmp.writeBytes(compressed)
-            if (target.exists()) target.delete()
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(compressed)
-                tmp.delete()
+            writeAtomically(target) { out ->
+                out.write(compressed)
             }
             "$FILE_PREFIX$fileName?v=$versionNonce"
         }.getOrDefault(rawJson)
@@ -95,12 +256,16 @@ object PageContentStorage {
     fun cloneExternalIfNeeded(stored: String, newPageId: String): String {
         if (!isExternalRef(stored)) return stored
         val dir = pagesDir ?: return stored
-        val src = File(dir, fileNameFromRef(stored))
+        val srcName = fileNameFromRef(stored)
+        val src = File(dir, srcName)
         if (!src.exists()) return ""
-        val dstName = "$newPageId.json.gz"
+        val ext = if (srcName.endsWith(BINARY_GZIP_EXT)) BINARY_GZIP_EXT else JSON_GZIP_EXT
+        val dstName = "${safePageFileName(newPageId)}$ext"
         val dst = File(dir, dstName)
         return runCatching {
-            src.copyTo(dst, overwrite = true)
+            writeAtomically(dst) { out ->
+                src.inputStream().buffered().use { it.copyTo(out) }
+            }
             "$FILE_PREFIX$dstName?v=${System.currentTimeMillis()}"
         }.getOrDefault("")
     }

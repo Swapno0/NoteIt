@@ -3,6 +3,7 @@ package com.noteit.app.pdf
 import android.content.Context
 import android.graphics.RectF
 import android.os.ParcelFileDescriptor
+import android.util.LruCache
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
 import io.legere.pdfiumandroid.FindFlags
@@ -88,6 +89,11 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         const val MAX_PREVIEW_CHARS = 120
         private const val MAX_SEARCH_RECTS_PER_MATCH = 16
         private const val MAX_SELECTION_RECTS = 256
+        private const val MAX_OUTLINE_DEPTH = 12
+        private const val MAX_OUTLINE_NODES = 2000
+        private const val MAX_WEB_LINKS_PER_PAGE = 128
+        private const val MAX_WEB_LINK_RECTS = 8
+        private const val MAX_WEB_LINK_URL_CHARS = 1024
         private const val COORD_SCALE = 10000
     }
 
@@ -126,6 +132,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
     }
 
     private var activeSession: ActivePageSession? = null
+    private val pageLinksCache = LruCache<String, List<PdfPageLinkTarget>>(24)
 
     data class Cursor(val page: Int = 0, val character: Int = 0)
     data class Match(
@@ -155,7 +162,202 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
     }
 
     fun trimMemory() {
+        pageLinksCache.evictAll()
         workerExecutor.execute { closeSelectionSessionLocked() }
+    }
+
+    suspend fun loadOutline(
+        pages: List<PageEntity>,
+        fallback: String?
+    ): List<PdfOutlineEntry> = withContext(worker) {
+        val pdfNames = pages.mapNotNull { it.effectivePdfFileName(fallback) }.distinct()
+        if (pdfNames.isEmpty()) return@withContext emptyList()
+
+        val perPdfOutlines = ArrayList<Pair<String, List<PdfOutlineEntry>>>()
+        var nodeBudget = MAX_OUTLINE_NODES
+
+        for (fileName in pdfNames) {
+            ensureActive()
+            if (nodeBudget <= 0) break
+            val file = pdfFile(fileName)
+            if (!file.exists()) continue
+            var fd: ParcelFileDescriptor? = null
+            var doc: PdfDocument? = null
+            val entries = try {
+                fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                doc = core.newDocument(fd)
+                val rawBookmarks = runCatching { doc.getTableOfContents() }.getOrDefault(emptyList())
+                val visitedPtrs = HashSet<Long>()
+                var seq = 0
+                fun convert(
+                    bookmarks: List<PdfDocument.Bookmark>,
+                    depth: Int,
+                    baseDepth: Int
+                ): List<PdfOutlineEntry> {
+                    if (depth > MAX_OUTLINE_DEPTH || nodeBudget <= 0 || bookmarks.isEmpty()) {
+                        return emptyList()
+                    }
+                    val list = ArrayList<PdfOutlineEntry>(bookmarks.size)
+                    for (bm in bookmarks) {
+                        if (nodeBudget <= 0) break
+                        val ptr = bm.mNativePtr
+                        if (ptr != 0L && !visitedPtrs.add(ptr)) continue
+                        nodeBudget--
+                        val pdfIdx = bm.pageIdx.toInt().coerceAtLeast(0)
+                        val title = bm.title?.trim().orEmpty().ifEmpty { "Page ${pdfIdx + 1}" }
+                        val mappedPage = PdfNavigationHelper.mapPdfPageToNotebookIndex(
+                            pages = pages,
+                            fallbackPdfFileName = fallback,
+                            pdfFileName = fileName,
+                            pdfPageIndex = pdfIdx
+                        )
+                        val id = "$fileName:${seq++}:$pdfIdx"
+                        val children = convert(bm.children, depth + 1, baseDepth)
+                        list.add(
+                            PdfOutlineEntry(
+                                id = id,
+                                title = title,
+                                pdfFileName = fileName,
+                                pdfPageIndex = pdfIdx,
+                                notebookPageIndex = mappedPage,
+                                depth = baseDepth + depth,
+                                children = children
+                            )
+                        )
+                    }
+                    return list
+                }
+                convert(rawBookmarks, depth = 0, baseDepth = 0)
+            } catch (_: Throwable) {
+                emptyList()
+            } finally {
+                runCatching { doc?.close() }
+                runCatching { fd?.close() }
+            }
+            if (entries.isNotEmpty()) {
+                perPdfOutlines.add(fileName to entries)
+            }
+        }
+
+        when {
+            perPdfOutlines.isEmpty() -> emptyList()
+            perPdfOutlines.size == 1 -> perPdfOutlines[0].second
+            else -> perPdfOutlines.mapIndexed { idx, (fileName, rootEntries) ->
+                val firstNotebookPage = pages.indexOfFirst { it.effectivePdfFileName(fallback) == fileName }
+                    .takeIf { it >= 0 }
+                val bumped = bumpOutlineDepth(rootEntries, delta = 1)
+                PdfOutlineEntry(
+                    id = "pdf-group:$idx:$fileName",
+                    title = "Inserted PDF ${idx + 1}",
+                    pdfFileName = fileName,
+                    pdfPageIndex = 0,
+                    notebookPageIndex = firstNotebookPage,
+                    depth = 0,
+                    children = bumped
+                )
+            }
+        }
+    }
+
+    private fun bumpOutlineDepth(entries: List<PdfOutlineEntry>, delta: Int): List<PdfOutlineEntry> =
+        entries.map { entry ->
+            entry.copy(
+                depth = entry.depth + delta,
+                children = if (entry.children.isEmpty()) emptyList() else bumpOutlineDepth(entry.children, delta)
+            )
+        }
+
+    suspend fun loadPageLinks(
+        pageEntity: PageEntity,
+        fallback: String?
+    ): List<PdfPageLinkTarget> = withContext(worker) {
+        val name = pageEntity.effectivePdfFileName(fallback) ?: return@withContext emptyList()
+        val pdfIdx = pageEntity.pdfPageIndex ?: return@withContext emptyList()
+        val cacheKey = "$name:$pdfIdx"
+        pageLinksCache.get(cacheKey)?.let { return@withContext it }
+
+        val file = pdfFile(name)
+        if (!file.exists()) return@withContext emptyList()
+
+        val result = ArrayList<PdfPageLinkTarget>()
+        val existingSession = activeSession?.takeIf { it.fileName == name && it.pdfPageIndex == pdfIdx }
+        var fd: ParcelFileDescriptor? = null
+        var doc: PdfDocument? = null
+        var openedPage: PdfPage? = null
+        try {
+            val page = if (existingSession != null) {
+                existingSession.page
+            } else {
+                fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                doc = core.newDocument(fd)
+                openedPage = doc.openPage(pdfIdx)
+                openedPage
+            }
+
+            // 1. Embedded PDF link annotations (internal jumps + explicit URIs)
+            val annotLinks = runCatching { page.getPageLinks() }.getOrDefault(emptyList())
+            for (link in annotLinks) {
+                val mapped = mapNormalizedRect(page, link.bounds) ?: continue
+                val destIdx = link.destPageIdx?.takeIf { it >= 0 }
+                val uri = PdfNavigationHelper.normalizeExternalUri(link.uri)
+                if (destIdx != null || uri != null) {
+                    result.add(PdfPageLinkTarget(boundsNorm = mapped, destPdfPageIndex = destIdx, uri = uri))
+                }
+            }
+
+            // 2. Plain-text URLs detected by PDFium
+            val textPageToUse = existingSession?.text ?: runCatching { page.openTextPage() }.getOrNull()
+            try {
+                if (textPageToUse != null) {
+                    runCatching {
+                        textPageToUse.loadWebLink().use { webLinks ->
+                            val count = webLinks.countWebLinks().coerceIn(0, MAX_WEB_LINKS_PER_PAGE)
+                            for (i in 0 until count) {
+                                val rawUrl = runCatching { webLinks.getURL(i, MAX_WEB_LINK_URL_CHARS) }.getOrNull()
+                                val uri = PdfNavigationHelper.normalizeExternalUri(rawUrl) ?: continue
+                                val rectCount = webLinks.countRects(i).coerceIn(0, MAX_WEB_LINK_RECTS)
+                                for (r in 0 until rectCount) {
+                                    val rawRect = runCatching { webLinks.getRect(i, r) }.getOrNull() ?: continue
+                                    val mapped = mapNormalizedRect(page, rawRect) ?: continue
+                                    val duplicate = result.any { existing ->
+                                        existing.uri == uri && RectF.intersects(existing.boundsNorm, mapped)
+                                    }
+                                    if (!duplicate) {
+                                        result.add(PdfPageLinkTarget(boundsNorm = mapped, destPdfPageIndex = null, uri = uri))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } finally {
+                if (existingSession == null) {
+                    runCatching { textPageToUse?.close() }
+                }
+            }
+        } catch (_: Throwable) {
+            return@withContext emptyList()
+        } finally {
+            if (existingSession == null) {
+                runCatching { openedPage?.close() }
+                runCatching { doc?.close() }
+                runCatching { fd?.close() }
+            }
+        }
+
+        pageLinksCache.put(cacheKey, result)
+        result
+    }
+
+    private fun mapNormalizedRect(page: PdfPage, rect: RectF): RectF? {
+        val mapped = page.mapRectToDevice(0, 0, COORD_SCALE, COORD_SCALE, 0, rect)
+        val normalized = RectF(
+            mapped.left / COORD_SCALE.toFloat(),
+            mapped.top / COORD_SCALE.toFloat(),
+            mapped.right / COORD_SCALE.toFloat(),
+            mapped.bottom / COORD_SCALE.toFloat()
+        ).apply { sort() }
+        return normalized.takeIf { it.width() > 0f && it.height() > 0f }
     }
 
     private fun getOrOpenSessionLocked(pageEntity: PageEntity, fallback: String?): ActivePageSession {

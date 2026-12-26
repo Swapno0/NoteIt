@@ -104,13 +104,17 @@ object StrokeCanvasRenderer {
             runCatching { CanvasStrokeRenderer.create(sharedTextureStore) }.getOrNull()
         }
     }
-    private val offscreenInkRendererLock = Any()
-    private val offscreenInkRenderer: CanvasStrokeRenderer? by lazy {
-        if (!InkRuntime.isAvailable) {
-            null
-        } else {
-            runCatching { CanvasStrokeRenderer.create(sharedTextureStore) }.getOrNull()
+    private val offscreenInkRendererThreadLocal = ThreadLocal<CanvasStrokeRenderer?>()
+    private fun getOffscreenInkRenderer(): CanvasStrokeRenderer? {
+        if (!InkRuntime.isAvailable) return null
+        var renderer = offscreenInkRendererThreadLocal.get()
+        if (renderer == null) {
+            renderer = runCatching { CanvasStrokeRenderer.create(sharedTextureStore) }.getOrNull()
+            if (renderer != null) {
+                offscreenInkRendererThreadLocal.set(renderer)
+            }
         }
+        return renderer
     }
 
     private fun createImageCache(maxSizeKb: Int): LruCache<String, Bitmap> {
@@ -493,7 +497,7 @@ object StrokeCanvasRenderer {
 
         val isMainThread = Looper.myLooper() == Looper.getMainLooper()
         val renderer = if (useInkRenderer) {
-            if (isMainThread) inkStrokeRenderer else offscreenInkRenderer
+            if (isMainThread) inkStrokeRenderer else getOffscreenInkRenderer()
         } else {
             null
         }
@@ -518,16 +522,14 @@ object StrokeCanvasRenderer {
                     }
                     return
                 } else {
-                    val drawn = synchronized(offscreenInkRendererLock) {
-                        runCatching {
-                            canvas.save()
-                            try {
-                                renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
-                            } finally {
-                                canvas.restore()
-                            }
-                        }.isSuccess
-                    }
+                    val drawn = runCatching {
+                        canvas.save()
+                        try {
+                            renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                        } finally {
+                            canvas.restore()
+                        }
+                    }.isSuccess
                     if (drawn) return
                 }
             }

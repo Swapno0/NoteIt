@@ -120,9 +120,13 @@ object DriveSyncPlanner {
     const val KIND_SYNCED_BLOCKS = "synced_blocks"
     const val KIND_USER_DATABASE = "user_database"
     const val KIND_CALENDAR_EVENTS = "calendar_events"
+    const val KIND_NOTEBOOK_MANIFEST = "notebook_manifest"
+    const val KIND_NOTEBOOK_PAGE = "notebook_page"
+    const val KIND_NOTEBOOK_IMAGE = "notebook_image"
     const val PEN_PRESETS_FILE = "pen_presets.noteit.json"
     const val SYNCED_BLOCKS_FILE = "synced_blocks.noteit.json"
     const val NOTEBOOK_GZ_SUFFIX = ".noteit.gz"
+    const val NOTEBOOK_MANIFEST_GZ_SUFFIX = ".manifest.gz"
     const val DATABASE_GZ_PREFIX = "db_"
     const val FOLDERS_INDEX_GZ_FILE = "folders_index.noteit.gz"
     const val PEN_PRESETS_GZ_FILE = "pen_presets.noteit.gz"
@@ -137,7 +141,9 @@ object DriveSyncPlanner {
         KIND_PEN_PRESETS,
         KIND_SYNCED_BLOCKS,
         KIND_USER_DATABASE,
-        KIND_CALENDAR_EVENTS
+        KIND_CALENDAR_EVENTS,
+        KIND_NOTEBOOK_PAGE,
+        KIND_NOTEBOOK_IMAGE
     )
     private val SPECIAL_FILES = setOf(
         PEN_PRESETS_FILE,
@@ -158,7 +164,10 @@ object DriveSyncPlanner {
                 item.itemKind !in SPECIAL_KINDS &&
                 item.name !in SPECIAL_FILES &&
                 !item.name.startsWith(DATABASE_GZ_PREFIX) &&
-                (item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_GZ_SUFFIX))
+                (item.itemKind == KIND_NOTEBOOK_MANIFEST ||
+                    item.name.endsWith(NOTEBOOK_MANIFEST_GZ_SUFFIX) ||
+                    item.itemKind == "notebook" ||
+                    item.name.endsWith(NOTEBOOK_GZ_SUFFIX))
         }
     }
 
@@ -231,7 +240,11 @@ object DriveSyncPlanner {
                 item.itemKind !in SPECIAL_KINDS &&
                 item.name !in SPECIAL_FILES &&
                 !item.name.startsWith(DATABASE_GZ_PREFIX) &&
-                (item.mimeType == MIME_FOLDER || item.itemKind == "notebook" || item.name.endsWith(NOTEBOOK_SUFFIX))
+                (item.mimeType == MIME_FOLDER ||
+                    item.itemKind == KIND_NOTEBOOK_MANIFEST ||
+                    item.name.endsWith(NOTEBOOK_MANIFEST_GZ_SUFFIX) ||
+                    item.itemKind == "notebook" ||
+                    item.name.endsWith(NOTEBOOK_SUFFIX))
         }
         return hasRemoteLibrary
     }

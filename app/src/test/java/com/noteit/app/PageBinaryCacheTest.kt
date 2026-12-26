@@ -18,7 +18,11 @@ import org.junit.Assert.assertNull
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.zip.GZIPInputStream
+import java.util.zip.GZIPOutputStream
 
 class PageBinaryCacheTest {
 
@@ -149,5 +153,56 @@ class PageBinaryCacheTest {
         badFile.writeBytes(byteArrayOf(0x01, 0x02, 0x03, 0x04, 0x05))
 
         assertNull(PageBinaryCache.readIfFresh("page-3", "@file:page-3.json.gz?v=1"))
+    }
+
+    @Test
+    fun `stream codec round trips over gzip and rejects truncated stream`() {
+        val content = PageContent(
+            strokes = listOf(
+                InkStroke(
+                    id = "s-gz",
+                    toolType = ToolType.FOUNTAIN,
+                    colorArgb = 0xFF112233,
+                    strokeWidth = 2.5f,
+                    points = listOf(
+                        StrokePoint(5f, 6f, 0.4f, 1000L, 0.2f, 0.8f),
+                        StrokePoint(15f, 26f, 0.7f, 1016L, 0.25f, 0.9f)
+                    )
+                )
+            ),
+            blocks = listOf(
+                CanvasBlock(
+                    id = "blk-gz",
+                    blockType = BlockType.CALLOUT,
+                    x = 10f,
+                    y = 20f,
+                    width = 300f,
+                    height = 100f,
+                    title = "Stream",
+                    body = "Compressed binary",
+                    color = NotionColor.BLUE
+                )
+            )
+        )
+
+        val baos = ByteArrayOutputStream()
+        GZIPOutputStream(baos).use { gz ->
+            PageBinaryCache.writeContentToStream(gz, content)
+            gz.finish()
+        }
+        val bytes = baos.toByteArray()
+
+        val decoded = GZIPInputStream(ByteArrayInputStream(bytes)).use { gz ->
+            PageBinaryCache.readContentFromStream(gz, expectedStamp = null)
+        }
+        assertEquals(content, decoded)
+
+        val truncated = bytes.copyOf(bytes.size / 2)
+        val decodedBad = runCatching {
+            GZIPInputStream(ByteArrayInputStream(truncated)).use { gz ->
+                PageBinaryCache.readContentFromStream(gz, expectedStamp = null)
+            }
+        }.getOrNull()
+        assertNull(decodedBad)
     }
 }

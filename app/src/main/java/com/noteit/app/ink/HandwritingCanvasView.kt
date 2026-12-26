@@ -89,7 +89,9 @@ data class PagePreviewData(
     val paperColorHex: String,
     val content: PageContent,
     val pdfBitmap: Bitmap? = null,
-    val rasterBitmap: Bitmap? = null
+    val rasterBitmap: Bitmap? = null,
+    val pdfFile: File? = null,
+    val pdfPageIndex: Int? = null
 )
 
 data class CapturedRegion(
@@ -297,6 +299,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 var mutatedAny = false
 
                 if (currentPageModels.isNotEmpty()) {
+                    lockActivePageForEditing(invalidateIfNewlyLocked = false)
                     val previous = pageContent
                     val existingIds = previous.strokes.mapTo(HashSet(previous.strokes.size)) { it.id }
                     val freshCurrent = currentPageModels.filter { it.id !in existingIds }
@@ -419,6 +422,68 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val textLayerNode: RenderNode? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         RenderNode("NoteItText")
     } else null
+    var pageTileCache: PageTileCache? = null
+    var showTileGridOverlay: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                invalidate()
+            }
+        }
+    private var currentPdfFile: File? = null
+    private var currentPdfPageIndex: Int? = null
+    private val tileDrawPaint = Paint().apply {
+        isAntiAlias = false
+        isFilterBitmap = true
+    }
+    private val tileSrcRect = android.graphics.Rect()
+    private val tileDstRect = android.graphics.Rect()
+    private val tileFallbackSrc = android.graphics.Rect()
+    private val tileDebugHitPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 34, 197, 94)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+    }
+    private val tileDebugFallbackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 245, 158, 11)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+    }
+    private val tileDebugMissPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(210, 239, 68, 68)
+        style = Paint.Style.STROKE
+        strokeWidth = 2f * resources.displayMetrics.density
+    }
+    private val tileDebugBadgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.argb(180, 15, 23, 42)
+        style = Paint.Style.FILL
+    }
+    private val tileDebugTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = Color.WHITE
+        textSize = 11f * resources.displayMetrics.scaledDensity
+        typeface = android.graphics.Typeface.MONOSPACE
+    }
+    private data class PdfTileTrackedPageState(
+        var pdfFilePath: String?,
+        var pdfPageIndex: Int?,
+        var pdfIdentity: Int,
+        var width: Float,
+        var height: Float,
+        var epoch: Long
+    )
+    private var tileNextEpoch: Long = 1L
+    private val tileTrackedPages = object : LinkedHashMap<String, PdfTileTrackedPageState>(16, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, PdfTileTrackedPageState>?): Boolean = size > 12
+    }
+    private var editingLockedPageId: String? = null
+    private var lastSetPagesAccepted = true
+    private var lastViewportClampedX = false
+    private var lastViewportClampedY = false
+    private val scratchCurrentBounds = RectF()
+    private val scratchVisitA = RectF()
+    private val scratchVisitB = RectF()
+    private val scratchMoveBounds = RectF()
+    private val scratchFocusNeighbor = RectF()
     private var pageSheetNodes: RenderNodeLruPolicy<String, PooledPageSheetNode> = createPageSheetNodePool(5)
     private var cacheWarmVersion = 0L
     private var imageLoadedGeneration = 0L
@@ -494,6 +559,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var recordedBgImages: List<com.noteit.app.model.CanvasImage> = emptyList()
     private var recordedBgBlocks: List<CanvasBlock> = emptyList()
     private var recordedBgDark = false
+    private var recordedBgPdfDarkMode = false
+    private var recordedBgSkipPaper = false
+    private var pdfDarkMode = false
     private var recordedShapesWidth = -1
     private var recordedShapesHeight = -1
     private var recordedShapesList: List<CanvasShape> = emptyList()
@@ -501,6 +569,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var recordedTextHeight = -1
     private var recordedTextList: List<CanvasTextBox> = emptyList()
     private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pdfDisplayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+    private val pdfTileFallbackPaint = Paint(Paint.FILTER_BITMAP_FLAG)
     private val pageRasterPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val activeRasterRect = RectF()
     private val sheetRasterRect = RectF()
@@ -679,6 +749,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     var onToggleBlockTab: ((blockId: String, tabIndex: Int) -> Unit)? = null
     var onToggleBlockExpand: ((blockId: String) -> Unit)? = null
     var onReferenceLinkClicked: ((notebookId: String, pageIndex: Int) -> Unit)? = null
+    var onPdfPageTap: ((pageId: String, normX: Float, normY: Float) -> Unit)? = null
     var onFocusPage: (Int, PageContent) -> Unit = { _, _ -> }
     var onPullAddPage: ((template: PaperTemplate, paperColorHex: String) -> Unit)? = null
     var onMoveSelectionToPage: ((sourcePageIndex: Int, targetPageIndex: Int, selection: SelectionSet, dx: Float, dy: Float) -> Unit)? = null
@@ -811,6 +882,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     @OptIn(ExperimentalInkHandoffApi::class)
     private fun flushWetStrokesBeforeTransform() {
+        if (activeWetStrokeId == null && activeInkMeta.isEmpty()) return
         val wetView = inProgressStrokesView ?: return
         if (!InkRuntime.isAvailable) return
         val hasWet = runCatching {
@@ -820,6 +892,19 @@ class HandwritingCanvasView(context: Context) : View(context) {
             // Non-blocking handoff request only; blocking flush() stalls the UI thread during scroll/pan.
             runCatching { wetView.requestHandoff() }
         }
+    }
+
+    fun setPdfDarkMode(enabled: Boolean) {
+        if (enabled == pdfDarkMode) return
+        pdfDarkMode = enabled
+        val filter = if (enabled) com.noteit.app.pdf.PdfDarkModeFilter.colorFilter else null
+        pdfDisplayPaint.colorFilter = filter
+        pdfTileFallbackPaint.colorFilter = filter
+        pageTileCache?.evictPdfTiles()
+        pageSheetNodes.clear()
+        bgImageDirty = true
+        cacheDirty = true
+        invalidate()
     }
 
     fun configurePage(
@@ -849,6 +934,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun setContent(content: PageContent, version: Long) {
+        if (!lastSetPagesAccepted) return
         val resolvedContent = pendingStrokeBuffer.reconcileContent(
             pageKey = currentPageTarget().key,
             incoming = content,
@@ -862,10 +948,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
             return
         }
         if (version == contentVersion) return
+        if (contentVersion != -1L) {
+            lockActivePageForEditing(invalidateIfNewlyLocked = false)
+        }
         pageContent = resolvedContent
         contentVersion = version
         cacheDirty = true
         invalidate()
+    }
+
+    private fun lockActivePageForEditing(invalidateIfNewlyLocked: Boolean = false) {
+        val pid = currentPageId ?: return
+        if (editingLockedPageId != pid) {
+            editingLockedPageId = pid
+            if (invalidateIfNewlyLocked) invalidate()
+        }
     }
 
     fun setToolConfig(config: CanvasToolConfig) {
@@ -966,11 +1063,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
         lookup: (Int) -> PagePreviewData?,
         images: File?,
         jumpToken: Int = lastAppliedJumpToken
-    ) {
+    ): Boolean {
         val lookupChanged = pageAt !== lookup
         pageAt = lookup
         imageDir = images
-        val sheet = lookup(index) ?: return
+        val sheet = lookup(index) ?: run {
+            lastSetPagesAccepted = false
+            return false
+        }
         val decision = PageJumpPolicy.decide(
             requestedIndex = index,
             requestedPageId = sheet.pageId,
@@ -979,12 +1079,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
             jumpToken = jumpToken,
             lastAppliedJumpToken = lastAppliedJumpToken
         )
-        if (decision == PageJumpAction.IGNORE_STALE_INDEX) {
+        if (!PageJumpPolicy.shouldApplyContent(decision)) {
+            lastSetPagesAccepted = false
             if (lookupChanged) invalidate()
-            return
+            return false
         }
+        lastSetPagesAccepted = true
         val switchedSheet = decision == PageJumpAction.JUMP_AND_RESET || decision == PageJumpAction.REBIND_SHEET
         if (switchedSheet) {
+            editingLockedPageId = null
             pendingFocusSync = false
             cancelPagePress()
             resetPdfTextGestureState()
@@ -1002,6 +1105,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         currentPageIndex = index
         currentPageId = sheet.pageId
+        currentPdfFile = sheet.pdfFile
+        currentPdfPageIndex = sheet.pdfPageIndex
         lastAppliedJumpToken = jumpToken
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
         if (decision == PageJumpAction.JUMP_AND_RESET) {
@@ -1009,18 +1114,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
         } else if (lookupChanged || decision == PageJumpAction.REBIND_SHEET) {
             invalidate()
         }
+        return true
     }
 
     private fun fitScale(w: Float, h: Float): Float =
         min((width - 48f).coerceAtLeast(100f) / w, (height - 48f).coerceAtLeast(100f) / h)
 
-    private fun currentBounds(): RectF {
+    private fun fillCurrentBounds(out: RectF): RectF {
         val scale = baseFitScale * viewScale
-        return RectF(panX, panY, panX + pageWidth * scale, panY + pageHeight * scale)
+        out.set(panX, panY, panX + pageWidth * scale, panY + pageHeight * scale)
+        return out
     }
 
     // Use the same geometry for drawing, hit testing and changing the active sheet.
-    private fun neighborBounds(from: RectF, sheet: PagePreviewData, step: Int): RectF {
+    private fun fillNeighborBounds(from: RectF, sheet: PagePreviewData, step: Int, out: RectF): RectF {
         val scale = fitScale(sheet.widthPt, sheet.heightPt) * viewScale
         val w = sheet.widthPt * scale
         val h = sheet.heightPt * scale
@@ -1034,22 +1141,27 @@ class HandwritingCanvasView(context: Context) : View(context) {
             step > 0 -> from.bottom + gap
             else -> from.top - gap - h
         }
-        return RectF(x, y, x + w, y + h)
+        out.set(x, y, x + w, y + h)
+        return out
     }
 
     private inline fun visitNeighbors(visit: (Int, PagePreviewData, RectF) -> Unit) {
         for (step in -1..1 step 2) {
-            var bounds = currentBounds()
+            var cur = fillCurrentBounds(scratchVisitA)
+            var next = scratchVisitB
             var index = currentPageIndex
             while (true) {
-                val start = if (horizontal) bounds.left else bounds.top
-                val end = if (horizontal) bounds.right else bounds.bottom
+                val start = if (horizontal) cur.left else cur.top
+                val end = if (horizontal) cur.right else cur.bottom
                 if (step < 0 && start <= gap) break
                 if (step > 0 && end + gap >= (if (horizontal) width else height)) break
                 index += step
                 val sheet = pageAt(index) ?: break
-                bounds = neighborBounds(bounds, sheet, step)
-                visit(index, sheet, bounds)
+                fillNeighborBounds(cur, sheet, step, next)
+                visit(index, sheet, next)
+                val tmp = cur
+                cur = next
+                next = tmp
             }
         }
     }
@@ -1057,8 +1169,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun focusSheet(index: Int, sheet: PagePreviewData, bounds: RectF, deferComposeSync: Boolean = false) {
         finalizeOrCancelPageTransientWorkBeforeSwitch()
         flushWetStrokesBeforeTransform()
+        editingLockedPageId = null
         currentPageIndex = index
         currentPageId = sheet.pageId
+        currentPdfFile = sheet.pdfFile
+        currentPdfPageIndex = sheet.pdfPageIndex
         contentVersion = -1L
         val zoom = viewScale
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, imageDir)
@@ -1085,7 +1200,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun focusAt(x: Float, y: Float): Boolean {
-        if (currentBounds().contains(x, y)) {
+        if (fillCurrentBounds(scratchCurrentBounds).contains(x, y)) {
             flushPendingFocusSync()
             return true
         }
@@ -1098,11 +1213,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
         return false
     }
 
+    private fun hintScrollFrameVelocity(velocityPxPerSec: Float) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            setFrameContentVelocity(velocityPxPerSec.coerceAtLeast(0f))
+        }
+    }
+
     private fun moveViewport(
         dx: Float,
         dy: Float,
         allowEndOverscroll: Boolean = false,
-        allowFocusSwitch: Boolean = true
+        allowFocusSwitch: Boolean = true,
+        invalidateView: Boolean = true
     ) {
         if (dx != 0f || dy != 0f) {
             flushWetStrokesBeforeTransform()
@@ -1113,7 +1235,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (allowFocusSwitch) {
             val center = (if (horizontal) width else height) / 2f
             while (true) {
-                val bounds = currentBounds()
+                val bounds = fillCurrentBounds(scratchMoveBounds)
                 val start = if (horizontal) bounds.left else bounds.top
                 val end = if (horizontal) bounds.right else bounds.bottom
                 val step = when {
@@ -1124,10 +1246,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 val index = currentPageIndex + step
                 val sheet = pageAt(index) ?: break
                 val scrollingNow = isFingerSwipingPage || !panFlingScroller.isFinished
-                focusSheet(index, sheet, neighborBounds(bounds, sheet, step), deferComposeSync = scrollingNow)
+                focusSheet(
+                    index,
+                    sheet,
+                    fillNeighborBounds(bounds, sheet, step, scratchFocusNeighbor),
+                    deferComposeSync = scrollingNow
+                )
             }
         }
-        val bounds = currentBounds()
+        val unclampedPanX = panX
+        val unclampedPanY = panY
+        val bounds = fillCurrentBounds(scratchMoveBounds)
         val marginX = min(24f, (width - bounds.width()) / 2f).coerceAtLeast(0f)
         val marginY = min(24f, (height - bounds.height()) / 2f).coerceAtLeast(0f)
         val centerX = (width - bounds.width()) / 2f
@@ -1139,6 +1268,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val minPanY = min(centerY, 2 * centerY - marginY)
         if (!horizontal || isLastPage) panX = max(panX, minPanX)
         if (horizontal || isLastPage) panY = max(panY, minPanY)
+        lastViewportClampedX = panX != unclampedPanX
+        lastViewportClampedY = panY != unclampedPanY
 
         if (allowEndOverscroll && isLastPage) {
             val deltaTowardEnd = if (!horizontal) -dy else -dx
@@ -1159,18 +1290,46 @@ class HandwritingCanvasView(context: Context) : View(context) {
             endOverscrollPx = 0f
             pullAddArmedHapticFired = false
         }
-        invalidate()
+        if (invalidateView) invalidate()
+    }
+
+    private fun stopPanFling() {
+        panFlingScroller.forceFinished(true)
+        wasFlinging = false
     }
 
     override fun computeScroll() {
         if (panFlingScroller.computeScrollOffset()) {
+            val wasAlreadyFlinging = wasFlinging
             wasFlinging = true
             val x = panFlingScroller.currX
             val y = panFlingScroller.currY
-            moveViewport((x - lastFlingX).toFloat(), (y - lastFlingY).toFloat())
+            val dx = (x - lastFlingX).toFloat()
+            val dy = (y - lastFlingY).toFloat()
+            moveViewport(dx, dy, invalidateView = false)
             lastFlingX = x
             lastFlingY = y
-            postInvalidateOnAnimation()
+            val minVel = 60f * resources.displayMetrics.density
+            val velocity = panFlingScroller.currVelocity
+            val shouldStop = PageFlingPolicy.shouldStopFling(
+                dx = dx,
+                dy = dy,
+                clampedX = lastViewportClampedX,
+                clampedY = lastViewportClampedY,
+                horizontal = horizontal,
+                zoomedIn = viewScale > 1.001f,
+                wasAlreadyFlinging = wasAlreadyFlinging,
+                currVelocityPxPerSec = velocity,
+                minVelocityPxPerSec = minVel
+            )
+            if (shouldStop) {
+                stopPanFling()
+                flushPendingFocusSync()
+                invalidate()
+            } else {
+                hintScrollFrameVelocity(velocity)
+                postInvalidateOnAnimation()
+            }
         } else if (wasFlinging) {
             wasFlinging = false
             flushPendingFocusSync()
@@ -1179,7 +1338,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     fun resetZoom() {
-        panFlingScroller.forceFinished(true)
+        stopPanFling()
         recomputeFitTransform(resetZoom = true)
         onZoomChanged?.invoke(100)
         invalidate()
@@ -1275,14 +1434,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas: Canvas,
         isDarkPaper: Boolean,
         strokeToScreenMatrix: Matrix = identityMatrix,
-        viewportBounds: RectF? = null
+        viewportBounds: RectF? = null,
+        skipPaperBackground: Boolean = false
     ) {
-        val pdf = pdfBackgroundBitmap
-        if (pdf != null && !pdf.isRecycled) {
-            canvas.drawColor(Color.WHITE)
-            canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
-        } else {
-            PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
+        if (!skipPaperBackground) {
+            val pdf = pdfBackgroundBitmap
+            if (pdf != null && !pdf.isRecycled) {
+                canvas.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
+                canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfDisplayPaint)
+            } else {
+                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
+            }
         }
         StrokeCanvasRenderer.renderPageContent(
             canvas = canvas,
@@ -1295,7 +1457,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
-    private fun drawChunkedPageLayers(canvas: Canvas, isDarkPaper: Boolean, totalScale: Float) {
+    private fun drawChunkedPageLayers(
+        canvas: Canvas,
+        isDarkPaper: Boolean,
+        totalScale: Float,
+        skipPaperBackground: Boolean = false
+    ) {
         val w = ceil(pageWidth).toInt().coerceAtLeast(1)
         val h = ceil(pageHeight).toInt().coerceAtLeast(1)
         renderNodeScaleMatrix.setScale(totalScale, totalScale)
@@ -1303,43 +1470,50 @@ class HandwritingCanvasView(context: Context) : View(context) {
         // 1. Background + PDF + images + Notion blocks
         // Do NOT include general `cacheDirty` here — ordinary pen strokes must never re-record the background layer.
         val bgNode = backgroundLayerNode ?: return
-        val bgInvalid = bgImageDirty || !bgNode.hasDisplayList() ||
-            recordedBgWidth != w || recordedBgHeight != h ||
-            recordedBgTemplate != paperTemplate || recordedBgColorHex != paperColorHex ||
-            recordedBgPdf !== pdfBackgroundBitmap ||
-            recordedBgImages != pageContent.images || recordedBgBlocks != pageContent.blocks ||
-            recordedBgDark != isDarkPaper
-        if (bgInvalid) {
-            bgNode.setPosition(0, 0, w, h)
-            bgNode.clipToBounds = true
-            val c = bgNode.beginRecording(w, h)
-            try {
-                val pdf = pdfBackgroundBitmap
-                if (pdf != null && !pdf.isRecycled) {
-                    c.drawColor(Color.WHITE)
-                    c.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
-                } else {
-                    PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex)
+        if (!skipPaperBackground || pageContent.images.isNotEmpty() || pageContent.blocks.isNotEmpty()) {
+            val bgInvalid = bgImageDirty || !bgNode.hasDisplayList() ||
+                recordedBgWidth != w || recordedBgHeight != h ||
+                recordedBgTemplate != paperTemplate || recordedBgColorHex != paperColorHex ||
+                recordedBgPdf !== pdfBackgroundBitmap ||
+                recordedBgImages != pageContent.images || recordedBgBlocks != pageContent.blocks ||
+                recordedBgDark != isDarkPaper || recordedBgPdfDarkMode != pdfDarkMode ||
+                recordedBgSkipPaper != skipPaperBackground
+            if (bgInvalid) {
+                bgNode.setPosition(0, 0, w, h)
+                bgNode.clipToBounds = true
+                val c = bgNode.beginRecording(w, h)
+                try {
+                    if (!skipPaperBackground) {
+                        val pdf = pdfBackgroundBitmap
+                        if (pdf != null && !pdf.isRecycled) {
+                            c.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
+                            c.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfDisplayPaint)
+                        } else {
+                            PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex)
+                        }
+                    }
+                    val dir = imageDir
+                    if (dir != null) {
+                        pageContent.images.forEach { img -> StrokeCanvasRenderer.drawImage(c, img, dir) }
+                    }
+                    pageContent.blocks.forEach { block -> StrokeCanvasRenderer.drawBlock(c, block, isDarkPaper) }
+                } finally {
+                    bgNode.endRecording()
                 }
-                val dir = imageDir
-                if (dir != null) {
-                    pageContent.images.forEach { img -> StrokeCanvasRenderer.drawImage(c, img, dir) }
-                }
-                pageContent.blocks.forEach { block -> StrokeCanvasRenderer.drawBlock(c, block, isDarkPaper) }
-            } finally {
-                bgNode.endRecording()
+                bgImageDirty = false
+                recordedBgWidth = w
+                recordedBgHeight = h
+                recordedBgTemplate = paperTemplate
+                recordedBgColorHex = paperColorHex
+                recordedBgPdf = pdfBackgroundBitmap
+                recordedBgImages = pageContent.images
+                recordedBgBlocks = pageContent.blocks
+                recordedBgDark = isDarkPaper
+                recordedBgPdfDarkMode = pdfDarkMode
+                recordedBgSkipPaper = skipPaperBackground
             }
-            bgImageDirty = false
-            recordedBgWidth = w
-            recordedBgHeight = h
-            recordedBgTemplate = paperTemplate
-            recordedBgColorHex = paperColorHex
-            recordedBgPdf = pdfBackgroundBitmap
-            recordedBgImages = pageContent.images
-            recordedBgBlocks = pageContent.blocks
-            recordedBgDark = isDarkPaper
+            canvas.drawRenderNode(bgNode)
         }
-        canvas.drawRenderNode(bgNode)
 
         // 2. Partition strokes preserving relative order (highlighters beneath shapes & ink)
         val allStrokes = pageContent.strokes
@@ -1630,7 +1804,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         visitNeighbors { _, sheet, bounds -> drawAdjacentPageSheet(canvas, sheet, bounds) }
         updateMatrices()
-        val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
+        val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
 
         canvas.save()
         canvas.concat(drawMatrix)
@@ -1653,13 +1827,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
             backgroundLayerNode != null && shapesLayerNode != null && textLayerNode != null
         ) {
             if (!tryDrawActivePageFromPoolDuringScroll(canvas, isDarkPaper, totalScale)) {
-                drawChunkedPageLayers(canvas, isDarkPaper, totalScale)
+                val drewPdfTiles = tryDrawPdfBackgroundTiles(canvas, totalScale)
+                drawChunkedPageLayers(canvas, isDarkPaper, totalScale, skipPaperBackground = drewPdfTiles)
+                if (showTileGridOverlay && !drewPdfTiles) {
+                    drawVectorModeDebugBadge(canvas, totalScale)
+                }
             }
         } else {
+            val drewPdfTiles = tryDrawPdfBackgroundTiles(canvas, totalScale)
             screenBoundsRect.set(0f, 0f, width.toFloat(), height.toFloat())
             inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
             renderNodeScaleMatrix.setScale(totalScale, totalScale)
-            renderCommittedPageVector(canvas, isDarkPaper, renderNodeScaleMatrix, visiblePageRect)
+            renderCommittedPageVector(canvas, isDarkPaper, renderNodeScaleMatrix, visiblePageRect, skipPaperBackground = drewPdfTiles)
             cacheDirty = false
         }
 
@@ -2084,8 +2263,208 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun syncPdfTileMetadata(
+        tileCache: PageTileCache,
+        pageId: String
+    ): Long {
+        val pdfIdentity = pdfBackgroundBitmap?.let { System.identityHashCode(it) } ?: 0
+        val pdfFilePath = currentPdfFile?.absolutePath
+        val existing = tileTrackedPages[pageId]
+        if (existing == null) {
+            val epoch = ++tileNextEpoch
+            tileCache.invalidatePage(pageId)
+            tileTrackedPages[pageId] = PdfTileTrackedPageState(
+                pdfFilePath = pdfFilePath,
+                pdfPageIndex = currentPdfPageIndex,
+                pdfIdentity = pdfIdentity,
+                width = pageWidth,
+                height = pageHeight,
+                epoch = epoch
+            )
+            return epoch
+        }
+
+        val metadataChanged = existing.pdfFilePath != pdfFilePath ||
+            existing.pdfPageIndex != currentPdfPageIndex ||
+            (pdfFilePath == null && existing.pdfIdentity != pdfIdentity) ||
+            existing.width != pageWidth ||
+            existing.height != pageHeight
+
+        if (metadataChanged) {
+            val epoch = ++tileNextEpoch
+            tileCache.invalidatePage(pageId)
+            existing.pdfFilePath = pdfFilePath
+            existing.pdfPageIndex = currentPdfPageIndex
+            existing.pdfIdentity = pdfIdentity
+            existing.width = pageWidth
+            existing.height = pageHeight
+            existing.epoch = epoch
+        }
+        return existing.epoch
+    }
+
+    private fun tryDrawPdfBackgroundTiles(
+        canvas: Canvas,
+        totalScale: Float
+    ): Boolean {
+        // Strict firewall: GPU tiles are strictly for hardware-accelerated screen display of static PDF backgrounds.
+        if (!canvas.isHardwareAccelerated) return false
+        val tileCache = pageTileCache ?: return false
+        val pageId = currentPageId ?: return false
+        val hasPdf = pdfBackgroundBitmap != null || (currentPdfFile != null && currentPdfPageIndex != null)
+        if (!PageTileMath.shouldUseTiles(pageContent.strokes.size, hasPdf)) return false
+
+        val tileDark = pdfDarkMode
+        val zoomBucket = PageTileMath.selectZoomBucket(totalScale)
+        val pageEpoch = syncPdfTileMetadata(tileCache, pageId)
+        val generation = tileCache.updateActiveViewport(pageId, zoomBucket)
+
+        screenBoundsRect.set(0f, 0f, width.toFloat(), height.toFloat())
+        inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
+        val visible = PageTileMath.visibleTiles(
+            visLeftPt = visiblePageRect.left,
+            visTopPt = visiblePageRect.top,
+            visRightPt = visiblePageRect.right,
+            visBottomPt = visiblePageRect.bottom,
+            pageWidthPt = pageWidth,
+            pageHeightPt = pageHeight,
+            zoomBucket = zoomBucket
+        )
+        if (visible.isEmpty()) return false
+
+        val (cols, rows) = PageTileMath.gridDimensions(pageWidth, pageHeight, zoomBucket)
+        val spec = TileRenderSpec(
+            pageId = pageId,
+            pageWidthPt = pageWidth,
+            pageHeightPt = pageHeight,
+            contentVersion = pageEpoch,
+            pdfFile = currentPdfFile,
+            pdfPageIndex = currentPdfPageIndex,
+            fallbackPdfBitmap = pdfBackgroundBitmap,
+            pdfDarkMode = tileDark
+        )
+        val fallbackPdf = pdfBackgroundBitmap?.takeIf { !it.isRecycled }
+
+        // Draw static PDF background tiles in exact integer screen pixels.
+        canvas.save()
+        canvas.concat(inverseMatrix)
+        val pad = 4f * resources.displayMetrics.density
+        for (coord in visible) {
+            val bounds = PageTileMath.tileBounds(coord.col, coord.row, zoomBucket, pageWidth, pageHeight)
+            val screenRect = PageTileMath.snapTileScreenRect(
+                col = coord.col,
+                row = coord.row,
+                cols = cols,
+                rows = rows,
+                zoomBucket = zoomBucket,
+                pageWidthPt = pageWidth,
+                pageHeightPt = pageHeight,
+                panX = panX,
+                panY = panY,
+                totalScale = totalScale
+            )
+            tileDstRect.set(screenRect.left, screenRect.top, screenRect.right, screenRect.bottom)
+            val key = TileKey(pageId, zoomBucket, coord.col, coord.row, darkMode = tileDark)
+            val hit = tileCache.getTile(key, pageEpoch)
+            val debugState: Int
+            if (hit != null) {
+                tileSrcRect.set(0, 0, hit.bitmap.width, hit.bitmap.height)
+                canvas.drawBitmap(hit.bitmap, tileSrcRect, tileDstRect, tileDrawPaint)
+                debugState = 0
+            } else {
+                val fb = tileCache.findFallbackTile(
+                    pageId = pageId,
+                    targetBucket = zoomBucket,
+                    targetBounds = bounds,
+                    pageWidthPt = pageWidth,
+                    pageHeightPt = pageHeight,
+                    minVersion = pageEpoch,
+                    darkMode = tileDark
+                )
+                if (fb != null) {
+                    val (fbEntry, fbSrcF) = fb
+                    tileFallbackSrc.set(
+                        fbSrcF.left.toInt().coerceIn(0, fbEntry.bitmap.width),
+                        fbSrcF.top.toInt().coerceIn(0, fbEntry.bitmap.height),
+                        ceil(fbSrcF.right).toInt().coerceIn(0, fbEntry.bitmap.width),
+                        ceil(fbSrcF.bottom).toInt().coerceIn(0, fbEntry.bitmap.height)
+                    )
+                    canvas.drawBitmap(fbEntry.bitmap, tileFallbackSrc, tileDstRect, tileDrawPaint)
+                    debugState = 1
+                } else if (fallbackPdf != null) {
+                    val sx = fallbackPdf.width.toFloat() / pageWidth.coerceAtLeast(1f)
+                    val sy = fallbackPdf.height.toFloat() / pageHeight.coerceAtLeast(1f)
+                    tileFallbackSrc.set(
+                        (bounds.left * sx).toInt().coerceIn(0, fallbackPdf.width),
+                        (bounds.top * sy).toInt().coerceIn(0, fallbackPdf.height),
+                        ceil(bounds.right * sx).toInt().coerceIn(0, fallbackPdf.width),
+                        ceil(bounds.bottom * sy).toInt().coerceIn(0, fallbackPdf.height)
+                    )
+                    canvas.drawBitmap(fallbackPdf, tileFallbackSrc, tileDstRect, pdfTileFallbackPaint)
+                    debugState = 1
+                } else {
+                    val bgColor = if (tileDark) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE
+                    val prevColor = tileDrawPaint.color
+                    tileDrawPaint.color = bgColor
+                    canvas.drawRect(tileDstRect, tileDrawPaint)
+                    tileDrawPaint.color = prevColor
+                    debugState = 2
+                }
+                tileCache.requestTile(
+                    key = key,
+                    spec = spec,
+                    generation = generation,
+                    preferHardware = true,
+                    onTileReady = { postInvalidateOnAnimation() }
+                )
+            }
+
+            if (showTileGridOverlay) {
+                val borderPaint = when (debugState) {
+                    0 -> tileDebugHitPaint
+                    1 -> tileDebugFallbackPaint
+                    else -> tileDebugMissPaint
+                }
+                canvas.drawRect(
+                    tileDstRect.left.toFloat(),
+                    tileDstRect.top.toFloat(),
+                    tileDstRect.right.toFloat(),
+                    tileDstRect.bottom.toFloat(),
+                    borderPaint
+                )
+                val label = "T(${coord.col},${coord.row}) ${zoomBucket}x"
+                val textW = tileDebugTextPaint.measureText(label)
+                val fm = tileDebugTextPaint.fontMetrics
+                val badgeH = (fm.descent - fm.ascent) + pad
+                val bx = tileDstRect.left + pad
+                val by = tileDstRect.top + pad
+                canvas.drawRoundRect(bx, by, bx + textW + pad * 2f, by + badgeH, 6f, 6f, tileDebugBadgeBgPaint)
+                canvas.drawText(label, bx + pad, by + pad * 0.5f - fm.ascent, tileDebugTextPaint)
+            }
+        }
+        canvas.restore()
+        return true
+    }
+
+    private fun drawVectorModeDebugBadge(canvas: Canvas, totalScale: Float) {
+        canvas.save()
+        canvas.concat(inverseMatrix)
+        val pad = 6f * resources.displayMetrics.density
+        val label = "VECTOR (${pageContent.strokes.size} strokes) · ${(totalScale * 100f).toInt()}%"
+        val textW = tileDebugTextPaint.measureText(label)
+        val fm = tileDebugTextPaint.fontMetrics
+        val bx = max(pad, panX + pad)
+        val by = max(pad, panY + pad)
+        val bh = (fm.descent - fm.ascent) + pad
+        canvas.drawRoundRect(bx, by, bx + textW + pad * 2f, by + bh, 8f, 8f, tileDebugBadgeBgPaint)
+        canvas.drawText(label, bx + pad, by + pad * 0.5f - fm.ascent, tileDebugTextPaint)
+        canvas.restore()
+    }
+
     private fun tryDrawActivePageFromRaster(canvas: Canvas): Boolean {
-        if (pdfBackgroundBitmap != null) return false
+        if (pdfBackgroundBitmap != null || currentPdfFile != null) return false
+        if (showTileGridOverlay) return false
+        if (editingLockedPageId != null && editingLockedPageId == currentPageId) return false
         if (!activeSelection.isEmpty || selectedBlockId != null || selectedImageId != null ||
             floatingBlock != null || floatingImage != null || lastEraserPoint != null ||
             pendingStrokeBuffer.hasPendingForPage(currentPageTarget().key)
@@ -2095,6 +2474,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val activeSheet = pageAt(currentPageIndex) ?: return false
         if (activeSheet.pageId != currentPageId) return false
         val raster = activeSheet.rasterBitmap?.takeIf { !it.isRecycled } ?: return false
+        if (!PageRasterCache.canDrawOnCanvas(raster, canvas)) return false
         val contentPendingLoad = pageContent.isEmpty
         if (viewScale > 1.15f && !contentPendingLoad) return false
         activeRasterRect.set(0f, 0f, pageWidth, pageHeight)
@@ -2174,9 +2554,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val c = entry.node.beginRecording(w, h)
         try {
             if (pdf != null) {
-                c.drawColor(Color.WHITE)
+                c.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
                 sheetPdfRect.set(0f, 0f, sheet.widthPt, sheet.heightPt)
-                c.drawBitmap(pdf, null, sheetPdfRect, pdfBitmapPaint)
+                c.drawBitmap(pdf, null, sheetPdfRect, pdfDisplayPaint)
             } else {
                 PageTemplateRenderer.drawTemplate(c, sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex)
             }
@@ -2188,7 +2568,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 strokeToScreenMatrix = adjacentScaleMatrix,
                 viewportBounds = null,
                 useInkRenderer = true,
-                allowSyncNativeBuild = true
+                allowSyncNativeBuild = false,
+                onNativeCacheMiss = onSheetNativeCacheMiss
             )
         } finally {
             entry.node.endRecording()
@@ -2210,10 +2591,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.clipRect(0f, 0f, w, h)
         val pdf = sheet.pdfBitmap?.takeIf { !it.isRecycled }
         val raster = if (pdf == null) sheet.rasterBitmap?.takeIf { !it.isRecycled } else null
-        val isDark = pdf == null && PaperColorPalette.isDarkPaper(sheet.paperColorHex)
+        val isDark = if (pdf != null) pdfDarkMode else PaperColorPalette.isDarkPaper(sheet.paperColorHex)
         val sheetScale = (bounds.width() / w).coerceAtLeast(0.1f)
 
-        if (raster != null) {
+        if (raster != null && PageRasterCache.canDrawOnCanvas(raster, canvas)) {
             sheetRasterRect.set(0f, 0f, w, h)
             canvas.drawBitmap(raster, null, sheetRasterRect, pageRasterPaint)
         } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && canvas.isHardwareAccelerated) {
@@ -2221,9 +2602,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
             canvas.drawRenderNode(pooled.node)
         } else {
             if (pdf != null) {
-                canvas.drawColor(Color.WHITE)
+                canvas.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
                 sheetPdfRect.set(0f, 0f, w, h)
-                canvas.drawBitmap(pdf, null, sheetPdfRect, pdfBitmapPaint)
+                canvas.drawBitmap(pdf, null, sheetPdfRect, pdfDisplayPaint)
             } else {
                 PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
             }
@@ -2395,11 +2776,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
         }
 
-        // Immediately claim touch stream & enable unbuffered low-latency dispatch on first contact!
+        // Immediately claim touch stream; keep unbuffered dispatch strictly for stylus so finger
+        // scrolling retains Android's 120 Hz VSync-aligned MotionEvent resampling.
         if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
-            panFlingScroller.forceFinished(true)
+            stopPanFling()
             parent?.requestDisallowInterceptTouchEvent(true)
-            runCatching { requestUnbufferedDispatch(event) }
+            if (findStylusPointerIndex(event) >= 0) {
+                runCatching { requestUnbufferedDispatch(event) }
+            }
         }
 
         // Priority 1: Scan ALL pointers for S-Pen / stylus — even if palm is already resting on the screen!
@@ -2668,6 +3052,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
     ) {
         currentPointerScreenX = event.getX(pointerIndex)
         currentPointerScreenY = event.getY(pointerIndex)
+        if (action == MotionEvent.ACTION_DOWN &&
+            (effectiveTool.isDrawingTool || effectiveTool == ToolType.ERASER || effectiveTool == ToolType.SHAPE)
+        ) {
+            // Warm GPU RenderNode chunks before pen-up so dense pages never switch mid-stroke.
+            lockActivePageForEditing(invalidateIfNewlyLocked = (pdfBackgroundBitmap == null && currentPdfFile == null))
+        }
         when (effectiveTool) {
             ToolType.HAND, ToolType.IMAGE -> handleFingerNavigation(event, px, py)
             ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL, ToolType.HIGHLIGHTER ->
@@ -2687,7 +3077,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             if (!isMultiTouchGesture) {
                 clearStylusHover()
                 cancelActiveStroke()
-                panFlingScroller.forceFinished(true)
+                stopPanFling()
                 velocityTracker?.recycle()
                 velocityTracker = null
                 isFingerSwipingPage = false
@@ -2704,10 +3094,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val fy = focusY(event)
             val dx = fx - lastPanFocusX
             val dy = fy - lastPanFocusY
-            moveViewport(dx, dy)
+            moveViewport(dx, dy, invalidateView = true)
+            hintScrollFrameVelocity(hypot(dx, dy) * 120f)
             lastPanFocusX = fx
             lastPanFocusY = fy
-            invalidate()
         }
 
         if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
@@ -2718,7 +3108,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun handleFingerNavigation(event: MotionEvent, px: Float, py: Float) {
         when (event.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
-                panFlingScroller.forceFinished(true)
+                stopPanFling()
                 velocityTracker?.recycle()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
 
@@ -2741,11 +3131,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
 
                 if (fingerMovedSignificantly) {
-                    moveViewport(event.x - lastPanFocusX, event.y - lastPanFocusY, allowEndOverscroll = true)
+                    val dx = event.x - lastPanFocusX
+                    val dy = event.y - lastPanFocusY
+                    moveViewport(dx, dy, allowEndOverscroll = true, invalidateView = true)
+                    hintScrollFrameVelocity(hypot(dx, dy) * 120f)
                 }
                 lastPanFocusX = event.x
                 lastPanFocusY = event.y
-                invalidate()
             }
             MotionEvent.ACTION_UP -> {
                 velocityTracker?.addMovement(event)
@@ -2809,6 +3201,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             if (selectedImageId != null) {
                                 selectedImageId = null
                                 onImageSelected?.invoke(null)
+                            }
+                            val pid = currentPageId
+                            if (pid != null && (pdfBackgroundBitmap != null || currentPdfFile != null) &&
+                                pageWidth > 0f && pageHeight > 0f
+                            ) {
+                                val normX = (px / pageWidth).coerceIn(0f, 1f)
+                                val normY = (py / pageHeight).coerceIn(0f, 1f)
+                                onPdfPageTap?.invoke(pid, normX, normY)
                             }
                         }
                     }
@@ -3082,7 +3482,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         blockGestureMoved = true
                         if (fromFingerNavigate) {
                             blockHandedOffToScroll = true
-                            panFlingScroller.forceFinished(true)
+                            stopPanFling()
                             velocityTracker?.recycle()
                             velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
                             swipeStartX = event.x
@@ -3404,7 +3804,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         py: Float,
         effectiveTool: ToolType
     ) {
-        val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
+        val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
         val pointerId = event.getPointerId(pointerIndex)
         val wetView = inProgressStrokesView
         val useNativeWet = wetView != null && InkRuntime.isAvailable
@@ -3635,6 +4035,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
                 clearLiveLayer()
                 val previous = pageContent
+                var committedStroke: InkStroke? = null
                 val updated = if (snapped != null) {
                     previous.copy(shapes = previous.shapes + snapped)
                 } else if (activePoints.isNotEmpty()) {
@@ -3649,6 +4050,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         points = activePoints.toList()
                     )
                     StrokeCanvasRenderer.getOrBuildStrokeGeometry(committed, isDarkPaper)
+                    committedStroke = committed
                     previous.copy(strokes = previous.strokes + committed)
                 } else {
                     previous
@@ -3656,6 +4058,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
                 activePoints.clear()
                 if (updated !== previous) {
+                    if (committedStroke != null) {
+                        pendingStrokeBuffer.addAll(currentPageTarget().key, listOf(committedStroke))
+                    }
                     pageContent = updated
                     cacheDirty = true
                     onContentMutated?.invoke(previous, updated)
@@ -3672,6 +4077,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private fun handleEraserTool(event: MotionEvent, pointerIndex: Int, action: Int, px: Float, py: Float) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
+                lockActivePageForEditing(invalidateIfNewlyLocked = false)
                 flushWetStrokesBeforeTransform()
                 eraseGestureGeneration++
                 pendingEraseSegments.clear()
@@ -3732,7 +4138,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val eraserMode = toolConfig.eraserMode
         val radius = toolConfig.eraserRadius
         val hlOnly = toolConfig.eraseHighlighterOnly
-        val isDarkPaper = pdfBackgroundBitmap == null && PaperColorPalette.isDarkPaper(paperColorHex)
+        val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
 
         eraseJobInFlight = true
         eraserExecutor.execute {
@@ -4331,6 +4737,7 @@ class HandwritingCanvasContainer(
     private val enableFrontBuffer: Boolean = true
 ) : FrameLayout(context) {
     val canvasView = HandwritingCanvasView(context)
+    var onPaneInteraction: (() -> Unit)? = null
     val inProgressStrokesView: InProgressStrokesView? = if (enableFrontBuffer) {
         InProgressStrokesView(context).apply {
             isClickable = false
@@ -4354,6 +4761,13 @@ class HandwritingCanvasContainer(
             )
             canvasView.attachInProgressStrokesView(wetView)
         }
+    }
+
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            onPaneInteraction?.invoke()
+        }
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun dispatchHoverEvent(event: MotionEvent): Boolean {
@@ -4411,7 +4825,12 @@ fun HandwritingCanvas(
     onCaptureDragEnd: (CapturedRegion, Float, Float) -> Unit = { _, _, _ -> },
     onCaptureDragCancel: () -> Unit = {},
     enableFrontBuffer: Boolean = true,
+    onPaneInteraction: (() -> Unit)? = null,
+    pageTileCache: PageTileCache? = null,
+    showTileGridOverlay: Boolean = false,
+    pdfDarkMode: Boolean = false,
     pdfTextOverlay: com.noteit.app.pdf.PdfTextOverlay? = null,
+    onPdfPageTap: ((pageId: String, normX: Float, normY: Float) -> Unit)? = null,
     onPdfSelectionHandleDrag: ((isStartHandle: Boolean, normX: Float, normY: Float) -> Unit)? = null,
     onPdfLongPressDrag: ((normX: Float, normY: Float) -> Unit)? = null,
     onPdfSelectionDragStateChanged: ((dragging: Boolean) -> Unit)? = null,
@@ -4436,22 +4855,29 @@ fun HandwritingCanvas(
         },
         update = { container ->
             containerRef[0] = container
+            container.onPaneInteraction = onPaneInteraction
             val view = container.canvasView
             view.onFocusPage = onFocusPage
             view.onScrollPageHint = onScrollPageHint
             view.onContentMutated = onContentMutated
             view.onStrokesCommittedToPage = onStrokesCommittedToPage
-            view.setPages(currentPageIndex, pageAt, imageDir, pageJumpToken)
+            val pageAccepted = view.setPages(currentPageIndex, pageAt, imageDir, pageJumpToken)
+            view.pageTileCache = pageTileCache
+            view.showTileGridOverlay = showTileGridOverlay
+            view.setPdfDarkMode(pdfDarkMode)
             view.setCacheWarmVersion(cacheWarmVersion)
             view.onMemoryTrimmed(memoryTrimGeneration)
             view.setToolConfig(toolConfig)
-            view.setContent(content, contentVersion)
+            if (pageAccepted) {
+                view.setContent(content, contentVersion)
+            }
             view.setSelection(selection)
             view.setSelectedBlockId(selectedBlockId)
             view.setSelectedImageId(selectedImageId)
             view.onSelectionChanged = onSelectionChanged
             view.onAlignmentLasso = onAlignmentLasso
             view.pdfTextOverlay = pdfTextOverlay
+            view.onPdfPageTap = onPdfPageTap
             view.onPdfSelectionHandleDrag = onPdfSelectionHandleDrag
             view.onPdfLongPressDrag = onPdfLongPressDrag
             view.onPdfSelectionDragStateChanged = onPdfSelectionDragStateChanged

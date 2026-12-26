@@ -1,5 +1,8 @@
 package com.noteit.app.ui.editor
 
+import com.noteit.app.model.CanvasBlock
+import com.noteit.app.model.CompactStrokePointList
+import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
 
 /**
@@ -31,6 +34,28 @@ object PageContentCacheBudgets {
         else -> 20 * MB
     }
 
+    internal fun estimateStrokeBytes(stroke: InkStroke): Long {
+        var bytes = if (stroke.points is CompactStrokePointList) {
+            128L + stroke.points.size * 8L
+        } else {
+            256L + stroke.points.size * 48L
+        }
+        stroke.inkInputBatchBase64?.let { bytes += it.length * 2L }
+        stroke.inkMeshBase64?.let { bytes += it.length * 2L }
+        return bytes
+    }
+
+    internal fun estimateBlockBytes(block: CanvasBlock): Long {
+        var bytes = 512L + block.title.length * 2L + block.body.length * 2L
+        for (tab in block.tabs) {
+            bytes += 128L + tab.title.length * 2L + tab.body.length * 2L
+        }
+        for (col in block.columns) {
+            bytes += 128L + col.header.length * 2L + col.body.length * 2L
+        }
+        return bytes
+    }
+
     /**
      * Estimates decoded JVM heap bytes of a [PageContent] instance so caches can hold many light
      * pages (~120–200+) while bounding memory cleanly on dense pages.
@@ -38,18 +63,10 @@ object PageContentCacheBudgets {
     fun estimatePageContentBytes(content: PageContent): Int {
         var bytes = 1024L // base PageContent + empty collections overhead
         for (stroke in content.strokes) {
-            bytes += 256L + stroke.points.size * 48L
-            stroke.inkInputBatchBase64?.let { bytes += it.length * 2L }
-            stroke.inkMeshBase64?.let { bytes += it.length * 2L }
+            bytes += estimateStrokeBytes(stroke)
         }
         for (block in content.blocks) {
-            bytes += 512L + block.title.length * 2L + block.body.length * 2L
-            for (tab in block.tabs) {
-                bytes += 128L + tab.title.length * 2L + tab.body.length * 2L
-            }
-            for (col in block.columns) {
-                bytes += 128L + col.header.length * 2L + col.body.length * 2L
-            }
+            bytes += estimateBlockBytes(block)
         }
         bytes += content.shapes.size * 128L
         for (tb in content.textBoxes) {

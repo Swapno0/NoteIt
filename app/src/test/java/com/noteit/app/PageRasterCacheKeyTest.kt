@@ -1,9 +1,11 @@
 package com.noteit.app
 
+import com.noteit.app.ink.PageRasterCache
 import com.noteit.app.ink.PageRasterCacheBudgets
 import com.noteit.app.ink.PageRasterKey
 import com.noteit.app.model.PaperTemplate
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -69,5 +71,13 @@ class PageRasterCacheKeyTest {
         assertTrue("Expected >= 96 MB on 512 MB+ devices, got $high", high >= 96 * 1024 * 1024)
         assertTrue(high > mid)
         assertTrue(mid > low)
+    }
+
+    @Test
+    fun `hardware raster firewall blocks software canvases and allows hardware canvases`() {
+        assertTrue(PageRasterCache.canDrawBitmapOnCanvas(isHardwareBitmap = true, isCanvasHardwareAccelerated = true))
+        assertFalse(PageRasterCache.canDrawBitmapOnCanvas(isHardwareBitmap = true, isCanvasHardwareAccelerated = false))
+        assertTrue(PageRasterCache.canDrawBitmapOnCanvas(isHardwareBitmap = false, isCanvasHardwareAccelerated = true))
+        assertTrue(PageRasterCache.canDrawBitmapOnCanvas(isHardwareBitmap = false, isCanvasHardwareAccelerated = false))
     }
 }

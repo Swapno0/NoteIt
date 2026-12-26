@@ -47,8 +47,11 @@ import androidx.compose.material.icons.filled.GridView
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.SyncAlt
 import androidx.compose.material.icons.filled.VerticalSplit
+import androidx.compose.material3.Switch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -100,7 +103,12 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -109,6 +117,7 @@ import androidx.core.content.FileProvider
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.preferences.UserPreferences
+import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.ink.CapturedRegion
 import com.noteit.app.ink.HandwritingCanvas
 import com.noteit.app.ink.PagePress
@@ -150,10 +159,78 @@ fun EditorScreen(
     onCreateNewDocument: () -> Unit = {}
 ) {
     val state by key(viewModel) { viewModel.state.collectAsState() }
+    val primaryBudget by key(viewModel) { viewModel.prefetchBudget.collectAsState() }
     val pdfText = rememberPdfTextTools(container, viewModel, state.pages, state.notebook?.pdfFileName, viewModel::goToPage)
     PdfTextErrorDialog(pdfText)
     LaunchedEffect(state.pages.getOrNull(state.currentPageIndex)?.id) {
         pdfText.onActivePageChanged(state.pages.getOrNull(state.currentPageIndex)?.id)
+    }
+    // Unified secondary EditorViewModel hoisted above Split/Popup layout so toggling modes keeps all state alive.
+    val secId = state.secondaryNotebookId
+    val secondaryRole = if (state.isSecondarySplitMode) {
+        EditorPaneRole.SPLIT_SECONDARY
+    } else {
+        EditorPaneRole.POPUP_SECONDARY
+    }
+    val secondaryStore = remember(secId) { if (secId != null) ViewModelStore() else null }
+    val secondaryVm = remember(secId, secondaryStore) {
+        if (secId != null && secondaryStore != null) {
+            ViewModelProvider(secondaryStore, object : ViewModelProvider.Factory {
+                @Suppress("UNCHECKED_CAST")
+                override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                    return EditorViewModel(
+                        container = container,
+                        notebookId = secId,
+                        initialState = EditorUiState(
+                            currentPageIndex = state.secondaryTargetPageIndex ?: state.secondaryCurrentPageIndex,
+                            toolConfig = CanvasToolConfig(toolType = SecondaryTools.pen)
+                        ),
+                        initialPaneRole = secondaryRole
+                    ) as T
+                }
+            })[EditorViewModel::class.java]
+        } else null
+    }
+    DisposableEffect(secondaryStore) {
+        onDispose { secondaryStore?.clear() }
+    }
+    LaunchedEffect(secondaryVm, secondaryRole) {
+        secondaryVm?.setPaneRole(secondaryRole)
+    }
+    LaunchedEffect(secondaryVm, state.secondaryJumpToken) {
+        val target = state.secondaryTargetPageIndex
+        if (secondaryVm != null && target != null && state.secondaryJumpToken > 0) {
+            secondaryVm.goToPageWhenReady(target)
+        }
+    }
+    LaunchedEffect(secondaryVm, viewModel) {
+        secondaryVm?.state
+            ?.map { it.currentPageIndex }
+            ?.distinctUntilChanged()
+            ?.collect { viewModel.onSecondaryPageChanged(it) }
+    }
+    LaunchedEffect(secondaryVm, viewModel) {
+        secondaryVm?.isNotebookUnavailable?.collect { unavailable ->
+            if (unavailable) viewModel.closeSecondaryNote()
+        }
+    }
+    var focusedPane by remember { mutableStateOf(EditorPaneRole.PRIMARY) }
+    val secondaryVisible = secondaryVm != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
+    LaunchedEffect(viewModel, secondaryVm, focusedPane, secondaryVisible, secondaryRole) {
+        viewModel.setPrefetchPriority(
+            if (!secondaryVisible || focusedPane == EditorPaneRole.PRIMARY) {
+                PanePrefetchPriority.ACTIVE
+            } else {
+                PanePrefetchPriority.RESTING
+            }
+        )
+        secondaryVm?.setPrefetchPriority(
+            if (secondaryVisible && focusedPane != EditorPaneRole.PRIMARY) {
+                PanePrefetchPriority.ACTIVE
+            } else {
+                PanePrefetchPriority.RESTING
+            }
+        )
     }
     val tabsState by container.tabsManager.state.collectAsState()
     val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
@@ -168,11 +245,14 @@ fun EditorScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
 
-    DisposableEffect(lifecycleOwner, viewModel) {
+    DisposableEffect(lifecycleOwner, viewModel, secondaryVm) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> viewModel.onEditorForegrounded()
-                Lifecycle.Event.ON_STOP -> viewModel.flushSaveImmediately(triggerSyncOnComplete = true)
+                Lifecycle.Event.ON_STOP -> {
+                    viewModel.flushSaveImmediately(triggerSyncOnComplete = true)
+                    secondaryVm?.flushSaveImmediately(triggerSyncOnComplete = true)
+                }
                 else -> Unit
             }
         }
@@ -229,7 +309,12 @@ fun EditorScreen(
             secondaryVisible && secondaryBoundsInWindow.contains(dropOffset) -> {
                 val normX = ((endWindowX - secondaryBoundsInWindow.left) / secondaryBoundsInWindow.width.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
                 val normY = ((endWindowY - secondaryBoundsInWindow.top) / secondaryBoundsInWindow.height.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
-                viewModel.sendCapturedImageToSecondary(drag.region, normX, normY)
+                val sec = secondaryVm
+                if (sec != null) {
+                    sec.insertCapturedImage(drag.region, normX, normY, statusLabel = "Dropped captured image onto second pane")
+                } else {
+                    viewModel.sendCapturedImageToSecondary(drag.region, normX, normY)
+                }
             }
             primaryBoundsInWindow.contains(dropOffset) -> {
                 val normX = ((endWindowX - primaryBoundsInWindow.left) / primaryBoundsInWindow.width.coerceAtLeast(1f)).coerceIn(0.05f, 0.95f)
@@ -381,15 +466,28 @@ fun EditorScreen(
                             ) {
                                 Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(5.dp))
-                                Text(
-                                    "${if (state.pages.isEmpty()) 0 else state.currentPageIndex + 1}/${state.pages.size}",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.SemiBold
+                                LivePageIndicatorText(
+                                    pageIndexFlow = viewModel.scrollDisplayPageIndex,
+                                    pageCount = state.pages.size
                                 )
                             }
                         }
 
+                        PdfOutlineButton(pdfText)
                         PdfSearchButton(pdfText)
+                        if (pdfText.hasPdfPages) {
+                            IconButton(onClick = {
+                                uiScope.launch {
+                                    container.preferencesRepository.setPdfDarkMode(!preferences.pdfDarkMode)
+                                }
+                            }) {
+                                Icon(
+                                    imageVector = if (preferences.pdfDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                    contentDescription = if (preferences.pdfDarkMode) "Switch PDF to light mode" else "Switch PDF to dark mode",
+                                    tint = if (preferences.pdfDarkMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
                         PageBookmarkButton(currentPage, container.noteRepository, Modifier.size(36.dp))
                         IconButton(enabled = state.canUndo, onClick = { viewModel.undo() }) {
                             Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
@@ -423,7 +521,13 @@ fun EditorScreen(
                             )
                         }
                         if (state.secondaryNotebookId != null) {
-                            IconButton(onClick = viewModel::sendPageReferenceToSecondary) {
+                            IconButton(onClick = {
+                                viewModel.sendPageReferenceToSecondary(
+                                    onDeliverToSecondary = secondaryVm?.let { sec ->
+                                        { block -> sec.appendExternalBlock(block) }
+                                    }
+                                )
+                            }) {
                                 Icon(
                                     Icons.Default.Link,
                                     contentDescription = "Send Flexcil Page Link to Second Pane",
@@ -548,7 +652,15 @@ fun EditorScreen(
                         ) {
                             HandwritingCanvas(
                                 modifier = Modifier.fillMaxSize(),
+                                enableFrontBuffer = EditorPanePolicy.enableFrontBuffer(EditorPaneRole.PRIMARY),
+                                onPaneInteraction = { focusedPane = EditorPaneRole.PRIMARY },
+                                pageTileCache = container.pageTileCache,
+                                showTileGridOverlay = preferences.showTileGridOverlay,
+                                pdfDarkMode = preferences.pdfDarkMode,
                                 pdfTextOverlay = pdfText.overlay,
+                                onPdfPageTap = { pageId, nx, ny ->
+                                    pdfText.handlePageTap(pageId, nx, ny, state.currentPageIndex)
+                                },
                                 onPdfSelectionHandleDrag = pdfText::onHandleDrag,
                                 onPdfLongPressDrag = pdfText::onLongPressDrag,
                                 onPdfSelectionDragStateChanged = pdfText::onDragStateChanged,
@@ -556,8 +668,8 @@ fun EditorScreen(
                                 onPdfSelectionAnchorChanged = { pdfText.selectionAnchorRect = it },
                                 pageAt = rememberPageLookup(
                                     container, state.notebook?.pdfFileName, state.pages,
-                                    state.currentPageIndex, 2000, 0L,
-                                    prefetchRadius = 2,
+                                    state.currentPageIndex, primaryBudget.pdfRenderWidthPx, 0L,
+                                    prefetchRadius = primaryBudget.pdfBitmapRadius,
                                     rasterAt = viewModel::pageRasterOrSchedule,
                                     content = viewModel::pageContentOrSchedule
                                 ),
@@ -653,6 +765,13 @@ fun EditorScreen(
                             PdfSearchBar(
                                 tools = pdfText,
                                 modifier = Modifier.align(Alignment.TopCenter).zIndex(30f)
+                            )
+                            PdfJumpBackChip(
+                                tools = pdfText,
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .padding(bottom = 78.dp)
+                                    .zIndex(28f)
                             )
                             PageReadOverlay(state.pageRead, viewModel::retryPageRead)
                             if (alignment.selecting && currentPage != null) {
@@ -795,7 +914,14 @@ fun EditorScreen(
                                         }
                                         if (state.secondaryNotebookId != null) {
                                             IconButton(
-                                                onClick = { viewModel.mirrorBlockToSecondary(selectedBlk.id) },
+                                                onClick = {
+                                                    viewModel.mirrorBlockToSecondary(
+                                                        blockId = selectedBlk.id,
+                                                        onDeliverToSecondary = secondaryVm?.let { sec ->
+                                                            { block -> sec.appendExternalBlock(block) }
+                                                        }
+                                                    )
+                                                },
                                                 modifier = Modifier.size(32.dp)
                                             ) {
                                                 Icon(
@@ -912,7 +1038,12 @@ fun EditorScreen(
                                         if (state.secondaryNotebookId != null) {
                                             TextButton(
                                                 onClick = {
-                                                    viewModel.sendCapturedImageToSecondary(capRegion)
+                                                    val sec = secondaryVm
+                                                    if (sec != null) {
+                                                        sec.insertCapturedImage(capRegion, statusLabel = "Sent captured image to second pane")
+                                                    } else {
+                                                        viewModel.sendCapturedImageToSecondary(capRegion)
+                                                    }
                                                     primaryCapturedRegion = null
                                                     primaryClearCaptureToken++
                                                 }
@@ -997,10 +1128,11 @@ fun EditorScreen(
                                         ) {
                                             Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous page", modifier = Modifier.size(18.dp))
                                         }
-                                        Text(
-                                            "Page ${if (state.pages.isEmpty()) 0 else state.currentPageIndex + 1} / ${state.pages.size}",
-                                            style = MaterialTheme.typography.labelMedium,
-                                            fontWeight = FontWeight.SemiBold,
+                                        LivePageIndicatorText(
+                                            pageIndexFlow = viewModel.scrollDisplayPageIndex,
+                                            pageCount = state.pages.size,
+                                            prefix = "Page ",
+                                            separator = " / ",
                                             modifier = Modifier
                                                 .clickable { showPageOverview = true }
                                                 .padding(horizontal = 8.dp)
@@ -1037,8 +1169,7 @@ fun EditorScreen(
                         }
                     }
 
-                    val secId = state.secondaryNotebookId
-                    if (secId != null && state.isSecondarySplitMode) {
+                    if (secondaryVm != null && state.isSecondarySplitMode) {
                         val order = if (preferences.splitSidesSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
                         Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = order) {
                             key(viewModel) { primaryContent(Modifier.weight(splitRatio).fillMaxHeight()) }
@@ -1049,15 +1180,12 @@ fun EditorScreen(
                                 onReset = { splitRatio = 0.5f },
                                 onResize = { delta -> splitRatio = (splitRatio + delta).coerceIn(0.25f, 0.75f) }
                             )
-                            SecondaryNotePane(
+                            UnifiedSecondaryPane(
                                 container = container,
-                                notebookId = secId,
-                                isSplitMode = true,
+                                viewModel = secondaryVm,
+                                role = EditorPaneRole.SPLIT_SECONDARY,
                                 isMinimized = false,
-                                targetPageIndex = state.secondaryTargetPageIndex,
-                                jumpToken = state.secondaryJumpToken,
-                                direction = state.toolConfig.pageScrollDirection,
-                                onCurrentPageChanged = viewModel::onSecondaryPageChanged,
+                                onInteract = { focusedPane = EditorPaneRole.SPLIT_SECONDARY },
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
                                 onToggleMode = viewModel::toggleSecondaryMode,
@@ -1092,16 +1220,13 @@ fun EditorScreen(
                         }
                     } else {
                         key(viewModel) { primaryContent(Modifier.fillMaxSize()) }
-                        if (secId != null) {
-                            SecondaryNotePane(
+                        if (secondaryVm != null) {
+                            UnifiedSecondaryPane(
                                 container = container,
-                                notebookId = secId,
-                                isSplitMode = false,
+                                viewModel = secondaryVm,
+                                role = EditorPaneRole.POPUP_SECONDARY,
                                 isMinimized = state.isSecondaryMinimized,
-                                targetPageIndex = state.secondaryTargetPageIndex,
-                                jumpToken = state.secondaryJumpToken,
-                                direction = state.toolConfig.pageScrollDirection,
-                                onCurrentPageChanged = viewModel::onSecondaryPageChanged,
+                                onInteract = { focusedPane = EditorPaneRole.POPUP_SECONDARY },
                                 onReferenceLinkClicked = viewModel::jumpToReference,
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
                                 onToggleMode = viewModel::toggleSecondaryMode,
@@ -1238,6 +1363,37 @@ fun EditorScreen(
         )
     }
 
+    PdfOutlineDialog(
+        tools = pdfText,
+        currentPageIndex = state.currentPageIndex,
+        onNavigate = viewModel::goToPage
+    )
+
+    pdfText.pendingExternalUrl?.let { url ->
+        PdfExternalLinkDialog(
+            url = url,
+            onDismiss = { pdfText.pendingExternalUrl = null },
+            onOpen = {
+                pdfText.pendingExternalUrl = null
+                runCatching {
+                    val intent = android.content.Intent(
+                        android.content.Intent.ACTION_VIEW,
+                        android.net.Uri.parse(url)
+                    ).apply { addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK) }
+                    context.startActivity(intent)
+                }.onFailure {
+                    android.widget.Toast.makeText(context, "Could not open link", android.widget.Toast.LENGTH_SHORT).show()
+                }
+            },
+            onCopy = {
+                val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                cm?.setPrimaryClip(android.content.ClipData.newPlainText("PDF link", url))
+                android.widget.Toast.makeText(context, "Link copied", android.widget.Toast.LENGTH_SHORT).show()
+                pdfText.pendingExternalUrl = null
+            }
+        )
+    }
+
     if (showPageOverview && !showAddPage) {
         PageOverviewDialog(
             container = container,
@@ -1254,7 +1410,11 @@ fun EditorScreen(
             onDuplicatePage = viewModel::duplicateCurrentPage,
             onDeletePage = viewModel::deletePage,
             onMovePage = viewModel::movePage,
-            notebookTitle = state.notebook?.title
+            notebookTitle = state.notebook?.title,
+            pdfDarkMode = preferences.pdfDarkMode,
+            onOpenPdfOutline = if (pdfText.hasPdfPages) {
+                { pdfText.openOutline() }
+            } else null
         )
     }
 
@@ -1263,12 +1423,17 @@ fun EditorScreen(
             currentTemplate = currentTemplate,
             currentPaperColor = currentPage?.paperColorHex ?: "#FFFFFF",
             isPdfPage = currentPage?.pdfPageIndex != null,
+            hasPdfPages = pdfText.hasPdfPages,
+            pdfDarkMode = preferences.pdfDarkMode,
             currentDock = state.toolbarDock,
             currentScrollDirection = state.toolConfig.pageScrollDirection,
             onDismiss = { showMoreSheet = false },
             onUpdateStyle = { t, c -> viewModel.updateCurrentPageStyle(t, c) },
             onUpdateDock = viewModel::setToolbarDock,
             onUpdateScrollDirection = viewModel::setPageScrollDirection,
+            onTogglePdfDarkMode = { enabled ->
+                uiScope.launch { container.preferencesRepository.setPdfDarkMode(enabled) }
+            },
             onCustomizeToolbar = {
                 showMoreSheet = false
                 showCustomizeToolbar = true
@@ -1281,6 +1446,12 @@ fun EditorScreen(
                 showMoreSheet = false
                 pdfPicker.launch(arrayOf("application/pdf"))
             },
+            onOpenPdfOutline = if (pdfText.hasPdfPages) {
+                {
+                    showMoreSheet = false
+                    pdfText.openOutline()
+                }
+            } else null,
             onSearchPdfText = if (pdfText.hasPdfPages) {
                 {
                     showMoreSheet = false
@@ -1579,15 +1750,19 @@ private fun PageOptionsDialog(
     currentTemplate: PaperTemplate,
     currentPaperColor: String,
     isPdfPage: Boolean,
+    hasPdfPages: Boolean = false,
+    pdfDarkMode: Boolean = false,
     currentDock: ToolbarDockPosition,
     currentScrollDirection: PageScrollDirection,
     onDismiss: () -> Unit,
     onUpdateStyle: (PaperTemplate, String) -> Unit,
     onUpdateDock: (ToolbarDockPosition) -> Unit,
     onUpdateScrollDirection: (PageScrollDirection) -> Unit,
+    onTogglePdfDarkMode: (Boolean) -> Unit = {},
     onCustomizeToolbar: () -> Unit,
     onAlignSelection: () -> Unit,
     onInsertPdf: () -> Unit,
+    onOpenPdfOutline: (() -> Unit)? = null,
     onSearchPdfText: (() -> Unit)? = null,
     onAddToCalendar: () -> Unit,
     onClearPage: () -> Unit
@@ -1648,12 +1823,47 @@ private fun PageOptionsDialog(
                     Text("Insert PDF After This Page…")
                 }
 
+                if (onOpenPdfOutline != null) {
+                    OutlinedButton(
+                        onClick = onOpenPdfOutline,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Table of Contents…")
+                    }
+                }
+
                 if (onSearchPdfText != null) {
                     OutlinedButton(
                         onClick = onSearchPdfText,
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text("Search PDF Text…")
+                    }
+                }
+
+                if (hasPdfPages) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Dark Mode PDF Reading",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Text(
+                                "Soft-inverts PDF pages only — keeps ink colors untouched",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = pdfDarkMode,
+                            onCheckedChange = onTogglePdfDarkMode
+                        )
                     }
                 }
 
@@ -1814,5 +2024,23 @@ internal fun TextBoxEditorDialog(
         dismissButton = {
             TextButton(onClick = onDismiss) { Text("Cancel") }
         }
+    )
+}
+
+@Composable
+internal fun LivePageIndicatorText(
+    pageIndexFlow: kotlinx.coroutines.flow.StateFlow<Int>,
+    pageCount: Int,
+    prefix: String = "",
+    separator: String = "/",
+    modifier: Modifier = Modifier
+) {
+    val displayedIndex by pageIndexFlow.collectAsState()
+    val shown = if (pageCount == 0) 0 else (displayedIndex + 1).coerceIn(1, pageCount)
+    Text(
+        "$prefix$shown$separator$pageCount",
+        style = MaterialTheme.typography.labelMedium,
+        fontWeight = FontWeight.SemiBold,
+        modifier = modifier
     )
 }

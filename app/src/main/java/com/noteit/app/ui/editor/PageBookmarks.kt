@@ -23,6 +23,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.repository.NoteRepository
@@ -33,7 +34,12 @@ import com.noteit.app.ui.components.parseHexColor
 private const val DEFAULT_BOOKMARK = "#E45D36"
 
 @Composable
-internal fun PageBookmarkButton(page: PageEntity?, repo: NoteRepository, modifier: Modifier = Modifier) {
+internal fun PageBookmarkButton(
+    page: PageEntity?,
+    repo: NoteRepository,
+    modifier: Modifier = Modifier,
+    iconSize: Dp = 21.dp
+) {
     var editing by remember(page?.id) { mutableStateOf(false) }
     val marked = page?.bookmarkLabel != null
     IconButton(
@@ -50,7 +56,7 @@ internal fun PageBookmarkButton(page: PageEntity?, repo: NoteRepository, modifie
             if (marked) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
             contentDescription = if (marked) "Edit bookmark" else "Bookmark page",
             tint = if (marked) parseHexColor(page?.bookmarkColorHex ?: DEFAULT_BOOKMARK) else LocalContentColor.current,
-            modifier = Modifier.size(21.dp)
+            modifier = Modifier.size(iconSize)
         )
     }
     if (editing && page != null) BookmarkEditor(page, repo) { editing = false }
@@ -61,11 +67,12 @@ internal fun BookmarkListButton(
     pages: List<PageEntity>,
     repo: NoteRepository,
     modifier: Modifier = Modifier,
+    iconSize: Dp = 21.dp,
     onSelect: (Int) -> Unit
 ) {
     var open by remember { mutableStateOf(false) }
     IconButton(onClick = { open = true }, modifier = modifier) {
-        Icon(Icons.Default.Bookmarks, contentDescription = "View bookmarks", modifier = Modifier.size(21.dp))
+        Icon(Icons.Default.Bookmarks, contentDescription = "View bookmarks", modifier = Modifier.size(iconSize))
     }
     if (!open) return
     val marked = remember(pages) { pages.filter { it.bookmarkLabel != null } }

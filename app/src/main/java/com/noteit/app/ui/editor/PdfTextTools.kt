@@ -18,12 +18,17 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.AutoFixHigh
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FormatUnderlined
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -45,6 +50,8 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
@@ -53,6 +60,9 @@ import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
+import com.noteit.app.pdf.PdfNavigationHelper
+import com.noteit.app.pdf.PdfOutlineEntry
+import com.noteit.app.pdf.PdfPageLinkTarget
 import com.noteit.app.pdf.PdfTextOverlay
 import com.noteit.app.pdf.PdfTextService
 import com.noteit.app.pdf.PdfTextService.DragSelectionMode
@@ -152,6 +162,21 @@ internal class PdfTextTools(
     private var dragJob: Job? = null
     private var searchGeneration = 0
 
+    // TOC outline state
+    var outlineOpen by mutableStateOf(false)
+    var outlineLoading by mutableStateOf(false)
+    var outlineEntries by mutableStateOf<List<PdfOutlineEntry>>(emptyList())
+    private var outlineLoadedSignature: String? = null
+    private var outlineJob: Job? = null
+
+    // Clickable PDF links & jump-back state
+    var pendingExternalUrl by mutableStateOf<String?>(null)
+    var jumpBackPageIndex by mutableStateOf<Int?>(null)
+    private var jumpBackJob: Job? = null
+    private val loadedPageLinks = LinkedHashMap<String, List<PdfPageLinkTarget>>()
+    private var linkPrefetchJob: Job? = null
+    private var linkTapJob: Job? = null
+
     val overlay: PdfTextOverlay?
         get() {
             val sel = selection
@@ -199,8 +224,131 @@ internal class PdfTextTools(
         holdJob = null
         dragJob?.cancel()
         dragJob = null
+        outlineJob?.cancel()
+        outlineJob = null
+        linkPrefetchJob?.cancel()
+        linkPrefetchJob = null
+        linkTapJob?.cancel()
+        linkTapJob = null
+        jumpBackJob?.cancel()
+        jumpBackJob = null
+        loadedPageLinks.clear()
         pendingDragTarget = null
         service.closeSelectionSession()
+    }
+
+    fun openOutline() {
+        clearSelection()
+        outlineOpen = true
+        val signature = buildString {
+            append(pages.size).append('|').append(fallback.orEmpty()).append('|')
+            pages.mapNotNull { it.effectivePdfFileName(fallback) }.distinct().forEach { append(it).append(',') }
+        }
+        if (outlineLoadedSignature == signature && outlineEntries.isNotEmpty()) {
+            return
+        }
+        outlineJob?.cancel()
+        outlineLoading = true
+        val snapshot = pages
+        val source = fallback
+        outlineJob = scope.launch {
+            try {
+                val loaded = service.loadOutline(snapshot, source)
+                ensureActive()
+                outlineEntries = loaded
+                outlineLoadedSignature = signature
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                outlineEntries = emptyList()
+            } finally {
+                outlineLoading = false
+            }
+        }
+    }
+
+    fun closeOutline() {
+        outlineOpen = false
+    }
+
+    fun handlePageTap(
+        pageId: String,
+        normX: Float,
+        normY: Float,
+        currentNotebookPageIndex: Int
+    ) {
+        val page = pages.firstOrNull { it.id == pageId } ?: return
+        val pdfName = page.effectivePdfFileName(fallback) ?: return
+        val cached = synchronized(loadedPageLinks) { loadedPageLinks[pageId] }
+        if (cached != null) {
+            dispatchLinkHit(cached, pdfName, normX, normY, currentNotebookPageIndex)
+            return
+        }
+        linkTapJob?.cancel()
+        val source = fallback
+        linkTapJob = scope.launch {
+            val loaded = runCatching { service.loadPageLinks(page, source) }.getOrDefault(emptyList())
+            ensureActive()
+            cachePageLinks(pageId, loaded)
+            dispatchLinkHit(loaded, pdfName, normX, normY, currentNotebookPageIndex)
+        }
+    }
+
+    private fun dispatchLinkHit(
+        links: List<PdfPageLinkTarget>,
+        pdfName: String,
+        normX: Float,
+        normY: Float,
+        currentNotebookPageIndex: Int
+    ) {
+        val hit = PdfNavigationHelper.hitTestPdfLink(links, normX, normY) ?: return
+        val destPdfIdx = hit.destPdfPageIndex
+        if (destPdfIdx != null) {
+            val targetIdx = PdfNavigationHelper.mapPdfPageToNotebookIndex(
+                pages = pages,
+                fallbackPdfFileName = fallback,
+                pdfFileName = pdfName,
+                pdfPageIndex = destPdfIdx
+            )
+            if (targetIdx != null && targetIdx != currentNotebookPageIndex) {
+                jumpBackPageIndex = currentNotebookPageIndex
+                jumpBackJob?.cancel()
+                jumpBackJob = scope.launch {
+                    delay(10_000L)
+                    jumpBackPageIndex = null
+                }
+                onNavigate(targetIdx)
+            }
+        } else if (hit.uri != null) {
+            pendingExternalUrl = hit.uri
+        }
+    }
+
+    fun consumeJumpBack() {
+        val target = jumpBackPageIndex ?: return
+        jumpBackJob?.cancel()
+        jumpBackJob = null
+        jumpBackPageIndex = null
+        onNavigate(target)
+    }
+
+    fun dismissJumpBack() {
+        jumpBackJob?.cancel()
+        jumpBackJob = null
+        jumpBackPageIndex = null
+    }
+
+    private fun cachePageLinks(pageId: String, links: List<PdfPageLinkTarget>) {
+        synchronized(loadedPageLinks) {
+            loadedPageLinks.remove(pageId)
+            loadedPageLinks[pageId] = links
+            while (loadedPageLinks.size > 8) {
+                val eldest = loadedPageLinks.entries.iterator()
+                if (!eldest.hasNext()) break
+                eldest.next()
+                eldest.remove()
+            }
+        }
     }
 
     fun openSearch(initialQuery: String? = null) {
@@ -502,6 +650,18 @@ internal class PdfTextTools(
     fun onActivePageChanged(pageId: String?) {
         if (selection != null && selection?.page?.id != pageId) {
             clearSelection()
+        }
+        if (pageId == null) return
+        val page = pages.firstOrNull { it.id == pageId } ?: return
+        if (page.effectivePdfFileName(fallback) == null) return
+        val alreadyLoaded = synchronized(loadedPageLinks) { loadedPageLinks.containsKey(pageId) }
+        if (alreadyLoaded) return
+        linkPrefetchJob?.cancel()
+        val source = fallback
+        linkPrefetchJob = scope.launch {
+            val loaded = runCatching { service.loadPageLinks(page, source) }.getOrNull() ?: return@launch
+            ensureActive()
+            cachePageLinks(pageId, loaded)
         }
     }
 }
@@ -920,6 +1080,327 @@ internal fun PdfSearchBar(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PdfOutlineButton(tools: PdfTextTools, compact: Boolean = false) {
+    if (tools.hasPdfPages) {
+        IconButton(
+            onClick = { if (tools.outlineOpen) tools.closeOutline() else tools.openOutline() },
+            modifier = if (compact) Modifier.size(30.dp) else Modifier
+        ) {
+            Icon(
+                Icons.AutoMirrored.Filled.MenuBook,
+                contentDescription = "Table of Contents",
+                tint = if (tools.outlineOpen) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                modifier = if (compact) Modifier.size(16.dp) else Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PdfOutlineDialog(
+    tools: PdfTextTools,
+    currentPageIndex: Int,
+    onNavigate: (Int) -> Unit
+) {
+    if (!tools.outlineOpen) return
+    var filterQuery by remember { mutableStateOf("") }
+    var expandedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var initializedExpansion by remember { mutableStateOf(false) }
+
+    val activeId = remember(tools.outlineEntries, currentPageIndex) {
+        PdfNavigationHelper.findActiveOutlineId(tools.outlineEntries, currentPageIndex)
+    }
+
+    LaunchedEffect(tools.outlineEntries, activeId) {
+        if (!initializedExpansion && tools.outlineEntries.isNotEmpty()) {
+            val initial = HashSet<String>()
+            // Expand top-level chapters & ancestors of the current page
+            for (root in tools.outlineEntries) {
+                initial.add(root.id)
+            }
+            if (activeId != null) {
+                initial.addAll(PdfNavigationHelper.findAncestorIds(tools.outlineEntries, activeId))
+            }
+            expandedIds = initial
+            initializedExpansion = true
+        }
+    }
+
+    val flatRows = remember(tools.outlineEntries, expandedIds, filterQuery) {
+        PdfNavigationHelper.flattenOutline(tools.outlineEntries, expandedIds, filterQuery)
+    }
+
+    Dialog(
+        onDismissRequest = tools::closeOutline,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .heightIn(max = 640.dp),
+            shape = MaterialTheme.shapes.extraLarge,
+            color = MaterialTheme.colorScheme.surface,
+            tonalElevation = 4.dp
+        ) {
+            Column(modifier = Modifier.padding(18.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.MenuBook,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "Table of Contents",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    IconButton(onClick = tools::closeOutline) {
+                        Icon(Icons.Default.Close, contentDescription = "Close")
+                    }
+                }
+
+                if (tools.outlineEntries.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = filterQuery,
+                        onValueChange = { filterQuery = it },
+                        singleLine = true,
+                        placeholder = { Text("Filter chapters…") },
+                        leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = if (filterQuery.isNotEmpty()) {
+                            {
+                                IconButton(onClick = { filterQuery = "" }) {
+                                    Icon(Icons.Default.Close, contentDescription = "Clear filter")
+                                }
+                            }
+                        } else null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Spacer(Modifier.height(10.dp))
+                when {
+                    tools.outlineLoading -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                CircularProgressIndicator()
+                                Spacer(Modifier.height(10.dp))
+                                Text(
+                                    "Reading PDF outline…",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                    tools.outlineEntries.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(140.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "This PDF does not include a Table of Contents.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    flatRows.isEmpty() -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(120.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                "No chapters match \"$filterQuery\".",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    else -> {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f, fill = false)
+                                .heightIn(max = 460.dp)
+                        ) {
+                            itemsIndexed(
+                                items = flatRows,
+                                key = { _, row -> row.entry.id }
+                            ) { _, row ->
+                                val entry = row.entry
+                                val isActive = entry.id == activeId
+                                val indent = (entry.depth * 14).coerceAtMost(84).dp
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(
+                                            if (isActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
+                                            else Color.Transparent
+                                        )
+                                        .clickable(enabled = entry.notebookPageIndex != null) {
+                                            entry.notebookPageIndex?.let { target ->
+                                                onNavigate(target)
+                                                tools.closeOutline()
+                                            }
+                                        }
+                                        .padding(start = 6.dp + indent, end = 10.dp, top = 8.dp, bottom = 8.dp)
+                                ) {
+                                    if (row.hasChildren) {
+                                        IconButton(
+                                            onClick = {
+                                                expandedIds = if (entry.id in expandedIds) {
+                                                    expandedIds - entry.id
+                                                } else {
+                                                    expandedIds + entry.id
+                                                }
+                                            },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(
+                                                if (row.isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                                                contentDescription = if (row.isExpanded) "Collapse" else "Expand",
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    } else {
+                                        Spacer(Modifier.width(28.dp))
+                                    }
+                                    Text(
+                                        text = entry.title,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = if (isActive || entry.depth == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                        color = when {
+                                            isActive -> MaterialTheme.colorScheme.primary
+                                            entry.notebookPageIndex == null -> MaterialTheme.colorScheme.onSurfaceVariant
+                                            else -> MaterialTheme.colorScheme.onSurface
+                                        },
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    if (entry.notebookPageIndex != null) {
+                                        Spacer(Modifier.width(8.dp))
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant
+                                        ) {
+                                            Text(
+                                                text = "p. ${entry.notebookPageIndex + 1}",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PdfExternalLinkDialog(
+    url: String,
+    onDismiss: () -> Unit,
+    onOpen: () -> Unit,
+    onCopy: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Default.OpenInBrowser, contentDescription = null) },
+        title = { Text("Open link?") },
+        text = {
+            Text(
+                text = url,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 6,
+                overflow = TextOverflow.Ellipsis
+            )
+        },
+        dismissButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                TextButton(onClick = onDismiss) { Text("Cancel") }
+                TextButton(onClick = onCopy) { Text("Copy") }
+            }
+        },
+        confirmButton = {
+            Button(onClick = onOpen) { Text("Open") }
+        }
+    )
+}
+
+@Composable
+internal fun PdfJumpBackChip(
+    tools: PdfTextTools,
+    modifier: Modifier = Modifier
+) {
+    val targetIdx = tools.jumpBackPageIndex ?: return
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.inverseSurface,
+        shadowElevation = 6.dp,
+        tonalElevation = 4.dp
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .clickable { tools.consumeJumpBack() }
+                .padding(start = 14.dp, end = 6.dp, top = 6.dp, bottom = 6.dp)
+        ) {
+            Icon(
+                Icons.AutoMirrored.Filled.Undo,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.inverseOnSurface,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = "Back to p. ${targetIdx + 1}",
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.inverseOnSurface
+            )
+            Spacer(Modifier.width(4.dp))
+            IconButton(
+                onClick = tools::dismissJumpBack,
+                modifier = Modifier.size(24.dp)
+            ) {
+                Icon(
+                    Icons.Default.Close,
+                    contentDescription = "Dismiss",
+                    tint = MaterialTheme.colorScheme.inverseOnSurface.copy(alpha = 0.8f),
+                    modifier = Modifier.size(14.dp)
+                )
             }
         }
     }

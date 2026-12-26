@@ -14,8 +14,8 @@ android {
         applicationId = "com.noteit.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 39
-        versionName = "1.0.38"
+        versionCode = 40
+        versionName = "1.0.39"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -126,6 +126,11 @@ dependencies {
 
     // PDF text extraction uses file descriptors and works on Android 8+, without OCR.
     implementation("io.legere:pdfiumandroid:1.0.34")
+
+    // Vector-preserving PDF page import & annotation overlay export (pure Java, no native .so bloat)
+    implementation("com.tom-roush:pdfbox-android:2.0.27.0") {
+        exclude(group = "org.bouncycastle")
+    }
 
     // Image loading
     implementation("io.coil-kt:coil-compose:2.7.0")

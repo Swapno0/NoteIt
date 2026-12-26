@@ -6,10 +6,13 @@ import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 import java.nio.file.Files
 
 class PageContentStorageTest {
@@ -91,6 +94,110 @@ class PageContentStorageTest {
             assertEquals(PageContent(), PageContentSerializer.decode(storedLarge))
             assertEquals(largeContent, PageContentSerializer.decode(clonedRef))
             PageContentStorage.deleteExternalFile(clonedRef)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writeBinaryRoundTripsCleansLegacyJsonAndHandlesEmpty() {
+        val tempDir = Files.createTempDirectory("noteit_binary_storage_test").toFile()
+        try {
+            PageContentStorage.init(tempDir)
+            val legacyFile = File(tempDir, "pages/p-bin.json.gz").apply {
+                parentFile?.mkdirs()
+                writeText("{}")
+            }
+            val content = PageContent(
+                strokes = listOf(
+                    InkStroke(
+                        id = "s-1",
+                        toolType = ToolType.FOUNTAIN,
+                        colorArgb = 0xFF0F172A,
+                        strokeWidth = 3.5f,
+                        points = listOf(
+                            StrokePoint(10f, 20f, 0.5f, 1000L, 0.1f, 0.2f),
+                            StrokePoint(50f, 60f, 0.8f, 1010L, 0.3f, 0.4f)
+                        )
+                    )
+                )
+            )
+            val ref = PageContentStorage.writeBinary("p-bin", content, versionNonce = 77L)
+            assertTrue(PageContentStorage.isBinaryRef(ref))
+            assertTrue(ref.endsWith(".nbin.gz?v=77"))
+            assertFalse("Legacy .json.gz should be removed after atomic swap", legacyFile.exists())
+            assertEquals(content, PageContentSerializer.decodeOrNull(ref))
+            assertEquals(content, PageContentSerializer.decodeFast("p-bin", ref))
+
+            val cloned = PageContentStorage.cloneExternalIfNeeded(ref, "p-bin-copy")
+            assertTrue(PageContentStorage.isBinaryRef(cloned))
+            assertEquals(content, PageContentSerializer.decodeOrNull(cloned))
+
+            // Corrupt binary file must return null (never blank page)
+            File(tempDir, "pages/p-bin.nbin.gz").writeBytes(byteArrayOf(0x1f, 0x8b.toByte(), 0x08))
+            assertNull(PageContentSerializer.decodeOrNull(ref))
+
+            // Empty write clears files and returns ""
+            assertEquals("", PageContentStorage.writeBinary("p-bin-copy", PageContent(), versionNonce = 78L))
+            assertFalse(File(tempDir, "pages/p-bin-copy.nbin.gz").exists())
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun writeAtomicallyPreservesPreviousFileAndLeavesNoTmpOnFailure() {
+        val tempDir = Files.createTempDirectory("noteit_atomic_write_test").toFile()
+        try {
+            val target = File(tempDir, "page.nbin.gz")
+            PageContentStorage.writeAtomically(target) { it.write("original-good-data".toByteArray()) }
+            val result = runCatching {
+                PageContentStorage.writeAtomically(target) { out ->
+                    out.write("partial".toByteArray())
+                    throw IllegalStateException("simulated crash")
+                }
+            }
+            assertTrue(result.isFailure)
+            assertEquals("original-good-data", target.readText())
+            val leftovers = tempDir.listFiles { f -> f.name.endsWith(".tmp") }.orEmpty()
+            assertEquals(0, leftovers.size)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun stageBinaryAndCollectStagedFilesHandleNbinGzSafely() = runBlocking {
+        val tempDir = Files.createTempDirectory("noteit_stage_binary_test").toFile()
+        try {
+            PageContentStorage.init(tempDir)
+            val content = PageContent(
+                strokes = listOf(
+                    InkStroke(
+                        id = "s-stage",
+                        toolType = ToolType.BALLPOINT,
+                        colorArgb = 0xFF1D4ED8,
+                        strokeWidth = 2f,
+                        points = listOf(StrokePoint(1f, 2f, 0.5f, 10L))
+                    )
+                )
+            )
+            val liveRef = PageContentStorage.stageBinary(content)
+            val staleRef = PageContentStorage.stageBinary(content)
+            assertTrue(PageContentStorage.isBinaryRef(liveRef))
+            assertTrue(liveRef.startsWith("@file:sync-"))
+            assertEquals(content, PageContentSerializer.decodeOrNull(liveRef))
+
+            val pagesDir = File(tempDir, "pages")
+            val oldTime = System.currentTimeMillis() - 48L * 60L * 60L * 1000L
+            val liveFile = File(pagesDir, PageContentStorage.fileNameFromRef(liveRef))
+            val staleFile = File(pagesDir, PageContentStorage.fileNameFromRef(staleRef))
+            liveFile.setLastModified(oldTime)
+            staleFile.setLastModified(oldTime)
+
+            PageContentStorage.collectStagedFiles { listOf(liveRef) }
+            assertTrue("Live staged binary must be preserved", liveFile.exists())
+            assertFalse("Unreferenced old staged binary must be collected", staleFile.exists())
         } finally {
             tempDir.deleteRecursively()
         }

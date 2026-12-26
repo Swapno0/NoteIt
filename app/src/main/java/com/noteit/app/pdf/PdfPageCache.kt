@@ -42,7 +42,8 @@ class PdfPageCache(
     }
 
     private val rendererLock = Any()
-    private var cache = createCache((maxCacheBytes / 1024).coerceAtLeast(16 * 1024))
+    private var maxCacheKb = (maxCacheBytes / 1024).coerceAtLeast(16 * 1024)
+    private var cache = createCache(maxCacheKb)
     private val openHandles = LinkedHashMap<String, OpenPdfHandle>(4, 0.75f, true)
 
     private fun createCache(maxSizeKb: Int): LruCache<String, Bitmap> {
@@ -56,8 +57,16 @@ class PdfPageCache(
     fun configureCacheCapacity(maxBytes: Int) {
         val targetKb = (maxBytes / 1024).coerceAtLeast(16 * 1024)
         synchronized(rendererLock) {
+            maxCacheKb = targetKb
             cache.evictAll()
             cache = createCache(targetKb)
+        }
+    }
+
+    fun trimMemory(targetFraction: Float) {
+        val clamped = targetFraction.coerceIn(0f, 1f)
+        synchronized(rendererLock) {
+            cache.trimToSize((maxCacheKb * clamped).toInt().coerceAtLeast(0))
         }
     }
 
@@ -94,6 +103,38 @@ class PdfPageCache(
             openHandles[path] = handle
             renderer
         }.getOrNull()
+    }
+
+    fun renderTileBlocking(
+        pdfFile: File,
+        pageIndex: Int,
+        pageWidthPt: Float,
+        pageHeightPt: Float,
+        tileLeftPt: Float,
+        tileTopPt: Float,
+        zoomBucket: Int,
+        destBitmap: Bitmap
+    ): Boolean {
+        if (!pdfFile.exists() || pageIndex < 0 || destBitmap.isRecycled) return false
+        return synchronized(rendererLock) {
+            runCatching {
+                val renderer = getOrOpenRendererLocked(pdfFile) ?: return@runCatching false
+                if (pageIndex >= renderer.pageCount) return@runCatching false
+                renderer.openPage(pageIndex).use { page ->
+                    val sx = (pageWidthPt / page.width.coerceAtLeast(1).toFloat()) * zoomBucket
+                    val sy = (pageHeightPt / page.height.coerceAtLeast(1).toFloat()) * zoomBucket
+                    val matrix = android.graphics.Matrix().apply {
+                        setScale(sx, sy)
+                        postTranslate(-tileLeftPt * zoomBucket, -tileTopPt * zoomBucket)
+                    }
+                    destBitmap.eraseColor(Color.WHITE)
+                    page.render(destBitmap, null, matrix, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                    true
+                }
+            }.onFailure {
+                openHandles.remove(pdfFile.absolutePath)?.close()
+            }.getOrDefault(false)
+        }
     }
 
     suspend fun renderPage(
