@@ -59,7 +59,8 @@ class AppContainer(context: Context) {
     val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
     val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository, preferencesRepository) }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
-    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore) }
+    val notebookSessionStore by lazy { com.noteit.app.ui.editor.NotebookUiSessionStore(appContext) }
+    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore, notebookSessionStore) }
     val pdfTextService by lazy { com.noteit.app.pdf.PdfTextService(appContext, noteRepository::pdfFile) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pageTileCache: PageTileCache by lazy {

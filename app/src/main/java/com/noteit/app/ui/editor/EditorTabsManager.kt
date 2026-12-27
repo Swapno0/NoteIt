@@ -25,7 +25,8 @@ import kotlinx.coroutines.launch
 class EditorTabsManager(
     private val prefsRepo: UserPreferencesRepository,
     private val noteRepository: NoteRepository,
-    private val documentStore: DocumentStore? = null
+    private val documentStore: DocumentStore? = null,
+    private val sessionStore: NotebookUiSessionStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val _state = MutableStateFlow(EditorTabsState())
@@ -88,7 +89,16 @@ class EditorTabsManager(
     }
 
     fun openTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK) {
-        updateAndPersist { it.openTab(notebookId, kind) }
+        updateAndPersist { current ->
+            val alreadyOpen = current.tabs.any { it.notebookId == notebookId }
+            val opened = current.openTab(notebookId, kind)
+            if (!alreadyOpen && kind == EditorTabKind.NOTEBOOK) {
+                val savedPage = sessionStore?.get(notebookId)?.lastPageIndex ?: 0
+                if (savedPage > 0) opened.updatePageIndex(notebookId, savedPage) else opened
+            } else {
+                opened
+            }
+        }
     }
 
     fun openDocumentTab(documentId: String) = openTab(documentId, EditorTabKind.DOCUMENT)
@@ -130,7 +140,12 @@ class EditorTabsManager(
     }
 
     fun pageIndexFor(notebookId: String): Int {
-        return _state.value.pageIndexFor(notebookId)
+        val hasTab = _state.value.tabs.any { it.notebookId == notebookId }
+        return if (hasTab) {
+            _state.value.pageIndexFor(notebookId)
+        } else {
+            sessionStore?.get(notebookId)?.lastPageIndex ?: 0
+        }
     }
 
     fun resumeTab(): EditorTab? = _state.value.activeTab()

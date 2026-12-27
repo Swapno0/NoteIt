@@ -72,3 +72,40 @@ object PageFlingPolicy {
         }
     }
 }
+
+/**
+ * Separates fast scrolling / flinging from slow zoomed reading pans so pages above 115% zoom
+ * can reuse cached raster / pooled snapshots while flying past and immediately snap back to
+ * crisp vectors and high-resolution PDF tiles as soon as scrolling slows or stops.
+ */
+object ScrollRenderPolicy {
+    const val CRISP_RASTER_MAX_SCALE = 1.15f
+    const val FAST_FLING_MIN_DP_PER_SEC = 180f
+    const val FAST_DRAG_MIN_DP_PER_SEC = 550f
+
+    fun isFastScrolling(
+        isFlinging: Boolean,
+        flingVelocityPxPerSec: Float,
+        isDragging: Boolean,
+        dragVelocityPxPerSec: Float,
+        density: Float
+    ): Boolean {
+        val d = density.coerceAtLeast(1f)
+        return (isFlinging && flingVelocityPxPerSec >= FAST_FLING_MIN_DP_PER_SEC * d) ||
+            (isDragging && dragVelocityPxPerSec >= FAST_DRAG_MIN_DP_PER_SEC * d)
+    }
+
+    fun allowRasterForActivePage(
+        viewScale: Float,
+        contentPendingLoad: Boolean,
+        fastScrolling: Boolean
+    ): Boolean = viewScale <= CRISP_RASTER_MAX_SCALE || contentPendingLoad || fastScrolling
+
+    fun allowPooledNodeForActivePage(
+        activelyScrolling: Boolean,
+        viewScale: Float,
+        fastScrolling: Boolean
+    ): Boolean = activelyScrolling && (viewScale <= CRISP_RASTER_MAX_SCALE || fastScrolling)
+
+    fun shouldRequestPdfTiles(fastScrolling: Boolean): Boolean = !fastScrolling
+}

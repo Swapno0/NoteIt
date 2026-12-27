@@ -23,6 +23,7 @@ class LibraryPreferences(context: Context) {
     private val collapsed = booleanPreferencesKey("collapsed")
     private val hidden = stringSetPreferencesKey("hidden")
     private val orderKey = stringPreferencesKey("folder_orders")
+    private val sortOptionKey = stringPreferencesKey("sort_option")
     private val json = PageContentSerializer.json
 
     val sidebar = store.data.map {
@@ -41,6 +42,12 @@ class LibraryPreferences(context: Context) {
         if (raw == null) emptyList() else json.decodeFromString<List<FolderOrder>>(raw)
 
     val orders = store.data.map { it[orderKey] }.distinctUntilChanged().map(::decode)
+
+    val sortOptionName = store.data.map { it[sortOptionKey] }.distinctUntilChanged()
+
+    suspend fun setSortOptionName(name: String) {
+        store.edit { it[sortOptionKey] = name }
+    }
 
     suspend fun reorder(parentId: String?, ids: List<String>) {
         store.edit { prefs ->

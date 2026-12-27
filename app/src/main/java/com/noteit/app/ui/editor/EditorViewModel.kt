@@ -171,15 +171,30 @@ class EditorViewModel(
     private val rasterKeyCache = ConcurrentHashMap<String, CachedRasterKey>()
     private var saveJob: Job? = null
     private var tabIndexDebounceJob: Job? = null
+    private var zoomPersistJob: Job? = null
     private var versionCounter = 1L
 
-    private val _state = MutableStateFlow(
-        initialState ?: EditorUiState(
-            currentPageIndex = if (initialPaneRole == EditorPaneRole.PRIMARY) {
+    private val _state = MutableStateFlow(run {
+        val saved = container.notebookSessionStore.get(notebookId)
+        val allowedTools: Set<ToolType>? = if (isPrimary) null else ToolbarConfig.SECONDARY_ALLOWED_TOOLS
+        val fallbackTool = if (isPrimary) null else SecondaryTools.pen
+        val base = initialState ?: EditorUiState(
+            currentPageIndex = if (isPrimary) {
                 container.tabsManager.pageIndexFor(notebookId)
-            } else 0
+            } else {
+                saved.lastPageIndex
+            }
         )
-    )
+        base.copy(
+            zoomPercent = NotebookUiSessionCodec.clampZoomPercent(saved.zoomPercent),
+            toolConfig = NotebookUiSessionCodec.applyToToolConfig(
+                base = base.toolConfig,
+                saved = saved,
+                allowedTools = allowedTools,
+                fallbackTool = fallbackTool
+            )
+        )
+    })
     val state: StateFlow<EditorUiState> = _state.asStateFlow()
 
     private var lastFocusedPageIndex = _state.value.currentPageIndex
@@ -905,7 +920,6 @@ class EditorViewModel(
         if (pages.isEmpty()) return
         val target = index.coerceIn(pages.indices)
         focusPage(target, pageContentOrSchedule(pages[target]), isProgrammaticJump = true)
-        resetZoom()
     }
 
     // Scrolling changes the editing target without moving the viewport.
@@ -954,12 +968,16 @@ class EditorViewModel(
             canRedo = um.canRedo
         )
         tabIndexDebounceJob?.cancel()
-        if (isPrimary) {
-            if (isProgrammaticJump) {
+        if (isProgrammaticJump) {
+            container.notebookSessionStore.updatePageIndex(notebookId, index)
+            if (isPrimary) {
                 container.tabsManager.updatePageIndex(notebookId, index)
-            } else {
-                tabIndexDebounceJob = viewModelScope.launch {
-                    delay(TAB_PAGE_INDEX_DEBOUNCE_MS)
+            }
+        } else {
+            tabIndexDebounceJob = viewModelScope.launch {
+                delay(TAB_PAGE_INDEX_DEBOUNCE_MS)
+                container.notebookSessionStore.updatePageIndex(notebookId, index)
+                if (isPrimary) {
                     container.tabsManager.updatePageIndex(notebookId, index)
                 }
             }
@@ -972,7 +990,6 @@ class EditorViewModel(
         val updated = state.first { value -> value.pages.any { it.id == page.id } }
         shared.putClean(page.id, page.contentJson, content)
         focusPage(updated.pages.indexOfFirst { it.id == page.id }, content, isProgrammaticJump = true)
-        resetZoom()
     }
 
     fun setPageScrollDirection(direction: PageScrollDirection) {
@@ -1193,6 +1210,10 @@ class EditorViewModel(
         onContentMutated(prev, PageContent())
     }
 
+    private fun persistToolConfig(config: CanvasToolConfig) {
+        container.notebookSessionStore.updateToolConfig(notebookId, config)
+    }
+
     // Tool configuration helpers
     fun selectTool(tool: ToolType) {
         val current = _state.value.toolConfig
@@ -1212,6 +1233,7 @@ class EditorViewModel(
             openPopoverTool = togglePopover,
             selectedBlockId = clearBlock
         )
+        persistToolConfig(adjusted)
     }
 
     // Notion-style structured blocks & page templates
@@ -1373,20 +1395,10 @@ class EditorViewModel(
         }
     }
 
-    /**
-     * Flexcil-style Study Link: drops a clickable jump-back reference callout into the secondary pane
-     * pointing directly back to this notebook and page.
-     */
-    fun sendPageReferenceToSecondary(
-        onDeliverToSecondary: ((CanvasBlock) -> Unit)? = null
-    ) {
-        val secId = _state.value.secondaryNotebookId ?: run {
-            _state.value = _state.value.copy(statusMessage = "Open a second note first to send a link")
-            return
-        }
-        val nb = _state.value.notebook ?: return
+    fun createPageReferenceBlock(): CanvasBlock? {
+        val nb = _state.value.notebook ?: return null
         val pageIdx = _state.value.currentPageIndex
-        val refBlock = CanvasBlock(
+        return CanvasBlock(
             id = UUID.randomUUID().toString(),
             blockType = BlockType.CALLOUT,
             x = 70f,
@@ -1401,6 +1413,25 @@ class EditorViewModel(
             sourceNotebookTitle = nb.title,
             sourcePageIndex = pageIdx
         )
+    }
+
+    fun showStatusMessage(message: String) {
+        _state.value = _state.value.copy(statusMessage = message)
+    }
+
+    /**
+     * Flexcil-style Study Link: drops a clickable jump-back reference callout into the secondary pane
+     * pointing directly back to this notebook and page.
+     */
+    fun sendPageReferenceToSecondary(
+        onDeliverToSecondary: ((CanvasBlock) -> Unit)? = null
+    ) {
+        val secId = _state.value.secondaryNotebookId ?: run {
+            _state.value = _state.value.copy(statusMessage = "Open a second note first to send a link")
+            return
+        }
+        val refBlock = createPageReferenceBlock() ?: return
+        val pageIdx = refBlock.sourcePageIndex ?: _state.value.currentPageIndex
         val targetSecPage = _state.value.secondaryCurrentPageIndex
         if (onDeliverToSecondary != null) {
             onDeliverToSecondary(refBlock)
@@ -1480,17 +1511,19 @@ class EditorViewModel(
 
     fun applyPreset(preset: PenPresetEntity) {
         val tool = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.FOUNTAIN)
+        val nextConfig = _state.value.toolConfig.copy(
+            toolType = tool,
+            colorArgb = preset.colorArgb,
+            strokeWidth = preset.strokeWidth,
+            opacity = preset.opacity,
+            pressureSensitivity = preset.pressureSensitivity,
+            smoothing = preset.smoothing
+        )
         _state.value = _state.value.copy(
-            toolConfig = _state.value.toolConfig.copy(
-                toolType = tool,
-                colorArgb = preset.colorArgb,
-                strokeWidth = preset.strokeWidth,
-                opacity = preset.opacity,
-                pressureSensitivity = preset.pressureSensitivity,
-                smoothing = preset.smoothing
-            ),
+            toolConfig = nextConfig,
             openPopoverTool = null
         )
+        persistToolConfig(nextConfig)
     }
 
     fun saveCurrentAsPreset() {
@@ -1537,43 +1570,63 @@ class EditorViewModel(
     }
 
     fun setInkColor(argb: Long) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(colorArgb = argb))
+        val nextConfig = _state.value.toolConfig.copy(colorArgb = argb)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setToolWidth(width: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.withToolWidth(width))
+        val nextConfig = _state.value.toolConfig.withToolWidth(width)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setOpacity(opacity: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(opacity = opacity))
+        val nextConfig = _state.value.toolConfig.copy(opacity = opacity)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setPressureSensitivity(value: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(pressureSensitivity = value))
+        val nextConfig = _state.value.toolConfig.copy(pressureSensitivity = value)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setSmoothing(value: Float) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(smoothing = value))
+        val nextConfig = _state.value.toolConfig.copy(smoothing = value)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setEraserMode(mode: EraserMode) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(eraserMode = mode))
+        val nextConfig = _state.value.toolConfig.copy(eraserMode = mode)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setEraseHighlighterOnly(only: Boolean) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(eraseHighlighterOnly = only))
+        val nextConfig = _state.value.toolConfig.copy(eraseHighlighterOnly = only)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setShapeType(shapeType: ShapeType) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(shapeType = shapeType))
+        val nextConfig = _state.value.toolConfig.copy(shapeType = shapeType)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setShapeFill(enabled: Boolean) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(shapeFillEnabled = enabled))
+        val nextConfig = _state.value.toolConfig.copy(shapeFillEnabled = enabled)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setShapeDashed(dashed: Boolean) {
-        _state.value = _state.value.copy(toolConfig = _state.value.toolConfig.copy(shapeDashed = dashed))
+        val nextConfig = _state.value.toolConfig.copy(shapeDashed = dashed)
+        _state.value = _state.value.copy(toolConfig = nextConfig)
+        persistToolConfig(nextConfig)
     }
 
     fun setAutoShapeSnap(enabled: Boolean) {
@@ -1591,10 +1644,18 @@ class EditorViewModel(
     }
 
     fun setZoomPercent(percent: Int) {
-        _state.value = _state.value.copy(zoomPercent = percent)
+        val clamped = NotebookUiSessionCodec.clampZoomPercent(percent)
+        _state.value = _state.value.copy(zoomPercent = clamped)
+        zoomPersistJob?.cancel()
+        zoomPersistJob = viewModelScope.launch {
+            delay(TAB_PAGE_INDEX_DEBOUNCE_MS)
+            container.notebookSessionStore.updateZoomPercent(notebookId, clamped)
+        }
     }
 
     fun resetZoom() {
+        zoomPersistJob?.cancel()
+        container.notebookSessionStore.updateZoomPercent(notebookId, 100)
         _state.value = _state.value.copy(resetZoomTrigger = _state.value.resetZoomTrigger + 1, zoomPercent = 100)
     }
 
@@ -1834,6 +1895,7 @@ class EditorViewModel(
             container.driveSyncManager.markEditedInEditor()
 
             val targetUm = undoManager(targetPage.id)
+            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
             if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
             shared.registry.setActivePage(paneId, targetPage.id)
             val curState = _state.value
@@ -1906,6 +1968,7 @@ class EditorViewModel(
                 onComplete = { shared.endDetachedSave(targetPage.id) }
             )
             container.driveSyncManager.markEditedInEditor()
+            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
             if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
             shared.registry.setActivePage(paneId, targetPage.id)
 
@@ -1980,6 +2043,7 @@ class EditorViewModel(
                 onComplete = { shared.endDetachedSave(targetPage.id) }
             )
             container.driveSyncManager.markEditedInEditor()
+            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
             if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
             shared.registry.setActivePage(paneId, targetPage.id)
 
@@ -2123,9 +2187,14 @@ class EditorViewModel(
 
     // Flexcil-style Split / Popup Note controls
     fun openSecondaryNote(secondaryId: String, splitMode: Boolean = false, targetPageIndex: Int? = null) {
+        val nextPageIndex = when {
+            targetPageIndex != null -> targetPageIndex
+            secondaryId == _state.value.secondaryNotebookId -> _state.value.secondaryCurrentPageIndex
+            else -> container.notebookSessionStore.get(secondaryId).lastPageIndex
+        }
         _state.value = _state.value.copy(
             secondaryNotebookId = secondaryId,
-            secondaryCurrentPageIndex = if (secondaryId == _state.value.secondaryNotebookId) _state.value.secondaryCurrentPageIndex else 0,
+            secondaryCurrentPageIndex = nextPageIndex,
             secondaryTargetPageIndex = targetPageIndex,
             secondaryJumpToken = if (targetPageIndex != null) _state.value.secondaryJumpToken + 1 else _state.value.secondaryJumpToken,
             isSecondarySplitMode = splitMode,
@@ -2317,6 +2386,9 @@ class EditorViewModel(
     fun prepareTabSwitch() {
         switchingTabs = true
         tabIndexDebounceJob?.cancel()
+        zoomPersistJob?.cancel()
+        container.notebookSessionStore.updatePageIndex(notebookId, _state.value.currentPageIndex)
+        container.notebookSessionStore.updateZoomPercent(notebookId, _state.value.zoomPercent)
         if (isPrimary) {
             container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         }
@@ -2326,8 +2398,11 @@ class EditorViewModel(
     override fun onCleared() {
         saveJob?.cancel()
         tabIndexDebounceJob?.cancel()
+        zoomPersistJob?.cancel()
         idleWarmupJob?.cancel()
         decodeTracker.cancelAll()
+        container.notebookSessionStore.updatePageIndex(notebookId, _state.value.currentPageIndex)
+        container.notebookSessionStore.updateZoomPercent(notebookId, _state.value.zoomPercent)
         if (isPrimary) {
             container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         }

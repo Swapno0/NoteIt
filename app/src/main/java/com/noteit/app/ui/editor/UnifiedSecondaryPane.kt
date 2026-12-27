@@ -7,6 +7,10 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -44,10 +48,15 @@ import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.GridView
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Minimize
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.SyncAlt
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.VerticalSplit
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -97,7 +106,10 @@ import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.NotionColor
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.ToolType
+import com.noteit.app.model.ToolbarConfig
+import com.noteit.app.model.ToolbarItem
 import com.noteit.app.ui.components.ConfirmDeleteDialog
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -116,6 +128,8 @@ fun UnifiedSecondaryPane(
     role: EditorPaneRole,
     isMinimized: Boolean,
     onInteract: () -> Unit = {},
+    onTitleClick: () -> Unit = {},
+    onSendPageReferenceToPrimary: () -> Unit = {},
     onReferenceLinkClicked: (String, Int) -> Unit = { _, _ -> },
     onMirrorBlockToPrimary: (CanvasBlock) -> Unit = {},
     onToggleMode: () -> Unit,
@@ -138,6 +152,9 @@ fun UnifiedSecondaryPane(
     val state by key(viewModel) { viewModel.state.collectAsState() }
     val budget by key(viewModel) { viewModel.prefetchBudget.collectAsState() }
     val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
+    val secondaryPresets = remember(presets) {
+        presets.filter { SecondaryTools.presetTool(it.toolType) != null }
+    }
     val prefs by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
     val context = LocalContext.current
@@ -163,6 +180,7 @@ fun UnifiedSecondaryPane(
         showPalette = true
     }
     var showInsertBlockDialog by remember(viewModel) { mutableStateOf(false) }
+    var showCustomizeToolbar by remember(viewModel) { mutableStateOf(false) }
     var showAddPage by remember(viewModel) { mutableStateOf(false) }
     var showPageOverview by remember(viewModel) { mutableStateOf(false) }
     var textEditRequest by remember(viewModel) { mutableStateOf<Triple<Float, Float, CanvasTextBox?>?>(null) }
@@ -171,6 +189,17 @@ fun UnifiedSecondaryPane(
     var confirmDeleteImage by remember(viewModel) { mutableStateOf(false) }
     var confirmDeleteSelection by remember(viewModel) { mutableStateOf(false) }
     var confirmDeleteBlockId by remember(viewModel) { mutableStateOf<String?>(null) }
+    var zoomResizeToken by remember(viewModel) { mutableIntStateOf(0) }
+    var showZoomPill by remember(viewModel) { mutableStateOf(false) }
+    LaunchedEffect(viewModel, zoomResizeToken) {
+        if (zoomResizeToken == 0) {
+            showZoomPill = false
+            return@LaunchedEffect
+        }
+        showZoomPill = true
+        delay(1800L)
+        showZoomPill = false
+    }
 
     var secondaryCapturedRegion by remember(viewModel) { mutableStateOf<CapturedRegion?>(null) }
     var localClearCaptureToken by remember(viewModel) { mutableIntStateOf(0) }
@@ -354,9 +383,9 @@ fun UnifiedSecondaryPane(
         modifier
             .fillMaxSize()
             .onGloballyPositioned { coords -> onBoundsInWindowChanged(coords.boundsInWindow()) }
-            .border(
-                width = if (isDropTargetHighlighted) 3.dp else 1.dp,
-                color = if (isDropTargetHighlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
+            .then(
+                if (isDropTargetHighlighted) Modifier.border(3.dp, MaterialTheme.colorScheme.primary)
+                else Modifier
             )
     } else {
         modifier
@@ -381,7 +410,8 @@ fun UnifiedSecondaryPane(
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Header bar (draggable in popup mode)
+                // Header bar (draggable in popup mode; hidden independently in secondary fullscreen mode)
+                if (!state.isFullscreen) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -403,14 +433,28 @@ fun UnifiedSecondaryPane(
                         )
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Text(
-                        state.notebook?.title ?: "Study Note",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = if (isSplitMode) 180.dp else 96.dp)
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .clip(MaterialTheme.shapes.extraSmall)
+                            .clickable { onInteract(); onTitleClick() }
+                            .padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            state.notebook?.title ?: "Study Note",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.widthIn(max = if (isSplitMode) 160.dp else 88.dp)
+                        )
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Switch secondary notebook",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Spacer(Modifier.width(4.dp))
                     Box(
                         modifier = Modifier.weight(1f),
@@ -420,38 +464,6 @@ fun UnifiedSecondaryPane(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.horizontalScroll(rememberScrollState())
                         ) {
-                            PageBookmarkButton(currentPage, repo, modifier = Modifier.size(26.dp), iconSize = 16.dp)
-                            BookmarkListButton(state.pages, repo, modifier = Modifier.size(26.dp), iconSize = 16.dp) {
-                                onInteract()
-                                viewModel.goToPage(it)
-                            }
-                            IconButton(
-                                onClick = { onInteract(); showInsertBlockDialog = true },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(
-                                    Icons.Default.AutoAwesome,
-                                    contentDescription = "Insert Block or Template",
-                                    tint = if (state.toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurface,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                            IconButton(
-                                enabled = state.canUndo && state.pageRead == PageRead.READY,
-                                onClick = { onInteract(); viewModel.undo() },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo", modifier = Modifier.size(16.dp))
-                            }
-                            IconButton(
-                                enabled = state.canRedo && state.pageRead == PageRead.READY,
-                                onClick = { onInteract(); viewModel.redo() },
-                                modifier = Modifier.size(26.dp)
-                            ) {
-                                Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo", modifier = Modifier.size(16.dp))
-                            }
-                            VerticalDivider(modifier = Modifier.height(16.dp).padding(horizontal = 3.dp))
                             IconButton(
                                 enabled = state.currentPageIndex > 0,
                                 onClick = { onInteract(); viewModel.goToPage(state.currentPageIndex - 1) },
@@ -500,6 +512,27 @@ fun UnifiedSecondaryPane(
                             }
                         }
                     }
+                    IconButton(
+                        onClick = { onInteract(); onSendPageReferenceToPrimary() },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Link,
+                            contentDescription = "Send Page Link to Primary Pane",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { onInteract(); viewModel.toggleFullscreen() },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Fullscreen,
+                            contentDescription = "Fullscreen secondary pane",
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                     IconButton(onClick = { onInteract(); onToggleMode() }, modifier = Modifier.size(28.dp)) {
                         Icon(
                             if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
@@ -516,13 +549,13 @@ fun UnifiedSecondaryPane(
                         Icon(Icons.Default.Close, contentDescription = "Close", modifier = Modifier.size(16.dp))
                     }
                 }
+                }
 
-                // Compact streamlined secondary toolbar: Ballpoint, Highlighter, Eraser, Lasso, Capture, Shape, Image, presets.
+                // Customizable compact secondary toolbar (split & popup)
                 val displayedConfig = alignment.tool(state.toolConfig)
                 val displayedTool = displayedConfig.toolType
-                val secondaryPresets = remember(presets) {
-                    presets.filter { SecondaryTools.presetTool(it.toolType) != null }
-                }
+                val secondaryToolbarConfig = prefs.secondaryToolbarConfig
+                val visibleItems = secondaryToolbarConfig.visibleItems(ToolbarConfig.SECONDARY_ALLOWED_ITEMS)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp),
@@ -532,44 +565,109 @@ fun UnifiedSecondaryPane(
                         .horizontalScroll(rememberScrollState())
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 ) {
-                    if (prefs.toolbarConfig.showColorPalette) {
+                    if (secondaryToolbarConfig.showColorPalette) {
                         InkPaletteButton(state.toolConfig.colorArgb) {
                             onInteract()
                             openPalette()
                         }
                     }
-                    if (prefs.toolbarConfig.showHandwritingAlignment) {
+                    if (secondaryToolbarConfig.showHandwritingAlignment) {
                         AlignInkButton {
                             onInteract()
                             openAlignment()
                         }
                     }
-                    SecondaryTools.toolbar.forEach { slotTool ->
-                        val selected = displayedTool == slotTool
-                        Box(
-                            modifier = Modifier
-                                .size(30.dp)
-                                .clip(MaterialTheme.shapes.small)
-                                .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-                                .clickable {
-                                    onInteract()
-                                    if (slotTool == ToolType.IMAGE) pageImages.pick(null)
-                                    else selectTool(slotTool)
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                toolIconFor(slotTool),
-                                contentDescription = slotTool.displayName,
-                                tint = if (slotTool.isDrawingTool && selected) {
-                                    Color(state.toolConfig.colorArgb.toInt())
-                                } else if (selected) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurface
-                                },
-                                modifier = Modifier.size(16.dp)
-                            )
+                    val canUndoNow = state.canUndo && state.pageRead == PageRead.READY
+                    val canRedoNow = state.canRedo && state.pageRead == PageRead.READY
+                    visibleItems.forEach { item ->
+                        when (item) {
+                            ToolbarItem.UNDO -> Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable(enabled = canUndoNow) {
+                                        onInteract()
+                                        viewModel.undo()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Undo,
+                                    contentDescription = "Undo",
+                                    tint = if (canUndoNow) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            ToolbarItem.REDO -> Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .clickable(enabled = canRedoNow) {
+                                        onInteract()
+                                        viewModel.redo()
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Redo,
+                                    contentDescription = "Redo",
+                                    tint = if (canRedoNow) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.35f),
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            ToolbarItem.NOTION_BLOCKS -> Box(
+                                modifier = Modifier
+                                    .size(30.dp)
+                                    .clip(MaterialTheme.shapes.small)
+                                    .background(
+                                        if (state.toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primaryContainer
+                                        else Color.Transparent
+                                    )
+                                    .clickable {
+                                        onInteract()
+                                        showInsertBlockDialog = true
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.AutoAwesome,
+                                    contentDescription = "Insert Block or Template",
+                                    tint = if (state.toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                            else -> {
+                                val slotTool = item.toolType ?: return@forEach
+                                val selected = displayedTool == slotTool
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clip(MaterialTheme.shapes.small)
+                                        .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+                                        .clickable {
+                                            onInteract()
+                                            if (slotTool == ToolType.IMAGE) pageImages.pick(null)
+                                            else selectTool(slotTool)
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        toolIconFor(slotTool),
+                                        contentDescription = slotTool.displayName,
+                                        tint = if (slotTool.isDrawingTool && selected) {
+                                            Color(state.toolConfig.colorArgb.toInt())
+                                        } else if (selected) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
@@ -597,16 +695,7 @@ fun UnifiedSecondaryPane(
                         }
                     }
 
-                    if (prefs.toolbarConfig.showQuickColors) {
-                        VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
-                        val swatches = InkColorPalette.quickSwatches(state.toolConfig.toolType, prefs.savedInkColors)
-                        InkSwatches(swatches, state.toolConfig.colorArgb, 20.dp) { argb ->
-                            onInteract()
-                            viewModel.setInkColor(argb)
-                        }
-                    }
-
-                    if (secondaryPresets.isNotEmpty()) {
+                    if (secondaryToolbarConfig.showSavedPresets && secondaryPresets.isNotEmpty()) {
                         VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
                         secondaryPresets.forEach { preset ->
                             val isActive = preset.toolType == state.toolConfig.toolType.name &&
@@ -641,6 +730,25 @@ fun UnifiedSecondaryPane(
                             )
                         }
                     }
+
+                    VerticalDivider(modifier = Modifier.height(22.dp).padding(horizontal = 3.dp))
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(MaterialTheme.shapes.small)
+                            .clickable {
+                                onInteract()
+                                showCustomizeToolbar = true
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            Icons.Default.Tune,
+                            contentDescription = "Customize secondary toolbar",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
                 }
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
@@ -656,6 +764,8 @@ fun UnifiedSecondaryPane(
                         currentPageIndex = state.currentPageIndex,
                         pageJumpToken = state.pageJumpToken,
                         resetZoomTrigger = state.resetZoomTrigger,
+                        sessionKey = viewModel.notebookId,
+                        initialZoomPercent = state.zoomPercent,
                         memoryTrimGeneration = memoryTrimGen,
                         onScrollPageHint = viewModel::onScrollPageHint,
                         registerCacheInvalidator = viewModel::registerCacheInvalidator,
@@ -709,7 +819,10 @@ fun UnifiedSecondaryPane(
                         onRequestTextInput = { px, py, existing ->
                             textEditRequest = Triple(px, py, existing)
                         },
-                        onZoomChanged = viewModel::setZoomPercent,
+                        onZoomChanged = { pct ->
+                            viewModel.setZoomPercent(pct)
+                            zoomResizeToken++
+                        },
                         onBlockSelected = viewModel::selectBlock,
                         onImageSelected = viewModel::selectImage,
                         onRequestEditBlock = { editingBlock = it },
@@ -797,6 +910,52 @@ fun UnifiedSecondaryPane(
                     )
                     PageReadOverlay(state.pageRead, viewModel::retryPageRead)
 
+                    if (state.isFullscreen) {
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.9f),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(10.dp)
+                                .zIndex(35f)
+                                .clickable { onInteract(); viewModel.toggleFullscreen() }
+                        ) {
+                            Icon(
+                                Icons.Default.FullscreenExit,
+                                contentDescription = "Exit Fullscreen",
+                                modifier = Modifier.padding(8.dp).size(18.dp)
+                            )
+                        }
+                    }
+
+                    androidx.compose.animation.AnimatedVisibility(
+                        visible = showZoomPill && !alignment.selecting && secondaryCapturedRegion == null &&
+                            state.activeSelection.isEmpty && state.selectedBlockId == null && state.selectedImageId == null,
+                        enter = fadeIn(tween(120)),
+                        exit = fadeOut(tween(250)),
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 10.dp)
+                            .zIndex(20f)
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.extraLarge,
+                            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.clickable(enabled = state.zoomPercent != 100) {
+                                onInteract()
+                                viewModel.resetZoom()
+                            }
+                        ) {
+                            Text(
+                                "${state.zoomPercent}%",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+
                     if (showPalette) {
                         InkPalettePicker(
                             initialColor = state.toolConfig.colorArgb,
@@ -817,7 +976,6 @@ fun UnifiedSecondaryPane(
                             tool = popTool,
                             config = state.toolConfig,
                             onDismiss = viewModel::dismissPopover,
-                            onSelectTool = null,
                             onOpenPalette = openPalette,
                             onSetColor = viewModel::setInkColor,
                             onSetWidth = viewModel::setToolWidth,
@@ -1148,6 +1306,35 @@ fun UnifiedSecondaryPane(
                 }
             }
         }
+    }
+
+    if (showCustomizeToolbar) {
+        val secondaryPresetIds = secondaryPresets.map { it.id }.toSet()
+        ToolbarCustomizationDialog(
+            title = "Customize Secondary Toolbar",
+            showDockPosition = false,
+            allowedItems = ToolbarConfig.SECONDARY_ALLOWED_ITEMS,
+            showQuickColorsOption = false,
+            showQuickThicknessesOption = false,
+            toolbarConfig = prefs.secondaryToolbarConfig,
+            presets = secondaryPresets,
+            onUpdateConfig = { updated ->
+                scope.launch { container.preferencesRepository.setSecondaryToolbarConfig(updated) }
+            },
+            onResetConfig = {
+                scope.launch { container.preferencesRepository.setSecondaryToolbarConfig(ToolbarConfig.secondaryDefault()) }
+            },
+            onReorderPresets = { reorderedSecondaryIds ->
+                val queue = ArrayDeque(reorderedSecondaryIds)
+                val mergedIds = presets.map { preset ->
+                    if (preset.id in secondaryPresetIds && queue.isNotEmpty()) queue.removeFirst()
+                    else preset.id
+                }
+                viewModel.reorderPresets(mergedIds)
+            },
+            onDeletePreset = viewModel::deletePreset,
+            onDismiss = { showCustomizeToolbar = false }
+        )
     }
 
     if (showInsertBlockDialog) {

@@ -32,6 +32,7 @@ data class UserPreferences(
     val autoShapeSnapEnabled: Boolean = true,
     val toolbarDockPosition: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
     val toolbarConfig: ToolbarConfig = ToolbarConfig(),
+    val secondaryToolbarConfig: ToolbarConfig = ToolbarConfig.secondaryDefault(),
     val savedInkColors: List<Long> = emptyList(),
     val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
     val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
@@ -66,6 +67,7 @@ class UserPreferencesRepository(private val context: Context) {
         val AUTO_SHAPE_SNAP = booleanPreferencesKey("auto_shape_snap")
         val TOOLBAR_DOCK = stringPreferencesKey("toolbar_dock")
         val TOOLBAR_CONFIG_JSON = stringPreferencesKey("toolbar_config_json")
+        val SECONDARY_TOOLBAR_CONFIG_JSON = stringPreferencesKey("secondary_toolbar_config_json")
         val SAVED_INK_COLORS = stringSetPreferencesKey("saved_ink_colors")
         val SPLIT_SIDES_SWAPPED = booleanPreferencesKey("split_sides_swapped")
         val PAGE_SCROLL_DIR = stringPreferencesKey("page_scroll_direction")
@@ -93,6 +95,9 @@ class UserPreferencesRepository(private val context: Context) {
         val toolbarConfig = p[Keys.TOOLBAR_CONFIG_JSON]?.let { raw ->
             runCatching { PageContentSerializer.json.decodeFromString<ToolbarConfig>(raw) }.getOrNull()
         } ?: ToolbarConfig()
+        val secondaryToolbarConfig = p[Keys.SECONDARY_TOOLBAR_CONFIG_JSON]?.let { raw ->
+            runCatching { PageContentSerializer.json.decodeFromString<ToolbarConfig>(raw) }.getOrNull()
+        } ?: ToolbarConfig.secondaryDefault()
         val editorTabs = p[Keys.EDITOR_TABS_JSON]?.let { raw ->
             runCatching { PageContentSerializer.json.decodeFromString<EditorTabsState>(raw) }.getOrNull()
         } ?: EditorTabsState()
@@ -103,6 +108,7 @@ class UserPreferencesRepository(private val context: Context) {
             autoShapeSnapEnabled = p[Keys.AUTO_SHAPE_SNAP] ?: true,
             toolbarDockPosition = parseEnum(p[Keys.TOOLBAR_DOCK], ToolbarDockPosition.FLOATING),
             toolbarConfig = toolbarConfig,
+            secondaryToolbarConfig = secondaryToolbarConfig,
             savedInkColors = p[Keys.SAVED_INK_COLORS].orEmpty().mapNotNull(InkColorPalette::parseHex).sorted(),
             splitSidesSwapped = p[Keys.SPLIT_SIDES_SWAPPED] ?: false,
             pageScrollDirection = parseEnum(p[Keys.PAGE_SCROLL_DIR], PageScrollDirection.VERTICAL),
@@ -160,6 +166,11 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setToolbarConfig(config: ToolbarConfig) {
         val encoded = PageContentSerializer.json.encodeToString(config)
         context.dataStore.edit { it[Keys.TOOLBAR_CONFIG_JSON] = encoded }
+    }
+
+    suspend fun setSecondaryToolbarConfig(config: ToolbarConfig) {
+        val encoded = PageContentSerializer.json.encodeToString(config)
+        context.dataStore.edit { it[Keys.SECONDARY_TOOLBAR_CONFIG_JSON] = encoded }
     }
 
     suspend fun setInkColorSaved(argb: Long, saved: Boolean) {

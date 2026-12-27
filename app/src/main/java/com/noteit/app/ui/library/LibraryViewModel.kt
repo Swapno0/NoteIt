@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
@@ -46,7 +47,12 @@ enum class SortOption(val label: String) {
     UPDATED("Recently Modified"),
     OPENED("Recently Opened"),
     TITLE("Title A–Z"),
-    PAGES("Page Count")
+    PAGES("Page Count");
+
+    companion object {
+        fun fromStoredName(raw: String?): SortOption =
+            raw?.let { runCatching { valueOf(it) }.getOrNull() } ?: UPDATED
+    }
 }
 
 data class LibraryUiState(
@@ -85,7 +91,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     private val _filter = MutableStateFlow(LibraryFilter.HOME)
     private val _selectedFolderId = MutableStateFlow<String?>(null)
     private val _searchQuery = MutableStateFlow("")
-    private val _sortOption = MutableStateFlow(SortOption.UPDATED)
     private val _isGridView = MutableStateFlow(true)
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
@@ -102,6 +107,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     private val plannerRepo = container.plannerRepository
     private val library = prefsRepo.library
+    private val sortOptionFlow = library.sortOptionName.map(SortOption::fromStoredName)
     val sidebar = library.sidebar.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SidebarPreferences())
 
     fun toggleSidebar() {
@@ -122,7 +128,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     val uiState: StateFlow<LibraryUiState> = combine(
-        combine(_filter, _selectedFolderId, _searchQuery, _sortOption, _isGridView) { f, fid, q, s, g ->
+        combine(_filter, _selectedFolderId, _searchQuery, sortOptionFlow, _isGridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
         },
         combine(repo.observeFolders(), library.orders, ::orderedFolders).flowOn(Dispatchers.Default),
@@ -274,7 +280,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun setSortOption(option: SortOption) {
-        _sortOption.value = option
+        viewModelScope.launch { library.setSortOptionName(option.name) }
     }
 
     fun toggleViewMode() {

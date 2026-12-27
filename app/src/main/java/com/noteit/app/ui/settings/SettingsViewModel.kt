@@ -129,6 +129,14 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { prefsRepo.setToolbarConfig(ToolbarConfig()) }
     }
 
+    fun setSecondaryToolbarConfig(config: ToolbarConfig) {
+        viewModelScope.launch { prefsRepo.setSecondaryToolbarConfig(config) }
+    }
+
+    fun resetSecondaryToolbarConfig() {
+        viewModelScope.launch { prefsRepo.setSecondaryToolbarConfig(ToolbarConfig.secondaryDefault()) }
+    }
+
     fun setPageScrollDirection(direction: PageScrollDirection) {
         viewModelScope.launch { prefsRepo.setPageScrollDirection(direction) }
     }

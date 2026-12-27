@@ -49,20 +49,20 @@ private val DarkColors = darkColorScheme(
 )
 
 private val Naruto = darkColorScheme(
-    background = Color(0xFF0A0A0C),
+    background = Color(0xFF050507),
     onBackground = Color(0xFFF5F3F0),
-    surface = Color(0xFF141418),
+    surface = Color(0xFF08080A),
     onSurface = Color(0xFFF5F3F0),
-    surfaceVariant = Color(0xFF1F1A17),
+    surfaceVariant = Color(0xFF121010),
     onSurfaceVariant = Color(0xFFB5A99E),
     surfaceTint = Color(0xFFFF6B00),
-    surfaceDim = Color(0xFF0A0A0C),
+    surfaceDim = Color(0xFF050507),
     surfaceBright = Color(0xFF2B221C),
-    surfaceContainerLowest = Color(0xFF070709),
-    surfaceContainerLow = Color(0xFF111115),
-    surfaceContainer = Color(0xFF171516),
-    surfaceContainerHigh = Color(0xFF201A17),
-    surfaceContainerHighest = Color(0xFF2A211B),
+    surfaceContainerLowest = Color(0xFF040406),
+    surfaceContainerLow = Color(0xFF0C0B0E),
+    surfaceContainer = Color(0xFF121114),
+    surfaceContainerHigh = Color(0xFF1A1615),
+    surfaceContainerHighest = Color(0xFF231C18),
     primary = Color(0xFFFF6B00),
     onPrimary = Color(0xFF0A0A0C),
     primaryContainer = Color(0xFF3D1D06),
@@ -73,7 +73,7 @@ private val Naruto = darkColorScheme(
     onSecondaryContainer = Color(0xFFFFD180),
     outline = Color(0xFF8C4612),
     outlineVariant = Color(0xFF2E221A),
-    inversePrimary = Color(0xFF141418),
+    inversePrimary = Color(0xFF08080A),
     error = Color(0xFFFF5252)
 )
 

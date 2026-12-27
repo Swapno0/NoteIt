@@ -3,6 +3,10 @@ package com.noteit.app.ui.editor
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -79,6 +83,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.delay
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
 import com.noteit.app.ui.calendar.CalendarEventEditorDialog
@@ -100,6 +105,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.zIndex
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -182,7 +188,8 @@ fun EditorScreen(
                         container = container,
                         notebookId = secId,
                         initialState = EditorUiState(
-                            currentPageIndex = state.secondaryTargetPageIndex ?: state.secondaryCurrentPageIndex,
+                            currentPageIndex = state.secondaryTargetPageIndex
+                                ?: container.notebookSessionStore.get(secId).lastPageIndex,
                             toolConfig = CanvasToolConfig(toolType = SecondaryTools.pen)
                         ),
                         initialPaneRole = secondaryRole
@@ -270,6 +277,7 @@ fun EditorScreen(
     }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
+    var showSecondaryTitlePicker by remember { mutableStateOf(false) }
     var showOpenTabPicker by remember { mutableStateOf(false) }
     var showInsertBlockDialog by remember(viewModel) { mutableStateOf(false) }
     var showAddToCalendarDialog by remember { mutableStateOf(false) }
@@ -279,6 +287,17 @@ fun EditorScreen(
     var confirmDeleteBlockId by remember(viewModel) { mutableStateOf<String?>(null) }
     var confirmDeleteSelection by remember(viewModel) { mutableStateOf(false) }
     var confirmDeleteImage by remember(viewModel) { mutableStateOf(false) }
+    var zoomResizeToken by remember(viewModel) { mutableIntStateOf(0) }
+    var showZoomPill by remember(viewModel) { mutableStateOf(false) }
+    LaunchedEffect(viewModel, zoomResizeToken) {
+        if (zoomResizeToken == 0) {
+            showZoomPill = false
+            return@LaunchedEffect
+        }
+        showZoomPill = true
+        delay(1800L)
+        showZoomPill = false
+    }
     val uiScope = rememberCoroutineScope()
 
     // Floating toolbar drag offset
@@ -287,7 +306,9 @@ fun EditorScreen(
 
     // Split resize & Region Capture cross-pane drag state
     val density = LocalDensity.current
+    val layoutDirection = LocalLayoutDirection.current
     var splitRatio by remember { mutableFloatStateOf(0.54f) }
+    var isDraggingSplitDivider by remember { mutableStateOf(false) }
     var primaryCapturedRegion by remember(viewModel) { mutableStateOf<CapturedRegion?>(null) }
     var primaryClearCaptureToken by remember(viewModel) { mutableIntStateOf(0) }
     var secondaryClearCaptureToken by remember { mutableIntStateOf(0) }
@@ -333,6 +354,19 @@ fun EditorScreen(
             primaryClearCaptureToken++
         } else {
             secondaryClearCaptureToken++
+        }
+    }
+
+    fun openReferenceInPrimary(targetNotebookId: String, targetPageIndex: Int) {
+        if (targetNotebookId == viewModel.notebookId) {
+            viewModel.goToPage(targetPageIndex)
+            viewModel.showStatusMessage("Jumped to page ${targetPageIndex + 1}")
+        } else {
+            viewModel.flushSaveImmediately()
+            container.notebookSessionStore.updatePageIndex(targetNotebookId, targetPageIndex)
+            container.tabsManager.openTab(targetNotebookId, com.noteit.app.model.EditorTabKind.NOTEBOOK)
+            container.tabsManager.updatePageIndex(targetNotebookId, targetPageIndex)
+            onSwitchTab(targetNotebookId, com.noteit.app.model.EditorTabKind.NOTEBOOK)
         }
     }
 
@@ -445,11 +479,6 @@ fun EditorScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                if (currentPage?.pdfPageIndex != null) "PDF Annotation" else currentTemplate.displayName,
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
                         }
 
                         // Page overview trigger pill
@@ -488,13 +517,6 @@ fun EditorScreen(
                                 )
                             }
                         }
-                        PageBookmarkButton(currentPage, container.noteRepository, Modifier.size(36.dp))
-                        IconButton(enabled = state.canUndo, onClick = { viewModel.undo() }) {
-                            Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = "Undo")
-                        }
-                        IconButton(enabled = state.canRedo, onClick = { viewModel.redo() }) {
-                            Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = "Redo")
-                        }
                         if (state.hasClipboard) {
                             IconButton(onClick = viewModel::pasteClipboard) {
                                 Icon(
@@ -503,14 +525,6 @@ fun EditorScreen(
                                     tint = MaterialTheme.colorScheme.primary
                                 )
                             }
-                        }
-                        IconButton(onClick = { showInsertBlockDialog = true }) {
-                            Icon(
-                                Icons.Default.AutoAwesome,
-                                contentDescription = "Blocks & Notion Templates",
-                                tint = if (state.toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface
-                            )
                         }
                         IconButton(onClick = { showSecondaryPicker = true }) {
                             Icon(
@@ -557,8 +571,8 @@ fun EditorScreen(
                 }
             }
 
-            // Docked Top Pen Toolbar
-            if (state.toolbarDock == ToolbarDockPosition.TOP && !state.isFullscreen) {
+            // Docked Top Pen Toolbar (stays visible in fullscreen mode)
+            if (state.toolbarDock == ToolbarDockPosition.TOP) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -585,65 +599,77 @@ fun EditorScreen(
                         onSelectThickness = viewModel::setToolWidth,
                         onPickImage = { pageImages.pick(null) },
                         hasClipboard = state.hasClipboard,
-                        onPasteClipboard = viewModel::pasteClipboard
+                        onPasteClipboard = viewModel::pasteClipboard,
+                        canUndo = state.canUndo && state.pageRead == PageRead.READY,
+                        canRedo = state.canRedo && state.pageRead == PageRead.READY,
+                        onUndo = viewModel::undo,
+                        onRedo = viewModel::redo,
+                        onOpenBlocks = { showInsertBlockDialog = true }
                     )
                 }
             }
 
-            // Main editing workspace (supports Left/Right docked toolbar + Split/Popup secondary note)
-            Row(
+            // Main editing workspace (Left/Right docked toolbar lives inside primary pane so split divider sits properly)
+            BoxWithConstraints(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
                     .background(Color(PaperColorPalette.NOTEBOOK_CANVAS_BG_ARGB))
+                    .onGloballyPositioned { coords ->
+                        workspaceOriginInWindow = coords.positionInWindow()
+                    }
             ) {
-                if (state.toolbarDock == ToolbarDockPosition.LEFT && !state.isFullscreen) {
-                    FloatingPenToolbar(
-                        modifier = Modifier.padding(6.dp),
-                        isVertical = true,
-                        isFloating = false,
-                        toolConfig = alignment.tool(state.toolConfig),
-                        toolbarConfig = state.toolbarConfig,
-                        presets = presets,
-                        onSelectTool = ::selectEditorTool,
-                        onApplyPreset = viewModel::applyPreset,
-                        onSavePreset = viewModel::saveCurrentAsPreset,
-                        onDeletePreset = viewModel::deletePreset,
-                        onReorderPresets = viewModel::reorderPresets,
-                        onCustomizeToolbar = { showCustomizeToolbar = true },
-                        onOpenPalette = openPalette,
-                        onAlignHandwriting = ::openAlignment,
-                        savedColors = preferences.savedInkColors,
-                        onSelectColor = viewModel::setInkColor,
-                        onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { pageImages.pick(null) },
-                        hasClipboard = state.hasClipboard,
-                        onPasteClipboard = viewModel::pasteClipboard
-                    )
-                }
+                val workspaceWidthPx = constraints.maxWidth.toFloat()
+                val workspaceHeightPx = constraints.maxHeight.toFloat()
+                val isSplitActive = secondaryVm != null && state.isSecondarySplitMode
+                val splitOrder = if (preferences.splitSidesSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
+                val primaryOnRight = splitOrder.primaryOnRight(layoutDirection)
+                val secondaryVisibleNow = state.secondaryNotebookId != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
+                val dragPointer = activeCaptureDrag?.let { Offset(it.currentWindowX, it.currentWindowY) }
+                val highlightSecondary = activeCaptureDrag != null && dragPointer != null &&
+                    secondaryVisibleNow && secondaryBoundsInWindow.contains(dragPointer)
+                val highlightPrimary = activeCaptureDrag != null && dragPointer != null &&
+                    !highlightSecondary && primaryBoundsInWindow.contains(dragPointer) &&
+                    !(activeCaptureDrag?.fromPrimary == true)
 
-                // Primary canvas (+ optional Split view sibling)
-                BoxWithConstraints(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .onGloballyPositioned { coords ->
-                            workspaceOriginInWindow = coords.positionInWindow()
+                val primaryContent: @Composable (Modifier) -> Unit = { mod ->
+                    Row(modifier = mod) {
+                        if (state.toolbarDock == ToolbarDockPosition.LEFT) {
+                            val padStart = 6.dp
+                            val padEnd = if (isSplitActive && primaryOnRight) 10.dp else 6.dp
+                            FloatingPenToolbar(
+                                modifier = Modifier.padding(start = padStart, top = 6.dp, end = padEnd, bottom = 6.dp),
+                                isVertical = true,
+                                isFloating = false,
+                                toolConfig = alignment.tool(state.toolConfig),
+                                toolbarConfig = state.toolbarConfig,
+                                presets = presets,
+                                onSelectTool = ::selectEditorTool,
+                                onApplyPreset = viewModel::applyPreset,
+                                onSavePreset = viewModel::saveCurrentAsPreset,
+                                onDeletePreset = viewModel::deletePreset,
+                                onReorderPresets = viewModel::reorderPresets,
+                                onCustomizeToolbar = { showCustomizeToolbar = true },
+                                onOpenPalette = openPalette,
+                                onAlignHandwriting = ::openAlignment,
+                                savedColors = preferences.savedInkColors,
+                                onSelectColor = viewModel::setInkColor,
+                                onSelectThickness = viewModel::setToolWidth,
+                                onPickImage = { pageImages.pick(null) },
+                                hasClipboard = state.hasClipboard,
+                                onPasteClipboard = viewModel::pasteClipboard,
+                                canUndo = state.canUndo && state.pageRead == PageRead.READY,
+                                canRedo = state.canRedo && state.pageRead == PageRead.READY,
+                                onUndo = viewModel::undo,
+                                onRedo = viewModel::redo,
+                                onOpenBlocks = { showInsertBlockDialog = true }
+                            )
                         }
-                ) {
-                    val workspaceWidthPx = constraints.maxWidth.toFloat()
-                    val workspaceHeightPx = constraints.maxHeight.toFloat()
-                    val secondaryVisibleNow = state.secondaryNotebookId != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
-                    val dragPointer = activeCaptureDrag?.let { Offset(it.currentWindowX, it.currentWindowY) }
-                    val highlightSecondary = activeCaptureDrag != null && dragPointer != null &&
-                        secondaryVisibleNow && secondaryBoundsInWindow.contains(dragPointer)
-                    val highlightPrimary = activeCaptureDrag != null && dragPointer != null &&
-                        !highlightSecondary && primaryBoundsInWindow.contains(dragPointer) &&
-                        !(activeCaptureDrag?.fromPrimary == true)
 
-                    val primaryContent: @Composable (Modifier) -> Unit = { mod ->
                         Box(
-                            modifier = mod
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight()
                                 .onGloballyPositioned { coords -> primaryBoundsInWindow = coords.boundsInWindow() }
                                 .then(
                                     if (highlightPrimary) Modifier.border(3.dp, MaterialTheme.colorScheme.primary)
@@ -681,6 +707,8 @@ fun EditorScreen(
                                 selectedBlockId = state.selectedBlockId,
                                 selectedImageId = state.selectedImageId,
                                 resetZoomTrigger = state.resetZoomTrigger,
+                                sessionKey = viewModel.notebookId,
+                                initialZoomPercent = state.zoomPercent,
                                 currentPageIndex = state.currentPageIndex,
                                 pageJumpToken = state.pageJumpToken,
                                 memoryTrimGeneration = memoryTrimGen,
@@ -703,7 +731,10 @@ fun EditorScreen(
                                 onRequestTextInput = { px, py, existing ->
                                     textEditRequest = TextEditRequest(px, py, existing)
                                 },
-                                onZoomChanged = viewModel::setZoomPercent,
+                                onZoomChanged = { pct ->
+                                    viewModel.setZoomPercent(pct)
+                                    zoomResizeToken++
+                                },
                                 onBlockSelected = viewModel::selectBlock,
                                 onImageSelected = viewModel::selectImage,
                                 onRequestEditBlock = { blk -> editingBlock = blk },
@@ -799,6 +830,7 @@ fun EditorScreen(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(14.dp)
+                                        .zIndex(20f)
                                         .clickable { viewModel.toggleFullscreen() }
                                 ) {
                                     Icon(
@@ -834,6 +866,11 @@ fun EditorScreen(
                                     onPickImage = { pageImages.pick(null) },
                                     hasClipboard = state.hasClipboard,
                                     onPasteClipboard = viewModel::pasteClipboard,
+                                    canUndo = state.canUndo && state.pageRead == PageRead.READY,
+                                    canRedo = state.canRedo && state.pageRead == PageRead.READY,
+                                    onUndo = viewModel::undo,
+                                    onRedo = viewModel::redo,
+                                    onOpenBlocks = { showInsertBlockDialog = true },
                                     onDragDelta = { dx, dy ->
                                         floatingToolbarX += dx
                                         floatingToolbarY = (floatingToolbarY + dy).coerceAtLeast(0f)
@@ -1104,60 +1141,22 @@ fun EditorScreen(
                                 }
                             }
 
-                            // The alignment prompt uses this same space while drawing a lasso.
-                            if (!alignment.selecting) Row(
+                            // Briefly show the zoom percentage pill only after the user resizes or resets zoom.
+                            androidx.compose.animation.AnimatedVisibility(
+                                visible = showZoomPill && !alignment.selecting,
+                                enter = fadeIn(tween(120)),
+                                exit = fadeOut(tween(250)),
                                 modifier = Modifier
                                     .align(Alignment.BottomCenter)
-                                    .padding(bottom = 14.dp),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                    .padding(bottom = 14.dp)
                             ) {
                                 Surface(
                                     shape = MaterialTheme.shapes.extraLarge,
                                     color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                                    shadowElevation = 6.dp
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 4.dp)
-                                    ) {
-                                        IconButton(
-                                            enabled = state.currentPageIndex > 0,
-                                            onClick = { viewModel.goToPage(state.currentPageIndex - 1) },
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Previous page", modifier = Modifier.size(18.dp))
-                                        }
-                                        LivePageIndicatorText(
-                                            pageIndexFlow = viewModel.scrollDisplayPageIndex,
-                                            pageCount = state.pages.size,
-                                            prefix = "Page ",
-                                            separator = " / ",
-                                            modifier = Modifier
-                                                .clickable { showPageOverview = true }
-                                                .padding(horizontal = 8.dp)
-                                        )
-                                        IconButton(
-                                            enabled = state.currentPageIndex < state.pages.lastIndex,
-                                            onClick = { viewModel.goToPage(state.currentPageIndex + 1) },
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Icon(Icons.AutoMirrored.Filled.ArrowForward, contentDescription = "Next page", modifier = Modifier.size(18.dp))
-                                        }
-                                        IconButton(
-                                            onClick = { showAddPage = true },
-                                            modifier = Modifier.size(36.dp)
-                                        ) {
-                                            Icon(Icons.Default.Add, contentDescription = "Add page", modifier = Modifier.size(18.dp))
-                                        }
-                                    }
-                                }
-
-                                Surface(
-                                    shape = MaterialTheme.shapes.extraLarge,
-                                    color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
                                     shadowElevation = 6.dp,
-                                    modifier = Modifier.clickable { viewModel.resetZoom() }
+                                    modifier = Modifier.clickable(enabled = state.zoomPercent != 100) {
+                                        viewModel.resetZoom()
+                                    }
                                 ) {
                                     Text(
                                         "${state.zoomPercent}%",
@@ -1167,26 +1166,68 @@ fun EditorScreen(
                                 }
                             }
                         }
-                    }
 
-                    if (secondaryVm != null && state.isSecondarySplitMode) {
-                        val order = if (preferences.splitSidesSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
-                        Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = order) {
-                            key(viewModel) { primaryContent(Modifier.weight(splitRatio).fillMaxHeight()) }
-                            SplitDivider(
-                                order = order,
-                                workspaceWidthPx = workspaceWidthPx,
-                                onSwap = { uiScope.launch { container.preferencesRepository.swapSplitSides() } },
-                                onReset = { splitRatio = 0.5f },
-                                onResize = { delta -> splitRatio = (splitRatio + delta).coerceIn(0.25f, 0.75f) }
+                        if (state.toolbarDock == ToolbarDockPosition.RIGHT) {
+                            val padStart = if (isSplitActive && !primaryOnRight) 10.dp else 6.dp
+                            val padEnd = 6.dp
+                            FloatingPenToolbar(
+                                modifier = Modifier.padding(start = padStart, top = 6.dp, end = padEnd, bottom = 6.dp),
+                                isVertical = true,
+                                isFloating = false,
+                                toolConfig = alignment.tool(state.toolConfig),
+                                toolbarConfig = state.toolbarConfig,
+                                presets = presets,
+                                onSelectTool = ::selectEditorTool,
+                                onApplyPreset = viewModel::applyPreset,
+                                onSavePreset = viewModel::saveCurrentAsPreset,
+                                onDeletePreset = viewModel::deletePreset,
+                                onReorderPresets = viewModel::reorderPresets,
+                                onCustomizeToolbar = { showCustomizeToolbar = true },
+                                onOpenPalette = openPalette,
+                                onAlignHandwriting = ::openAlignment,
+                                savedColors = preferences.savedInkColors,
+                                onSelectColor = viewModel::setInkColor,
+                                onSelectThickness = viewModel::setToolWidth,
+                                onPickImage = { pageImages.pick(null) },
+                                hasClipboard = state.hasClipboard,
+                                onPasteClipboard = viewModel::pasteClipboard,
+                                canUndo = state.canUndo && state.pageRead == PageRead.READY,
+                                canRedo = state.canRedo && state.pageRead == PageRead.READY,
+                                onUndo = viewModel::undo,
+                                onRedo = viewModel::redo,
+                                onOpenBlocks = { showInsertBlockDialog = true }
                             )
+                        }
+                    }
+                }
+
+                if (secondaryVm != null && state.isSecondarySplitMode) {
+                    val dockedToolbarReservePx = if (
+                        state.toolbarDock == ToolbarDockPosition.LEFT ||
+                        state.toolbarDock == ToolbarDockPosition.RIGHT
+                    ) with(density) { 64.dp.toPx() } else 0f
+                    val minPrimaryRatio = if (workspaceWidthPx > 0f && dockedToolbarReservePx > 0f) {
+                        max(0.25f, ((dockedToolbarReservePx + with(density) { 180.dp.toPx() }) / workspaceWidthPx).coerceAtMost(0.55f))
+                    } else 0.25f
+                    val effectiveSplitRatio = splitRatio.coerceIn(minPrimaryRatio, 0.75f)
+                    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = splitOrder) {
+                        key(viewModel) { primaryContent(Modifier.weight(effectiveSplitRatio).fillMaxHeight()) }
+                        SplitDividerLine(isDragging = isDraggingSplitDivider)
+                        key(secondaryVm) {
                             UnifiedSecondaryPane(
                                 container = container,
                                 viewModel = secondaryVm,
                                 role = EditorPaneRole.SPLIT_SECONDARY,
                                 isMinimized = false,
                                 onInteract = { focusedPane = EditorPaneRole.SPLIT_SECONDARY },
-                                onReferenceLinkClicked = viewModel::jumpToReference,
+                                onTitleClick = { showSecondaryTitlePicker = true },
+                                onSendPageReferenceToPrimary = {
+                                    secondaryVm.createPageReferenceBlock()?.let { block ->
+                                        viewModel.appendExternalBlock(block)
+                                        viewModel.showStatusMessage("Sent reference link to main note (p.${(block.sourcePageIndex ?: 0) + 1})")
+                                    }
+                                },
+                                onReferenceLinkClicked = ::openReferenceInPrimary,
                                 onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
                                 onToggleMode = viewModel::toggleSecondaryMode,
                                 onToggleMinimize = viewModel::toggleSecondaryMinimized,
@@ -1215,48 +1256,75 @@ fun EditorScreen(
                                 onCaptureDragCancel = {
                                     activeCaptureDrag = null
                                 },
-                                modifier = Modifier.weight(1f - splitRatio).fillMaxHeight()
+                                modifier = Modifier.weight(1f - effectiveSplitRatio).fillMaxHeight()
                             )
                         }
-                    } else {
+                    }
+                    SplitDividerHandle(
+                        order = splitOrder,
+                        workspaceWidthPx = workspaceWidthPx,
+                        primaryRatio = effectiveSplitRatio,
+                        isDragging = isDraggingSplitDivider,
+                        onDraggingChanged = { isDraggingSplitDivider = it },
+                        onSwap = { uiScope.launch { container.preferencesRepository.swapSplitSides() } },
+                        onReset = {
+                            val seamPx = with(density) { SplitDividerSeamWidth.roundToPx().toFloat() }
+                            val avail = (workspaceWidthPx - seamPx).coerceAtLeast(1f)
+                            splitRatio = (0.5f + dockedToolbarReservePx / (2f * avail)).coerceIn(minPrimaryRatio, 0.62f)
+                        },
+                        onResize = { delta -> splitRatio = (splitRatio + delta).coerceIn(minPrimaryRatio, 0.75f) },
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .zIndex(35f)
+                    )
+                } else {
                         key(viewModel) { primaryContent(Modifier.fillMaxSize()) }
                         if (secondaryVm != null) {
-                            UnifiedSecondaryPane(
-                                container = container,
-                                viewModel = secondaryVm,
-                                role = EditorPaneRole.POPUP_SECONDARY,
-                                isMinimized = state.isSecondaryMinimized,
-                                onInteract = { focusedPane = EditorPaneRole.POPUP_SECONDARY },
-                                onReferenceLinkClicked = viewModel::jumpToReference,
-                                onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
-                                onToggleMode = viewModel::toggleSecondaryMode,
-                                onToggleMinimize = viewModel::toggleSecondaryMinimized,
-                                onClose = viewModel::closeSecondaryNote,
-                                workspaceWidthPx = workspaceWidthPx,
-                                workspaceHeightPx = workspaceHeightPx,
-                                isDropTargetHighlighted = highlightSecondary,
-                                clearCaptureToken = secondaryClearCaptureToken,
-                                onBoundsInWindowChanged = { secondaryBoundsInWindow = it },
-                                onCopyCapturedRegion = viewModel::copyCapturedRegion,
-                                onSendCapturedToPrimary = { region ->
-                                    viewModel.insertCapturedImageOnPrimary(
-                                        region = region,
-                                        statusLabel = "Sent captured image to main note"
-                                    )
-                                },
-                                onCaptureDragStart = { region, wx, wy ->
-                                    activeCaptureDrag = ActiveCaptureDrag(region, fromPrimary = false, wx, wy, wx, wy)
-                                },
-                                onCaptureDragMove = { wx, wy ->
-                                    activeCaptureDrag = activeCaptureDrag?.copy(currentWindowX = wx, currentWindowY = wy)
-                                },
-                                onCaptureDragEnd = { _, wx, wy ->
-                                    activeCaptureDrag?.let { handleCaptureDrop(it, wx, wy) }
-                                },
-                                onCaptureDragCancel = {
-                                    activeCaptureDrag = null
-                                }
-                            )
+                            key(secondaryVm) {
+                                UnifiedSecondaryPane(
+                                    container = container,
+                                    viewModel = secondaryVm,
+                                    role = EditorPaneRole.POPUP_SECONDARY,
+                                    isMinimized = state.isSecondaryMinimized,
+                                    onInteract = { focusedPane = EditorPaneRole.POPUP_SECONDARY },
+                                    onTitleClick = { showSecondaryTitlePicker = true },
+                                    onSendPageReferenceToPrimary = {
+                                        secondaryVm.createPageReferenceBlock()?.let { block ->
+                                            viewModel.appendExternalBlock(block)
+                                            viewModel.showStatusMessage("Sent reference link to main note (p.${(block.sourcePageIndex ?: 0) + 1})")
+                                        }
+                                    },
+                                    onReferenceLinkClicked = ::openReferenceInPrimary,
+                                    onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
+                                    onToggleMode = viewModel::toggleSecondaryMode,
+                                    onToggleMinimize = viewModel::toggleSecondaryMinimized,
+                                    onClose = viewModel::closeSecondaryNote,
+                                    workspaceWidthPx = workspaceWidthPx,
+                                    workspaceHeightPx = workspaceHeightPx,
+                                    isDropTargetHighlighted = highlightSecondary,
+                                    clearCaptureToken = secondaryClearCaptureToken,
+                                    onBoundsInWindowChanged = { secondaryBoundsInWindow = it },
+                                    onCopyCapturedRegion = viewModel::copyCapturedRegion,
+                                    onSendCapturedToPrimary = { region ->
+                                        viewModel.insertCapturedImageOnPrimary(
+                                            region = region,
+                                            statusLabel = "Sent captured image to main note"
+                                        )
+                                    },
+                                    onCaptureDragStart = { region, wx, wy ->
+                                        activeCaptureDrag = ActiveCaptureDrag(region, fromPrimary = false, wx, wy, wx, wy)
+                                    },
+                                    onCaptureDragMove = { wx, wy ->
+                                        activeCaptureDrag = activeCaptureDrag?.copy(currentWindowX = wx, currentWindowY = wy)
+                                    },
+                                    onCaptureDragEnd = { _, wx, wy ->
+                                        activeCaptureDrag?.let { handleCaptureDrop(it, wx, wy) }
+                                    },
+                                    onCaptureDragCancel = {
+                                        activeCaptureDrag = null
+                                    }
+                                )
+                            }
                         }
                     }
 
@@ -1314,32 +1382,6 @@ fun EditorScreen(
                             }
                         }
                     }
-                }
-
-                if (state.toolbarDock == ToolbarDockPosition.RIGHT && !state.isFullscreen) {
-                    FloatingPenToolbar(
-                        modifier = Modifier.padding(6.dp),
-                        isVertical = true,
-                        isFloating = false,
-                        toolConfig = alignment.tool(state.toolConfig),
-                        toolbarConfig = state.toolbarConfig,
-                        presets = presets,
-                        onSelectTool = ::selectEditorTool,
-                        onApplyPreset = viewModel::applyPreset,
-                        onSavePreset = viewModel::saveCurrentAsPreset,
-                        onDeletePreset = viewModel::deletePreset,
-                        onReorderPresets = viewModel::reorderPresets,
-                        onCustomizeToolbar = { showCustomizeToolbar = true },
-                        onOpenPalette = openPalette,
-                        onAlignHandwriting = ::openAlignment,
-                        savedColors = preferences.savedInkColors,
-                        onSelectColor = viewModel::setInkColor,
-                        onSelectThickness = viewModel::setToolWidth,
-                        onPickImage = { pageImages.pick(null) },
-                        hasClipboard = state.hasClipboard,
-                        onPasteClipboard = viewModel::pasteClipboard
-                    )
-                }
             }
         }
     }
@@ -1556,6 +1598,60 @@ fun EditorScreen(
             onSelectNotebook = { id, split ->
                 showSecondaryPicker = false
                 viewModel.openSecondaryNote(id, splitMode = split)
+            }
+        )
+    }
+
+    if (showSecondaryTitlePicker) {
+        AlertDialog(
+            onDismissRequest = { showSecondaryTitlePicker = false },
+            title = { Text("Switch Secondary Notebook") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            showSecondaryTitlePicker = false
+                            viewModel.createAndOpenPopupStudyNote()
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("New Study Note")
+                    }
+                    allNotebooks.forEach { nb ->
+                        val isSelected = nb.id == state.secondaryNotebookId
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                            else MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    showSecondaryTitlePicker = false
+                                    viewModel.openSecondaryNote(nb.id, splitMode = state.isSecondarySplitMode)
+                                }
+                        ) {
+                            Text(
+                                nb.title,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimaryContainer
+                                else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showSecondaryTitlePicker = false }) { Text("Cancel") }
             }
         )
     }

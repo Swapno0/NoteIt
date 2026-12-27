@@ -89,6 +89,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
+    var showCustomizeSecondaryToolbar by remember { mutableStateOf(false) }
 
     LaunchedEffect(updateState) {
         val ready = updateState as? UpdateCheckState.ReadyToInstall ?: return@LaunchedEffect
@@ -253,6 +254,13 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text("Customize Editor Toolbar")
+                }
+
+                OutlinedButton(
+                    onClick = { showCustomizeSecondaryToolbar = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Customize Secondary Toolbar")
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
@@ -515,6 +523,20 @@ fun SettingsScreen(
             onResetConfig = viewModel::resetToolbarConfig,
             onUpdateDock = viewModel::setToolbarDock,
             onDismiss = { showCustomizeToolbar = false }
+        )
+    }
+
+    if (showCustomizeSecondaryToolbar) {
+        ToolbarCustomizationDialog(
+            title = "Customize Secondary Toolbar",
+            showDockPosition = false,
+            allowedItems = com.noteit.app.model.ToolbarConfig.SECONDARY_ALLOWED_ITEMS,
+            showQuickColorsOption = false,
+            showQuickThicknessesOption = false,
+            toolbarConfig = prefs.secondaryToolbarConfig,
+            onUpdateConfig = viewModel::setSecondaryToolbarConfig,
+            onResetConfig = viewModel::resetSecondaryToolbarConfig,
+            onDismiss = { showCustomizeSecondaryToolbar = false }
         )
     }
 }

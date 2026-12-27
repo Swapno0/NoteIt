@@ -31,9 +31,37 @@ enum class ToolType(val displayName: String) {
 }
 
 @Serializable
+enum class ToolbarItem(val displayName: String, val toolType: ToolType? = null) {
+    UNDO("Undo"),
+    REDO("Redo"),
+    NOTION_BLOCKS("Notion Blocks"),
+    FOUNTAIN("Fountain", ToolType.FOUNTAIN),
+    FOUNTAIN_SOFT("Fountain 2", ToolType.FOUNTAIN_SOFT),
+    BALLPOINT("Ballpoint", ToolType.BALLPOINT),
+    BRUSH("Brush", ToolType.BRUSH),
+    PENCIL("Pencil", ToolType.PENCIL),
+    HIGHLIGHTER("Highlighter", ToolType.HIGHLIGHTER),
+    ERASER("Eraser", ToolType.ERASER),
+    LASSO("Lasso", ToolType.LASSO),
+    CAPTURE("Capture", ToolType.CAPTURE),
+    SHAPE("Shape", ToolType.SHAPE),
+    TEXT("Text", ToolType.TEXT),
+    BLOCK("Blocks", ToolType.BLOCK),
+    IMAGE("Image", ToolType.IMAGE),
+    LASER("Laser", ToolType.LASER),
+    HAND("Pan / Zoom", ToolType.HAND);
+
+    companion object {
+        fun fromTool(tool: ToolType): ToolbarItem = entries.first { it.toolType == tool }
+    }
+}
+
+@Serializable
 data class ToolbarConfig(
     val toolOrder: List<ToolType> = DEFAULT_TOOL_ORDER,
     val hiddenTools: Set<ToolType> = DEFAULT_HIDDEN_TOOLS,
+    val itemOrder: List<ToolbarItem> = emptyList(),
+    val hiddenItems: Set<ToolbarItem> = emptySet(),
     val showQuickColors: Boolean = true,
     val showQuickThicknesses: Boolean = true,
     val showSavedPresets: Boolean = true,
@@ -79,6 +107,115 @@ data class ToolbarConfig(
         return copy(toolOrder = normalizedOrder(), hiddenTools = nextHidden)
     }
 
+    fun effectiveHiddenItems(): Set<ToolbarItem> {
+        return if (itemOrder.isNotEmpty() || hiddenItems.isNotEmpty()) {
+            hiddenItems
+        } else {
+            hiddenTools.map(ToolbarItem::fromTool).toSet()
+        }
+    }
+
+    fun normalizedItems(allowedItems: Set<ToolbarItem>? = null): List<ToolbarItem> {
+        val ordered = LinkedHashSet<ToolbarItem>()
+        if (itemOrder.isNotEmpty()) {
+            itemOrder.forEach { ordered.add(it) }
+        } else {
+            ordered.add(ToolbarItem.UNDO)
+            ordered.add(ToolbarItem.REDO)
+            ordered.add(ToolbarItem.NOTION_BLOCKS)
+            toolOrder.forEach { ordered.add(ToolbarItem.fromTool(it)) }
+        }
+        DEFAULT_ITEM_ORDER.forEach { ordered.add(it) }
+        ToolbarItem.entries.forEach { ordered.add(it) }
+        val result = ordered.toList()
+        return if (allowedItems != null) result.filter { it in allowedItems } else result
+    }
+
+    fun visibleItems(allowedItems: Set<ToolbarItem>? = null): List<ToolbarItem> {
+        val hidden = effectiveHiddenItems()
+        val scoped = normalizedItems(allowedItems)
+        return scoped
+            .filterNot { it in hidden }
+            .ifEmpty { listOf(scoped.firstOrNull() ?: ToolbarItem.FOUNTAIN) }
+    }
+
+    fun moveItem(
+        item: ToolbarItem,
+        delta: Int,
+        allowedItems: Set<ToolbarItem>? = null
+    ): ToolbarConfig {
+        val scoped = normalizedItems(allowedItems).toMutableList()
+        val idx = scoped.indexOf(item)
+        if (idx == -1 || delta == 0) return this
+        val target = (idx + delta).coerceIn(0, scoped.lastIndex)
+        if (target == idx) return this
+        val moved = scoped.removeAt(idx)
+        scoped.add(target, moved)
+        val fullOrder = if (allowedItems != null) {
+            scoped + normalizedItems().filterNot { it in allowedItems }
+        } else {
+            scoped
+        }
+        return copy(
+            itemOrder = fullOrder,
+            hiddenItems = effectiveHiddenItems(),
+            toolOrder = fullOrder.mapNotNull { it.toolType }
+        )
+    }
+
+    fun reorderItems(
+        orderedScopedItems: List<ToolbarItem>,
+        allowedItems: Set<ToolbarItem>? = null
+    ): ToolbarConfig {
+        val baselineScoped = normalizedItems(allowedItems)
+        val validNewScoped = LinkedHashSet<ToolbarItem>()
+        orderedScopedItems.forEach { item ->
+            if (allowedItems == null || item in allowedItems) {
+                validNewScoped.add(item)
+            }
+        }
+        baselineScoped.forEach { validNewScoped.add(it) }
+        val fullOrder = if (allowedItems != null) {
+            validNewScoped.toList() + normalizedItems().filterNot { it in allowedItems }
+        } else {
+            validNewScoped.toList()
+        }
+        return copy(
+            itemOrder = fullOrder,
+            hiddenItems = effectiveHiddenItems(),
+            toolOrder = fullOrder.mapNotNull { it.toolType }
+        )
+    }
+
+    fun setItemVisible(
+        item: ToolbarItem,
+        visible: Boolean,
+        allowedItems: Set<ToolbarItem>? = null
+    ): ToolbarConfig {
+        val scoped = normalizedItems(allowedItems)
+        val fullOrder = if (allowedItems != null) {
+            scoped + normalizedItems().filterNot { it in allowedItems }
+        } else {
+            scoped
+        }
+        val nextHidden = effectiveHiddenItems().toMutableSet()
+        if (visible) {
+            nextHidden.remove(item)
+        } else {
+            val currentlyVisible = scoped.filterNot { it in nextHidden }
+            if (currentlyVisible.size <= 1 && item in currentlyVisible) {
+                return this
+            }
+            nextHidden.add(item)
+        }
+        return copy(
+            itemOrder = fullOrder,
+            hiddenItems = nextHidden,
+            toolOrder = fullOrder.mapNotNull { it.toolType },
+            hiddenTools = nextHidden.mapNotNull { it.toolType }.toSet()
+        )
+    }
+
     companion object {
         val DEFAULT_TOOL_ORDER: List<ToolType> = listOf(
             ToolType.FOUNTAIN,
@@ -99,6 +236,45 @@ data class ToolbarConfig(
         )
 
         val DEFAULT_HIDDEN_TOOLS: Set<ToolType> = setOf(ToolType.PENCIL)
+
+        val DEFAULT_ITEM_ORDER: List<ToolbarItem> =
+            listOf(ToolbarItem.UNDO, ToolbarItem.REDO, ToolbarItem.NOTION_BLOCKS) +
+                DEFAULT_TOOL_ORDER.map(ToolbarItem::fromTool)
+
+        val SECONDARY_DEFAULT_ITEM_ORDER: List<ToolbarItem> = listOf(
+            ToolbarItem.UNDO,
+            ToolbarItem.REDO,
+            ToolbarItem.NOTION_BLOCKS,
+            ToolbarItem.BALLPOINT,
+            ToolbarItem.HIGHLIGHTER,
+            ToolbarItem.ERASER,
+            ToolbarItem.LASSO,
+            ToolbarItem.CAPTURE,
+            ToolbarItem.SHAPE,
+            ToolbarItem.IMAGE,
+            ToolbarItem.LASER
+        )
+        val SECONDARY_ALLOWED_ITEMS: Set<ToolbarItem> = SECONDARY_DEFAULT_ITEM_ORDER.toSet()
+        val SECONDARY_ALLOWED_TOOLS: Set<ToolType> =
+            SECONDARY_DEFAULT_ITEM_ORDER.mapNotNull { it.toolType }.toSet()
+
+        fun secondaryDefault(): ToolbarConfig {
+            val visibleTools = SECONDARY_DEFAULT_ITEM_ORDER.mapNotNull { it.toolType }
+            val hiddenToolSet = DEFAULT_TOOL_ORDER.filterNot { it in SECONDARY_ALLOWED_TOOLS }.toSet()
+            val order = SECONDARY_DEFAULT_ITEM_ORDER +
+                DEFAULT_ITEM_ORDER.filterNot { it in SECONDARY_ALLOWED_ITEMS }
+            return ToolbarConfig(
+                toolOrder = visibleTools + DEFAULT_TOOL_ORDER.filterNot { it in visibleTools },
+                hiddenTools = hiddenToolSet,
+                itemOrder = order,
+                hiddenItems = hiddenToolSet.map(ToolbarItem::fromTool).toSet(),
+                showQuickColors = false,
+                showQuickThicknesses = false,
+                showSavedPresets = true,
+                showColorPalette = true,
+                showHandwritingAlignment = true
+            )
+        }
     }
 }
 

@@ -26,7 +26,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
+import androidx.compose.material.icons.automirrored.filled.Redo
+import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.BorderColor
 import androidx.compose.material.icons.filled.Brush
@@ -87,6 +90,7 @@ import com.noteit.app.ink.CanvasToolConfig
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
+import com.noteit.app.model.ToolbarItem
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import kotlin.math.abs
 
@@ -106,6 +110,13 @@ internal fun toolIconFor(tool: ToolType): ImageVector = when (tool) {
     ToolType.IMAGE -> Icons.Default.Image
     ToolType.LASER -> Icons.Default.RadioButtonChecked
     ToolType.HAND -> Icons.Default.PanTool
+}
+
+internal fun toolbarItemIconFor(item: ToolbarItem): ImageVector = when (item) {
+    ToolbarItem.UNDO -> Icons.AutoMirrored.Filled.Undo
+    ToolbarItem.REDO -> Icons.AutoMirrored.Filled.Redo
+    ToolbarItem.NOTION_BLOCKS -> Icons.Default.AutoAwesome
+    else -> toolIconFor(item.toolType ?: ToolType.FOUNTAIN)
 }
 
 private val FountainNibShape: Shape = GenericShape { size, _ ->
@@ -169,6 +180,11 @@ fun FloatingPenToolbar(
     onPickImage: () -> Unit,
     hasClipboard: Boolean = false,
     onPasteClipboard: () -> Unit = {},
+    canUndo: Boolean = false,
+    canRedo: Boolean = false,
+    onUndo: () -> Unit = {},
+    onRedo: () -> Unit = {},
+    onOpenBlocks: () -> Unit = {},
     onDragDelta: (dx: Float, dy: Float) -> Unit = { _, _ -> }
 ) {
     var livePresets by remember { mutableStateOf(presets) }
@@ -199,7 +215,7 @@ fun FloatingPenToolbar(
         tonalElevation = 2.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        val visibleTools = toolbarConfig.visibleTools()
+        val visibleItems = toolbarConfig.visibleItems()
 
         val isPresetActive: (PenPresetEntity) -> Boolean = { preset ->
             preset.toolType == toolConfig.toolType.name &&
@@ -287,16 +303,44 @@ fun FloatingPenToolbar(
                     InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
                 }
                 if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
-                visibleTools.forEach { tool ->
-                    ToolbarIconButton(
-                        icon = toolIconFor(tool),
-                        label = tool.displayName,
-                        selected = toolConfig.toolType == tool,
-                        tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
-                            Color(toolConfig.colorArgb.toInt())
-                        } else null,
-                        onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
-                    )
+                visibleItems.forEach { item ->
+                    when (item) {
+                        ToolbarItem.UNDO -> ToolbarIconButton(
+                            icon = Icons.AutoMirrored.Filled.Undo,
+                            label = "Undo",
+                            selected = false,
+                            tintColor = null,
+                            enabled = canUndo,
+                            onClick = onUndo
+                        )
+                        ToolbarItem.REDO -> ToolbarIconButton(
+                            icon = Icons.AutoMirrored.Filled.Redo,
+                            label = "Redo",
+                            selected = false,
+                            tintColor = null,
+                            enabled = canRedo,
+                            onClick = onRedo
+                        )
+                        ToolbarItem.NOTION_BLOCKS -> ToolbarIconButton(
+                            icon = Icons.Default.AutoAwesome,
+                            label = "Blocks & Notion Templates",
+                            selected = toolConfig.toolType == ToolType.BLOCK,
+                            tintColor = if (toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary else null,
+                            onClick = onOpenBlocks
+                        )
+                        else -> {
+                            val tool = item.toolType ?: return@forEach
+                            ToolbarIconButton(
+                                icon = toolIconFor(tool),
+                                label = tool.displayName,
+                                selected = toolConfig.toolType == tool,
+                                tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
+                                    Color(toolConfig.colorArgb.toInt())
+                                } else null,
+                                onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
+                            )
+                        }
+                    }
                 }
                 if (hasClipboard) {
                     ToolbarIconButton(
@@ -364,21 +408,49 @@ fun FloatingPenToolbar(
                     DragHandle(onDragDelta)
                 }
 
-                // Core tools
+                // Core tools & reorderable actions
                 if (toolbarConfig.showColorPalette) {
                     InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
                 }
                 if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
-                visibleTools.forEach { tool ->
-                    ToolbarIconButton(
-                        icon = toolIconFor(tool),
-                        label = tool.displayName,
-                        selected = toolConfig.toolType == tool,
-                        tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
-                            Color(toolConfig.colorArgb.toInt())
-                        } else null,
-                        onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
-                    )
+                visibleItems.forEach { item ->
+                    when (item) {
+                        ToolbarItem.UNDO -> ToolbarIconButton(
+                            icon = Icons.AutoMirrored.Filled.Undo,
+                            label = "Undo",
+                            selected = false,
+                            tintColor = null,
+                            enabled = canUndo,
+                            onClick = onUndo
+                        )
+                        ToolbarItem.REDO -> ToolbarIconButton(
+                            icon = Icons.AutoMirrored.Filled.Redo,
+                            label = "Redo",
+                            selected = false,
+                            tintColor = null,
+                            enabled = canRedo,
+                            onClick = onRedo
+                        )
+                        ToolbarItem.NOTION_BLOCKS -> ToolbarIconButton(
+                            icon = Icons.Default.AutoAwesome,
+                            label = "Blocks & Notion Templates",
+                            selected = toolConfig.toolType == ToolType.BLOCK,
+                            tintColor = if (toolConfig.toolType == ToolType.BLOCK) MaterialTheme.colorScheme.primary else null,
+                            onClick = onOpenBlocks
+                        )
+                        else -> {
+                            val tool = item.toolType ?: return@forEach
+                            ToolbarIconButton(
+                                icon = toolIconFor(tool),
+                                label = tool.displayName,
+                                selected = toolConfig.toolType == tool,
+                                tintColor = if (tool.isDrawingTool && toolConfig.toolType == tool) {
+                                    Color(toolConfig.colorArgb.toInt())
+                                } else null,
+                                onClick = { if (tool == ToolType.IMAGE) onPickImage() else onSelectTool(tool) }
+                            )
+                        }
+                    }
                 }
 
                 if (hasClipboard) {
@@ -593,20 +665,22 @@ private fun ToolbarIconButton(
     label: String,
     selected: Boolean,
     tintColor: Color?,
+    enabled: Boolean = true,
     onClick: () -> Unit
 ) {
+    val contentTint = tintColor ?: if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
     Box(
         modifier = Modifier
             .size(38.dp)
             .clip(MaterialTheme.shapes.small)
             .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = label,
-            tint = tintColor ?: if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            tint = if (enabled) contentTint else contentTint.copy(alpha = 0.35f),
             modifier = Modifier.size(20.dp)
         )
     }

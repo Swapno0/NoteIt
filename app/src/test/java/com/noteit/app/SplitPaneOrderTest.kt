@@ -37,4 +37,14 @@ class SplitPaneOrderTest {
             }
         }
     }
+
+    @Test fun seamCenterXMatchesActiveSplitSide() {
+        val workspaceW = 1001f
+        val seamW = 1f
+        val ratio = 0.6f
+        assertEquals(600.5f, SplitPaneOrder.Normal.seamCenterX(workspaceW, seamW, ratio, LayoutDirection.Ltr), 0.001f)
+        assertEquals(400.5f, SplitPaneOrder.Swapped.seamCenterX(workspaceW, seamW, ratio, LayoutDirection.Ltr), 0.001f)
+        assertEquals(400.5f, SplitPaneOrder.Normal.seamCenterX(workspaceW, seamW, ratio, LayoutDirection.Rtl), 0.001f)
+        assertEquals(600.5f, SplitPaneOrder.Swapped.seamCenterX(workspaceW, seamW, ratio, LayoutDirection.Rtl), 0.001f)
+    }
 }

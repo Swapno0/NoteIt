@@ -66,10 +66,19 @@ import androidx.compose.ui.zIndex
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
+import com.noteit.app.ink.PageRasterKey
+import com.noteit.app.model.PageContent
+import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PaperColorPalette
+import com.noteit.app.model.PaperTemplate
 import com.noteit.app.pdf.PdfDarkModeFilter
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 
 @Composable
 fun PageOverviewDialog(
@@ -90,6 +99,7 @@ fun PageOverviewDialog(
 ) {
     val gridState = rememberLazyGridState()
     val haptics = LocalHapticFeedback.current
+    val thumbSemaphore = remember { Semaphore(2) }
 
     var localPages by remember { mutableStateOf(pages) }
     var draggingPageId by remember { mutableStateOf<String?>(null) }
@@ -284,47 +294,68 @@ fun PageOverviewDialog(
                     itemsIndexed(localPages, key = { _, p -> p.id }) { idx, page ->
                         val isDragged = page.id == draggingPageId
                         val isCurrent = page.id == pages.getOrNull(currentPageIndex)?.id
-                        val paperColor = parseHexColor(
-                            com.noteit.app.model.PaperColorPalette.normalizePaperColorHex(page.paperColorHex)
-                        )
                         val pdfFileName = page.effectivePdfFileName(notebookPdfFileName)
                         val pdfPageNum = page.pdfPageIndex
-
-                        var thumbBitmap by remember(page.id, page.contentJson, page.template, page.paperColorHex, pdfFileName, pdfPageNum) {
-                            mutableStateOf<Bitmap?>(null)
+                        val isPdfPage = pdfFileName != null && pdfPageNum != null
+                        val paperColor = parseHexColor(
+                            PaperColorPalette.normalizePaperColorHex(page.paperColorHex)
+                        )
+                        val tpl = remember(page.template) {
+                            PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
                         }
-                        if (pdfFileName != null && pdfPageNum != null) {
+                        val thumbKey = remember(
+                            page.id,
+                            page.contentJson,
+                            tpl,
+                            page.paperColorHex,
+                            page.widthPt,
+                            page.heightPt,
+                            isPdfPage
+                        ) {
+                            if (isPdfPage) null
+                            else PageRasterKey.create(
+                                pageId = page.id,
+                                contentStamp = page.contentJson,
+                                template = tpl,
+                                paperColorHex = page.paperColorHex,
+                                widthPt = page.widthPt,
+                                heightPt = page.heightPt,
+                                targetWidthPx = 260,
+                                syncedBlocksHash = 0
+                            )
+                        }
+
+                        var thumbBitmap by remember(page.id, pdfFileName, pdfPageNum, thumbKey) {
+                            mutableStateOf<Bitmap?>(
+                                thumbKey?.let { container.pageRasterCache.getMemoryCached(it) }
+                            )
+                        }
+                        if (isPdfPage) {
                             LaunchedEffect(pdfFileName, pdfPageNum) {
-                                val file = container.noteRepository.pdfFile(pdfFileName)
-                                thumbBitmap = container.pdfPageCache.renderPage(file, pdfPageNum, targetWidthPx = 260)
+                                val file = container.noteRepository.pdfFile(pdfFileName!!)
+                                thumbBitmap = container.pdfPageCache.renderPage(file, pdfPageNum!!, targetWidthPx = 260)
                             }
-                        } else if (page.contentJson.isNotEmpty() && page.contentJson != "{}") {
-                            LaunchedEffect(page.id, page.contentJson, page.template, page.paperColorHex) {
-                                val tpl = com.noteit.app.model.PaperTemplate.entries
-                                    .find { it.name == page.template } ?: com.noteit.app.model.PaperTemplate.RULED
-                                val primaryKey = com.noteit.app.ink.PageRasterKey.create(
-                                    pageId = page.id,
-                                    contentStamp = page.contentJson,
-                                    template = tpl,
-                                    paperColorHex = page.paperColorHex,
-                                    widthPt = page.widthPt,
-                                    heightPt = page.heightPt,
-                                    targetWidthPx = 1200,
-                                    syncedBlocksHash = 0
-                                )
-                                val secondaryKey = com.noteit.app.ink.PageRasterKey.create(
-                                    pageId = page.id,
-                                    contentStamp = page.contentJson,
-                                    template = tpl,
-                                    paperColorHex = page.paperColorHex,
-                                    widthPt = page.widthPt,
-                                    heightPt = page.heightPt,
-                                    targetWidthPx = 900,
-                                    syncedBlocksHash = 0
-                                )
-                                thumbBitmap = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                    container.pageRasterCache.loadFromDisk(primaryKey)
-                                        ?: container.pageRasterCache.loadFromDisk(secondaryKey)
+                        } else if (thumbKey != null) {
+                            LaunchedEffect(thumbKey) {
+                                if (thumbBitmap == null) {
+                                    thumbBitmap = withContext(Dispatchers.IO) {
+                                        container.pageRasterCache.loadFromDisk(thumbKey)
+                                            ?: thumbSemaphore.withPermit {
+                                                val content = container.getSharedPageContent(page.id, page.contentJson)
+                                                    ?: if (page.contentJson.isNotEmpty() && page.contentJson != "{}") {
+                                                        PageContentSerializer.decodeOrNull(page.contentJson) ?: PageContent()
+                                                    } else {
+                                                        PageContent()
+                                                    }
+                                                container.pageRasterCache.renderAndCache(
+                                                    key = thumbKey,
+                                                    content = content,
+                                                    imageDir = container.noteRepository.imageDir,
+                                                    persistToDisk = true,
+                                                    storeInMemory = true
+                                                )
+                                            }
+                                    }
                                 }
                             }
                         }
@@ -363,9 +394,9 @@ fun PageOverviewDialog(
                                 if (bmp != null && !bmp.isRecycled) {
                                     Image(
                                         bitmap = bmp.asImageBitmap(),
-                                        contentDescription = "PDF page ${idx + 1}",
+                                        contentDescription = if (isPdfPage) "PDF page ${idx + 1}" else "Page ${idx + 1} preview",
                                         contentScale = ContentScale.Crop,
-                                        colorFilter = if (pdfDarkMode) PdfDarkModeFilter.composeColorFilter else null,
+                                        colorFilter = if (isPdfPage && pdfDarkMode) PdfDarkModeFilter.composeColorFilter else null,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }

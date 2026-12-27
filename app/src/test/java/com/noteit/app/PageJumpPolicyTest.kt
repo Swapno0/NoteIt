@@ -3,6 +3,7 @@ package com.noteit.app
 import com.noteit.app.ink.PageFlingPolicy
 import com.noteit.app.ink.PageJumpAction
 import com.noteit.app.ink.PageJumpPolicy
+import com.noteit.app.ink.ScrollRenderPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -141,5 +142,62 @@ class PageJumpPolicyTest {
                 currVelocityPxPerSec = 0f, minVelocityPxPerSec = 120f
             )
         )
+    }
+
+    @Test
+    fun scrollRenderPolicyDistinguishesFastScrollFromSlowZoomedReading() {
+        val density = 2f
+        // Fast fling above 180 dp/s (360 px/s) triggers proxy
+        assertTrue(
+            ScrollRenderPolicy.isFastScrolling(
+                isFlinging = true, flingVelocityPxPerSec = 500f,
+                isDragging = false, dragVelocityPxPerSec = 0f, density = density
+            )
+        )
+        // Slow fling tail below 180 dp/s snaps sharp
+        assertFalse(
+            ScrollRenderPolicy.isFastScrolling(
+                isFlinging = true, flingVelocityPxPerSec = 200f,
+                isDragging = false, dragVelocityPxPerSec = 0f, density = density
+            )
+        )
+        // Fast drag above 550 dp/s (1100 px/s) triggers proxy
+        assertTrue(
+            ScrollRenderPolicy.isFastScrolling(
+                isFlinging = false, flingVelocityPxPerSec = 0f,
+                isDragging = true, dragVelocityPxPerSec = 1300f, density = density
+            )
+        )
+        // Slow zoomed reading drag (250 dp/s = 500 px/s) stays sharp
+        assertFalse(
+            ScrollRenderPolicy.isFastScrolling(
+                isFlinging = false, flingVelocityPxPerSec = 0f,
+                isDragging = true, dragVelocityPxPerSec = 500f, density = density
+            )
+        )
+        // Idle never triggers proxy
+        assertFalse(
+            ScrollRenderPolicy.isFastScrolling(
+                isFlinging = false, flingVelocityPxPerSec = 2000f,
+                isDragging = false, dragVelocityPxPerSec = 2000f, density = density
+            )
+        )
+    }
+
+    @Test
+    fun scrollRenderPolicyAllowsProxyAbove115OnlyDuringFastScrollOrPendingLoad() {
+        assertTrue(ScrollRenderPolicy.allowRasterForActivePage(viewScale = 1.0f, contentPendingLoad = false, fastScrolling = false))
+        assertTrue(ScrollRenderPolicy.allowRasterForActivePage(viewScale = 1.15f, contentPendingLoad = false, fastScrolling = false))
+        assertFalse(ScrollRenderPolicy.allowRasterForActivePage(viewScale = 1.5f, contentPendingLoad = false, fastScrolling = false))
+        assertTrue(ScrollRenderPolicy.allowRasterForActivePage(viewScale = 1.5f, contentPendingLoad = false, fastScrolling = true))
+        assertTrue(ScrollRenderPolicy.allowRasterForActivePage(viewScale = 2.0f, contentPendingLoad = true, fastScrolling = false))
+
+        assertFalse(ScrollRenderPolicy.allowPooledNodeForActivePage(activelyScrolling = false, viewScale = 1.0f, fastScrolling = false))
+        assertTrue(ScrollRenderPolicy.allowPooledNodeForActivePage(activelyScrolling = true, viewScale = 1.0f, fastScrolling = false))
+        assertFalse(ScrollRenderPolicy.allowPooledNodeForActivePage(activelyScrolling = true, viewScale = 1.8f, fastScrolling = false))
+        assertTrue(ScrollRenderPolicy.allowPooledNodeForActivePage(activelyScrolling = true, viewScale = 1.8f, fastScrolling = true))
+
+        assertFalse(ScrollRenderPolicy.shouldRequestPdfTiles(fastScrolling = true))
+        assertTrue(ScrollRenderPolicy.shouldRequestPdfTiles(fastScrolling = false))
     }
 }
