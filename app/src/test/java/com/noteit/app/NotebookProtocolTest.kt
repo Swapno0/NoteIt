@@ -376,4 +376,76 @@ class NotebookProtocolTest {
         assertNull(merged.pages.first { it.id == "page1" }.pageBlobName)
         assertEquals("DOT_GRID", merged.pages.first { it.id == "page1" }.template)
     }
+
+    @Test fun remoteRevisionPrefersMd5ChecksumOverVersionBump() {
+        val v8 = RemoteDriveItem(
+            id = "m1",
+            name = "nb.manifest.gz",
+            mimeType = "application/gzip",
+            parentId = null,
+            modifiedTimeMs = 1_000L,
+            trashed = false,
+            noteItId = "a",
+            itemKind = DriveSyncPlanner.KIND_NOTEBOOK_MANIFEST,
+            version = "8",
+            md5Checksum = "abc123"
+        )
+        val v9SameMd5 = v8.copy(version = "9", modifiedTimeMs = 2_000L)
+        val v9NewMd5 = v8.copy(version = "9", md5Checksum = "def456")
+
+        val localV8 = synced.copy(driveFileId = v8.id, remoteRevision = v8.revision, lastSyncedAt = v8.modifiedTimeMs)
+
+        assertEquals(v8.revision, v9SameMd5.revision)
+        assertEquals(ContentAction.SKIP, DriveSyncPlanner.contentAction(localV8, v9SameMd5, NotebookState.ACTIVE))
+
+        assertNotEquals(v8.revision, v9NewMd5.revision)
+        assertEquals(ContentAction.DOWNLOAD, DriveSyncPlanner.contentAction(localV8, v9NewMd5, NotebookState.ACTIVE))
+
+        val noMd5V8 = v8.copy(md5Checksum = null, version = "8")
+        val noMd5V9 = v8.copy(md5Checksum = null, version = "9")
+        assertNotEquals(noMd5V8.revision, noMd5V9.revision)
+        val noMd5NoVerA = v8.copy(md5Checksum = null, version = null, modifiedTimeMs = 100L)
+        val noMd5NoVerB = v8.copy(md5Checksum = null, version = null, modifiedTimeMs = 200L)
+        assertNotEquals(noMd5NoVerA.revision, noMd5NoVerB.revision)
+    }
+
+    @Test fun pageHashesMatchesIndividualPageHashAndPageContentHash() {
+        val cases = listOf(
+            pages[0].copy(pageIndex = 0),
+            pages[1].copy(pageIndex = 489),
+            pages[0].copy(pageIndex = 489, content = PageContent(strokes = listOf(sampleStroke()))),
+            pages[0].copy(id = "page\"with\\special:chars", pageIndex = 12, content = PageContent(strokes = listOf(sampleStroke())))
+        )
+        for (bundle in cases) {
+            assertEquals(
+                NotebookFingerprint.pageHash(bundle) to NotebookFingerprint.pageContentHash(bundle),
+                NotebookFingerprint.pageHashes(bundle)
+            )
+        }
+    }
+
+    @Test fun sortNotebookIdsLightFirstOrdersSmallNotebooksBeforePdfsAndLargeBooks() {
+        fun nb(id: String, pageCount: Int, pdfFileName: String? = null) = NotebookEntity(
+            id = id,
+            title = id,
+            folderId = null,
+            coverColorHex = "#000000",
+            pageCount = pageCount,
+            pdfFileName = pdfFileName
+        )
+        val localById = mapOf(
+            "big-notes" to nb("big-notes", pageCount = 120),
+            "small-pdf" to nb("small-pdf", pageCount = 3, pdfFileName = "a.pdf"),
+            "tiny-notes" to nb("tiny-notes", pageCount = 4),
+            "medium-notes" to nb("medium-notes", pageCount = 15),
+            "inserted-pdf" to nb("inserted-pdf", pageCount = 8)
+        )
+        val ids = listOf("big-notes", "remote-pdf", "small-pdf", "remote-notes", "medium-notes", "inserted-pdf", "tiny-notes")
+        val sorted = sortNotebookIdsLightFirst(ids, localById, remotePdfNotebookIds = setOf("inserted-pdf", "remote-pdf"))
+
+        assertEquals(
+            listOf("tiny-notes", "medium-notes", "remote-notes", "remote-pdf", "small-pdf", "inserted-pdf", "big-notes"),
+            sorted
+        )
+    }
 }

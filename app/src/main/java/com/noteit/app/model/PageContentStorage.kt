@@ -48,6 +48,15 @@ object PageContentStorage {
     fun fileNameFromRef(stored: String): String =
         stored.removePrefix(FILE_PREFIX).substringBefore("?")
 
+    fun resolveExternalFile(stored: String): File? {
+        if (!isExternalRef(stored)) return null
+        val dir = pagesDir ?: return null
+        return File(dir, fileNameFromRef(stored))
+    }
+
+    fun externalFileExists(stored: String): Boolean =
+        resolveExternalFile(stored)?.let { it.isFile && it.length() > 0L } == true
+
     /**
      * Crash-safe atomic file writer using `fsync` + POSIX atomic rename.
      * Works identically on Android API 26+ and JVM unit tests (no Android SDK stub issues).

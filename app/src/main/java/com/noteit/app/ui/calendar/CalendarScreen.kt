@@ -594,14 +594,14 @@ private fun MonthCalendarView(
 ) {
     val ym = YearMonth.from(state.anchorDate)
     val firstDay = ym.atDay(1)
-    val offset = firstDay.dayOfWeek.value - 1
+    val offset = (firstDay.dayOfWeek.value + 1) % 7
     val totalDays = ym.lengthOfMonth()
     val today = LocalDate.now()
 
     val grid: @Composable () -> Unit = {
         Column(modifier = Modifier.padding(10.dp)) {
             Row(modifier = Modifier.fillMaxWidth()) {
-                listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun").forEach { d ->
+                listOf("Sat", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri").forEach { d ->
                     Text(
                         d,
                         style = MaterialTheme.typography.labelSmall,
@@ -772,7 +772,7 @@ private fun WeekTimelineView(
     onSelectDate: (LocalDate) -> Unit,
     onItemClick: (UnifiedCalendarItem) -> Unit
 ) {
-    val weekStart = state.anchorDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+    val weekStart = state.anchorDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY))
     val days = (0..6).map { weekStart.plusDays(it.toLong()) }
     val today = LocalDate.now()
     val hourHeightDp = 52.dp

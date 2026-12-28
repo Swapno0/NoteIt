@@ -270,7 +270,8 @@ data class UserDatabaseExportBundle(
     val createdAt: Long = 0L,
     val updatedAt: Long = 0L,
     val rows: List<DatabaseRowSyncRecord> = emptyList(),
-    val folderId: String? = null
+    val folderId: String? = null,
+    val metaUpdatedAt: Long? = null
 )
 
 @Serializable

@@ -24,6 +24,7 @@ class DocumentStore(context: Context) {
     val loaded = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
     var onChanged: () -> Unit = {}
+    var onHistoryChanged: () -> Unit = {}
     val syncPrefs = context.getSharedPreferences("document_sync", Context.MODE_PRIVATE)
     fun file(id: String): File { require(id.matches(Regex("[a-zA-Z0-9-]+"))); return File(root, "$id.json") }
     fun attachment(name: String): File {
@@ -103,8 +104,10 @@ class DocumentStore(context: Context) {
                 deleted = true,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            notify = false
         )
+        onHistoryChanged()
     }
     suspend fun restoreDocument(id: String) {
         if (!file(id).exists()) return
@@ -115,8 +118,26 @@ class DocumentStore(context: Context) {
                 deleted = false,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
-            )
+            ),
+            notify = false
         )
+        onHistoryChanged()
+    }
+    suspend fun referencedAttachmentsExcluding(excludedDocIds: Set<String>): Set<String>? = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val referenced = HashSet<String>()
+            for (f in root.listFiles { f -> f.extension == "json" && f.nameWithoutExtension !in excludedDocIds }.orEmpty()) {
+                try {
+                    val doc = json.decodeFromString<TextDocument>(
+                        AtomicFile(f).openRead().bufferedReader().use { it.readText() }
+                    )
+                    doc.blocks.mapNotNullTo(referenced) { it.attachment }
+                } catch (_: Exception) {
+                    return@withLock null
+                }
+            }
+            referenced
+        }
     }
     suspend fun deleteDocumentPermanently(id: String, notify: Boolean = true) = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -153,13 +174,13 @@ class DocumentStore(context: Context) {
                 }
             }
         }
-        if (notify) onChanged()
+        if (notify) onHistoryChanged()
     }
     suspend fun emptyTrash() {
         val trashedIds = summaries.value.filter { it.deleted }.map { it.id }
         if (trashedIds.isEmpty()) return
         for (id in trashedIds) deleteDocumentPermanently(id, notify = false)
-        onChanged()
+        onHistoryChanged()
     }
     /** Runs outside the UI lifecycle, so leaving a tab cannot cancel its last local save. */
     fun enqueueSave(doc: TextDocument) { scope.launch { try { save(doc) } catch (e: Exception) { error.value = "Could not save document: ${e.message}" } } }

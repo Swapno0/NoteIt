@@ -3,6 +3,7 @@ package com.noteit.app.sync
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.PageContentStorage
 import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
@@ -566,6 +567,140 @@ class Tier2SyncTest {
             assertTrue(err is DriveApiException && err.code == 503)
             assertNotNull("Session file must survive 503", sessionFile.takeIf { it.isFile })
         } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun uploadAppDataFileFromFileUsesMultipartForSmallBlobsAndResumableWhenGuardedOrLarge() {
+        val tempDir = Files.createTempDirectory("noteit_mp_test").toFile()
+        try {
+            val smallFile = File(tempDir, "page.nbin.gz").apply { writeBytes(ByteArray(128) { it.toByte() }) }
+            val sessionFile = File(tempDir, "page.upload.meta")
+
+            // 1. Small file without expectedRevision/sessionFile/onProgressBytes -> 1 multipart POST + md5Checksum parsed
+            val multipartCalls = mutableListOf<String>()
+            val multipartClient = mockUploadClient { req ->
+                multipartCalls.add("${req.method} ${req.url.encodedPath}?${req.url.encodedQuery}")
+                response(
+                    req,
+                    200,
+                    """{"id":"mp-1","name":"page.nbin.gz","mimeType":"application/gzip","version":"4","md5Checksum":"deadbeef"}"""
+                )
+            }
+            val mpItem = runBlocking {
+                multipartClient.uploadAppDataFileFromFile(
+                    token = "t",
+                    existingFileId = null,
+                    name = "page.nbin.gz",
+                    mimeType = "application/gzip",
+                    file = smallFile,
+                    appProperties = mapOf("noteit_id" to "nb1")
+                )
+            }
+            assertEquals(1, multipartCalls.size)
+            assertTrue(multipartCalls[0].startsWith("POST "))
+            assertTrue(multipartCalls[0].contains("uploadType=multipart"))
+            assertTrue(multipartCalls[0].contains("md5Checksum"))
+            assertEquals("deadbeef", mpItem.md5Checksum)
+            assertEquals("mp-1:md5-deadbeef", mpItem.revision)
+
+            // 2. Small file WITH expectedRevision -> GET revision check + resumable upload
+            val guardedCalls = mutableListOf<String>()
+            val guardedClient = mockUploadClient { req ->
+                guardedCalls.add("${req.method} ${req.url.encodedPath}?${req.url.encodedQuery.orEmpty()}")
+                when {
+                    req.method == "GET" ->
+                        response(req, 200, """{"id":"m-1","name":"nb1.manifest.gz","mimeType":"application/gzip","version":"8","md5Checksum":"orig"}""")
+                    req.method == "PATCH" ->
+                        response(req, 200, "", mapOf("Location" to "https://drive.test/upload/session/guarded"))
+                    req.method == "PUT" ->
+                        response(req, 200, """{"id":"m-1","name":"nb1.manifest.gz","mimeType":"application/gzip","version":"9","md5Checksum":"next"}""")
+                    else -> response(req, 500, "unexpected")
+                }
+            }
+            val guardedItem = runBlocking {
+                guardedClient.uploadAppDataFileFromFile(
+                    token = "t",
+                    existingFileId = "m-1",
+                    name = "nb1.manifest.gz",
+                    mimeType = "application/gzip",
+                    file = smallFile,
+                    appProperties = mapOf("noteit_id" to "nb1"),
+                    expectedRevision = "m-1:md5-orig"
+                )
+            }
+            assertEquals("next", guardedItem.md5Checksum)
+            assertTrue(guardedCalls.any { it.startsWith("GET ") })
+            assertTrue(guardedCalls.any { it.contains("uploadType=resumable") })
+
+            // 3. Small file WITH sessionFile -> resumable upload
+            val sessionCalls = mutableListOf<String>()
+            val sessionClient = mockUploadClient { req ->
+                sessionCalls.add("${req.method} ${req.url.encodedPath}?${req.url.encodedQuery.orEmpty()}")
+                when (req.method) {
+                    "POST" -> response(req, 200, "", mapOf("Location" to "https://drive.test/upload/session/sess"))
+                    "PUT" -> response(req, 200, """{"id":"s-1","name":"page.nbin.gz","mimeType":"application/gzip","version":"1"}""")
+                    else -> response(req, 500, "unexpected")
+                }
+            }
+            val sessItem = runBlocking {
+                sessionClient.uploadAppDataFileFromFile(
+                    token = "t",
+                    existingFileId = null,
+                    name = "page.nbin.gz",
+                    mimeType = "application/gzip",
+                    file = smallFile,
+                    appProperties = mapOf("noteit_id" to "nb1"),
+                    sessionFile = sessionFile
+                )
+            }
+            assertEquals("s-1", sessItem.id)
+            assertTrue(sessionCalls.any { it.contains("uploadType=resumable") })
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun collectOrphanedPageFilesDeletesUnreferencedOlderFilesAndKeepsLiveAndFreshFiles() {
+        val tempDir = Files.createTempDirectory("noteit_orphan_pages").toFile()
+        val pagesDirField = PageContentStorage::class.java.getDeclaredField("pagesDir").apply { isAccessible = true }
+        val previousDir = pagesDirField.get(PageContentStorage)
+        try {
+            PageContentStorage.init(tempDir)
+            val pagesDir = File(tempDir, "pages")
+            val oldMs = System.currentTimeMillis() - 20L * 60L * 1000L
+
+            val liveFile = File(pagesDir, "sync-live.nbin.gz").apply {
+                writeBytes(byteArrayOf(1, 2, 3))
+                setLastModified(oldMs)
+            }
+            val oldOrphanFile = File(pagesDir, "sync-orphan.nbin.gz").apply {
+                writeBytes(byteArrayOf(4, 5, 6))
+                setLastModified(oldMs)
+            }
+            val freshOrphanFile = File(pagesDir, "sync-fresh.nbin.gz").apply {
+                writeBytes(byteArrayOf(7, 8, 9))
+            }
+
+            assertEquals(liveFile, PageContentStorage.resolveExternalFile("@file:sync-live.nbin.gz?v=42"))
+            assertTrue(PageContentStorage.externalFileExists("@file:sync-live.nbin.gz?v=42"))
+            assertFalse(PageContentStorage.externalFileExists("@file:sync-missing.nbin.gz"))
+
+            val deleted = runBlocking {
+                PageContentStorage.collectOrphanedPageFiles(
+                    liveRefs = { listOf("@file:sync-live.nbin.gz?v=42") },
+                    maxAgeMs = 15L * 60L * 1000L
+                )
+            }
+
+            assertEquals(1, deleted)
+            assertTrue("Live referenced file must stay", liveFile.exists())
+            assertFalse("Old unreferenced file must be deleted", oldOrphanFile.exists())
+            assertTrue("Fresh unreferenced file must stay", freshOrphanFile.exists())
+        } finally {
+            pagesDirField.set(PageContentStorage, previousDir)
             tempDir.deleteRecursively()
         }
     }

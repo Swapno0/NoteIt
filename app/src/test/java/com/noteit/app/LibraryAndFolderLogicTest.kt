@@ -83,7 +83,7 @@ class LibraryAndFolderLogicTest {
         val remoteRecords = listOf(
             FolderSyncRecord(id = "f1", name = "Old", isDeleted = false, updatedAt = 200L), // equal ts must NOT resurrect local delete
             FolderSyncRecord(id = "f2", name = "Active", isDeleted = true, updatedAt = 300L), // newer remote delete wins
-            FolderSyncRecord(id = "f3", name = "Recreated", isDeleted = false, updatedAt = 400L) // strictly newer remote wins
+            FolderSyncRecord(id = "f3", name = "Recreated", isDeleted = false, updatedAt = 400L) // monotone delete: newer non-deleted remote must NOT resurrect local delete
         )
 
         val merged = DriveSyncManager.mergeFolderSyncRecords(
@@ -93,7 +93,7 @@ class LibraryAndFolderLogicTest {
 
         assertTrue(merged["f1"]!!.isDeleted)
         assertTrue(merged["f2"]!!.isDeleted)
-        assertFalse(merged["f3"]!!.isDeleted)
+        assertTrue(merged["f3"]!!.isDeleted)
         assertEquals("PENDING_DELETE", SyncStatus.PENDING_DELETE.name)
     }
 }

@@ -194,7 +194,7 @@ class MainActivity : ComponentActivity() {
                             isGridView = gridView ?: return@composable,
                             onToggleView = { scope.launch { library.toggleDocumentsGridView() } },
                             store = container.documentStore,
-                            pdfExporter = container.documentPdfExporter,
+                            markdownExporter = container.documentMarkdownExporter,
                             folders = folders,
                             onBack = { navController.popBackStack() },
                             onOpenDocument = { id -> openTabInWorkspace(id, EditorTabKind.DOCUMENT) },

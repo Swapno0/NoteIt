@@ -4,6 +4,7 @@ import com.noteit.app.documents.DocumentRevisions
 import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.documents.TextBlock
 import com.noteit.app.documents.TextDocument
+import com.noteit.app.sync.RemoteDriveItem
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -87,5 +88,23 @@ class DocumentRevisionsTest {
         assertEquals(setOf("doc-1", "doc-2"), DocumentRevisions.parsePurgedIds(raw))
         assertEquals(listOf("doc-1", "doc-2"), raw.lines())
         assertEquals(raw, DocumentRevisions.appendPurgedId(raw, "  "))
+    }
+    @Test fun prunableAncestorsKeepsSettledHeadAndImmediateParents() {
+        fun item(id: String, revision: String, parent: String) =
+            RemoteDriveItem(id, rev(revision, parent), "application/json", null, 100L, false, "note", "text_document")
+
+        val items = listOf(
+            item("1", "r1", "root"),
+            item("2", "r2a", "r1"),
+            item("3", "r2b", "r1"),
+            item("4", "r3", "r2a+r2b"),
+            item("5", "r4", "r3"),
+            RemoteDriveItem("6", "document.note.PURGE.json", "application/json", null, 100L, false, "note", DocumentRevisions.PURGE_KIND)
+        )
+        val prunableFromR3 = DocumentRevisions.prunableAncestors(items, rev("r3", "r2a+r2b"))
+        assertEquals(listOf("1", "5"), prunableFromR3.map { it.id })
+
+        val prunableFromR4 = DocumentRevisions.prunableAncestors(items, rev("r4", "r3"))
+        assertEquals(listOf("1", "2", "3"), prunableFromR4.map { it.id })
     }
 }

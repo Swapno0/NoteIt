@@ -331,4 +331,46 @@ class PlannerEngineTest {
             )
         )
     }
+
+    @Test
+    fun saturdayWeekBoundaries_groupAndFilterSaturdayThroughFriday() {
+        // 2026-12-26 is Saturday, 2026-12-28 is Monday, 2027-01-01 is Friday
+        val sat = LocalDate.of(2026, 12, 26)
+        val mon = LocalDate.of(2026, 12, 28)
+        val fri = LocalDate.of(2027, 1, 1)
+        val nextSat = LocalDate.of(2027, 1, 2)
+
+        assertEquals(0, (sat.dayOfWeek.value + 1) % 7)
+        assertEquals(1, (LocalDate.of(2026, 12, 27).dayOfWeek.value + 1) % 7)
+        assertEquals(2, (mon.dayOfWeek.value + 1) % 7)
+        assertEquals(6, (fri.dayOfWeek.value + 1) % 7)
+
+        val prop = DatabaseProperty(id = "d", name = "Date", type = PropertyType.DATE)
+        val schema = DatabaseSchema(listOf(prop))
+        val rows = listOf(
+            RowModel("r-sat", "db", "Sat", mapOf("d" to CellValue(dateEpochDay = sat.toEpochDay()))),
+            RowModel("r-fri", "db", "Fri", mapOf("d" to CellValue(dateEpochDay = fri.toEpochDay()))),
+            RowModel("r-next-sat", "db", "NextSat", mapOf("d" to CellValue(dateEpochDay = nextSat.toEpochDay())))
+        )
+
+        val thisWeek = PlannerEngine.applyFilters(
+            rows = rows,
+            schema = schema,
+            filters = listOf(DatabaseFilterRule(id = "f1", propertyId = "d", operator = FilterOperator.DATE_IS_THIS_WEEK)),
+            todayEpochDay = mon.toEpochDay()
+        )
+        assertEquals(listOf("r-sat", "r-fri"), thisWeek.map { it.id })
+
+        val weekGroups = PlannerEngine.groupRows(
+            rows = rows,
+            schema = schema,
+            groupByPropertyId = "d",
+            dateGranularity = DateGroupGranularity.WEEK,
+            hideEmptyGroups = true,
+            todayEpochDay = mon.toEpochDay()
+        )
+        assertEquals(2, weekGroups.size)
+        assertEquals(listOf("r-sat", "r-fri"), weekGroups[0].rows.map { it.id })
+        assertEquals(listOf("r-next-sat"), weekGroups[1].rows.map { it.id })
+    }
 }

@@ -53,11 +53,15 @@ class AppContainer(context: Context) {
 
     val documentStore by lazy { com.noteit.app.documents.DocumentStore(appContext) }
     val documentPdfExporter by lazy { com.noteit.app.documents.DocumentPdfExporter(appContext, documentStore) }
+    val documentMarkdownExporter by lazy { com.noteit.app.documents.DocumentMarkdownExporter(appContext) }
+    val syncMetadataStore by lazy { com.noteit.app.sync.SyncMetadataStore(appContext) }
 
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
-    val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database) }
-    val plannerRepository: PlannerRepository by lazy { PlannerRepository(database, noteRepository, preferencesRepository) }
+    val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database, syncMetadataStore) }
+    val plannerRepository: PlannerRepository by lazy {
+        PlannerRepository(database, noteRepository, preferencesRepository, syncMetadataStore)
+    }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val notebookSessionStore by lazy { com.noteit.app.ui.editor.NotebookUiSessionStore(appContext) }
     val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore, notebookSessionStore) }
@@ -107,9 +111,11 @@ class AppContainer(context: Context) {
             authManager = driveAuthManager,
             apiClient = driveApiClient,
             pdfPageCache = pdfPageCache,
-            documentStore = documentStore
+            documentStore = documentStore,
+            syncMeta = syncMetadataStore
         ).also { manager ->
             documentStore.onChanged = manager::requestDebouncedSync
+            documentStore.onHistoryChanged = manager::requestHistorySync
             noteRepository.onHistoryChanged = manager::requestHistorySync
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()

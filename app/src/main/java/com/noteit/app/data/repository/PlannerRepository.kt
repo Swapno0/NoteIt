@@ -25,6 +25,7 @@ import com.noteit.app.model.RecurringDeleteScope
 import com.noteit.app.model.SavedDatabaseView
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.UserDatabaseExportBundle
+import com.noteit.app.sync.SyncMetadataStore
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import java.util.UUID
@@ -38,7 +39,8 @@ data class CalendarWindowBundle(
 class PlannerRepository(
     private val db: NoteItDatabase,
     private val noteRepository: NoteRepository,
-    private val preferencesRepository: UserPreferencesRepository
+    private val preferencesRepository: UserPreferencesRepository,
+    private val syncMeta: SyncMetadataStore? = null
 ) {
     private val databaseDao = db.userDatabaseDao()
     private val rowDao = db.databaseRowDao()
@@ -107,16 +109,23 @@ class PlannerRepository(
             lastSyncedAt = 0L
         )
         databaseDao.upsert(entity)
+        syncMeta?.setDatabaseMetaUpdatedAt(entity.id, now)
         notifyChanged()
         return entity
     }
 
     suspend fun moveDatabase(id: String, folderId: String?) {
+        val now = System.currentTimeMillis()
+        var changed = false
         db.withTransaction {
             if (folderId != null && db.folderDao().getById(folderId)?.isDeleted != false) return@withTransaction
-            databaseDao.moveToFolder(id, folderId, SyncStatus.DIRTY.name, System.currentTimeMillis())
+            databaseDao.moveToFolder(id, folderId, SyncStatus.DIRTY.name, now)
+            changed = true
         }
-        notifyChanged()
+        if (changed) {
+            syncMeta?.setDatabaseMetaUpdatedAt(id, now)
+            notifyChanged()
+        }
     }
 
     suspend fun updateDatabaseAppearance(
@@ -126,28 +135,32 @@ class PlannerRepository(
         colorHex: String
     ) {
         val existing = databaseDao.getById(id) ?: return
+        val now = System.currentTimeMillis()
         databaseDao.upsert(
             existing.copy(
                 name = name.trim().ifEmpty { existing.name },
                 icon = icon.ifBlank { existing.icon },
                 colorHex = colorHex.ifBlank { existing.colorHex },
                 syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = System.currentTimeMillis()
+                updatedAt = now
             )
         )
+        syncMeta?.setDatabaseMetaUpdatedAt(id, now)
         notifyChanged()
     }
 
     suspend fun setDatabaseShowInCalendar(id: String, show: Boolean) {
         val existing = databaseDao.getById(id) ?: return
         if (existing.showInCalendar == show) return
+        val now = System.currentTimeMillis()
         databaseDao.upsert(
             existing.copy(
                 showInCalendar = show,
                 syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = System.currentTimeMillis()
+                updatedAt = now
             )
         )
+        syncMeta?.setDatabaseMetaUpdatedAt(id, now)
         notifyChanged()
     }
 
@@ -161,9 +174,11 @@ class PlannerRepository(
         transform: (DatabaseSchema) -> DatabaseSchema
     ) {
         var changed = false
+        var metaTs = 0L
         db.withTransaction {
             val existing = databaseDao.getById(databaseId) ?: return@withTransaction
             val now = System.currentTimeMillis()
+            metaTs = now
             val oldSchema = PlannerSerializer.decodeSchema(existing.schemaJson)
             val oldPropIds = oldSchema.properties.mapTo(HashSet()) { it.id }
             val transformed = transform(oldSchema)
@@ -225,7 +240,10 @@ class PlannerRepository(
             }
             changed = true
         }
-        if (changed) notifyChanged()
+        if (changed) {
+            syncMeta?.setDatabaseMetaUpdatedAt(databaseId, metaTs)
+            notifyChanged()
+        }
     }
 
     suspend fun updateViews(databaseId: String, views: List<SavedDatabaseView>) {
@@ -237,21 +255,27 @@ class PlannerRepository(
         transform: (DatabaseSchema, List<SavedDatabaseView>) -> List<SavedDatabaseView>
     ) {
         var changed = false
+        var metaTs = 0L
         db.withTransaction {
             val existing = databaseDao.getById(databaseId) ?: return@withTransaction
             val schema = PlannerSerializer.decodeSchema(existing.schemaJson)
             val currentViews = PlannerSerializer.decodeViews(existing.viewsJson)
             val nextViews = transform(schema, currentViews)
+            val now = System.currentTimeMillis()
+            metaTs = now
             databaseDao.upsert(
                 existing.copy(
                     viewsJson = PlannerSerializer.encodeViews(nextViews),
                     syncStatus = SyncStatus.DIRTY.name,
-                    updatedAt = System.currentTimeMillis()
+                    updatedAt = now
                 )
             )
             changed = true
         }
-        if (changed) notifyChanged()
+        if (changed) {
+            syncMeta?.setDatabaseMetaUpdatedAt(databaseId, metaTs)
+            notifyChanged()
+        }
     }
 
     suspend fun deleteDatabase(databaseId: String) {
@@ -272,6 +296,7 @@ class PlannerRepository(
             }
             val now = System.currentTimeMillis()
             databaseDao.markDeleted(databaseId, SyncStatus.DIRTY.name, now)
+            syncMeta?.markDatabasePurged(databaseId)
             changed = true
         }
         if (!changed) return
@@ -618,6 +643,7 @@ class PlannerRepository(
             updatedAt = now
         )
         eventDao.upsert(event)
+        syncMeta?.markCalendarDirty()
         notifyChanged()
         return event
     }
@@ -633,11 +659,13 @@ class PlannerRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        syncMeta?.markCalendarDirty()
         notifyChanged()
     }
 
     suspend fun deleteCalendarEvent(id: String) {
         eventDao.markDeleted(id, System.currentTimeMillis())
+        syncMeta?.markCalendarDirty()
         notifyChanged()
     }
 
@@ -666,6 +694,7 @@ class PlannerRepository(
                 )
             )
         }
+        syncMeta?.markCalendarDirty()
         notifyChanged()
     }
     // endregion
@@ -686,7 +715,8 @@ class PlannerRepository(
             isDeleted = dbEntity.isDeleted,
             createdAt = dbEntity.createdAt,
             updatedAt = dbEntity.updatedAt,
-            rows = rows
+            rows = rows,
+            metaUpdatedAt = syncMeta?.getDatabaseMetaUpdatedAt(databaseId)
         )
     }
 
@@ -697,24 +727,18 @@ class PlannerRepository(
     ) {
         db.withTransaction {
             val existingDb = databaseDao.getById(merged.id)
-            val existingRowsById = rowDao.getAllByDatabaseIncludingDeleted(merged.id).associateBy { it.id }
-
-            // Guard against overwriting local row edits made while Drive sync was in flight.
-            val rowsToUpsert = merged.rows.mapNotNull { remoteRow ->
-                val localRow = existingRowsById[remoteRow.id]
-                if (localRow != null && localRow.updatedAt > remoteRow.updatedAt) {
-                    null
-                } else {
-                    remoteRow.toEntity()
-                }
-            }
-            val hasNewerLocalRow = merged.rows.any { remoteRow ->
-                val localRow = existingRowsById[remoteRow.id]
-                localRow != null && localRow.updatedAt > remoteRow.updatedAt
-            } || existingRowsById.values.any { localRow ->
-                localRow.updatedAt > syncedAt && merged.rows.none { it.id == localRow.id }
-            }
-            val keepLocalDbMeta = existingDb != null && existingDb.updatedAt > merged.updatedAt
+            // Guard against overwriting local row edits made while Drive sync was in flight,
+            // and keep dirty if any local row was edited newer or added after the sync snapshot.
+            val existingRows = rowDao.getAllByDatabaseIncludingDeleted(merged.id).map { it.toSyncRecord() }
+            val rowPlan = planDatabaseRowUpsert(existingRows, merged.rows)
+            val rowsToUpsert = rowPlan.rowsToUpsert.map { it.toEntity() }
+            val hasNewerLocalRow = rowPlan.hasNewerOrAddedLocalRow
+            val localMetaTs = syncMeta?.getDatabaseMetaUpdatedAt(merged.id)
+            val keepLocalDbMeta = existingDb != null && (
+                (localMetaTs != null && merged.metaUpdatedAt != null && localMetaTs > merged.metaUpdatedAt) ||
+                    (localMetaTs != null && merged.metaUpdatedAt == null) ||
+                    (localMetaTs == null && merged.metaUpdatedAt == null && existingDb.updatedAt > merged.updatedAt)
+                )
             val preserveDirty = keepLocalDbMeta || hasNewerLocalRow
 
             val nextDbEntity = if (keepLocalDbMeta && existingDb != null) {
@@ -744,6 +768,12 @@ class PlannerRepository(
             if (rowsToUpsert.isNotEmpty()) {
                 rowDao.upsertAll(rowsToUpsert)
             }
+            if (!keepLocalDbMeta && merged.metaUpdatedAt != null) {
+                syncMeta?.setDatabaseMetaUpdatedAt(
+                    merged.id,
+                    maxOf(localMetaTs ?: 0L, merged.metaUpdatedAt)
+                )
+            }
         }
     }
 
@@ -756,9 +786,16 @@ class PlannerRepository(
         databaseDao.updateSyncMetadata(id, driveFileId, syncStatus.name, lastSyncedAt)
     }
 
-    suspend fun upsertSyncedCalendarEvents(records: List<CalendarEventSyncRecord>) {
-        if (records.isEmpty()) return
-        eventDao.upsertAll(records.map { it.toEntity() })
+    suspend fun upsertSyncedCalendarEvents(records: List<CalendarEventSyncRecord>): Boolean {
+        if (records.isEmpty()) return false
+        return db.withTransaction {
+            val existing = eventDao.getAllIncludingDeleted().map { it.toSyncRecord() }
+            val plan = planCalendarSyncUpsert(existing, records)
+            if (plan.eventsToUpsert.isNotEmpty()) {
+                eventDao.upsertAll(plan.eventsToUpsert.map { it.toEntity() })
+            }
+            plan.hasNewerOrAddedLocalEvents
+        }
     }
 
     fun DatabaseRowEntity.toSyncRecord() = DatabaseRowSyncRecord(
@@ -829,4 +866,58 @@ class PlannerRepository(
         updatedAt = updatedAt
     )
     // endregion
+
+    internal data class DatabaseRowUpsertPlan(
+        val rowsToUpsert: List<DatabaseRowSyncRecord>,
+        val hasNewerOrAddedLocalRow: Boolean
+    )
+
+    internal data class CalendarUpsertPlan(
+        val eventsToUpsert: List<CalendarEventSyncRecord>,
+        val hasNewerOrAddedLocalEvents: Boolean
+    )
+
+    companion object {
+        internal fun planDatabaseRowUpsert(
+            existingLocalRows: List<DatabaseRowSyncRecord>,
+            mergedIncomingRows: List<DatabaseRowSyncRecord>
+        ): DatabaseRowUpsertPlan {
+            val existingById = existingLocalRows.associateBy { it.id }
+            val incomingIds = mergedIncomingRows.mapTo(HashSet(mergedIncomingRows.size)) { it.id }
+            val rowsToUpsert = mergedIncomingRows.filter { incoming ->
+                val local = existingById[incoming.id]
+                local == null || local.updatedAt <= incoming.updatedAt
+            }
+            val hasNewerExisting = mergedIncomingRows.any { incoming ->
+                val local = existingById[incoming.id]
+                local != null && local.updatedAt > incoming.updatedAt
+            }
+            val hasAddedLocal = existingById.keys.any { it !in incomingIds }
+            return DatabaseRowUpsertPlan(
+                rowsToUpsert = rowsToUpsert,
+                hasNewerOrAddedLocalRow = hasNewerExisting || hasAddedLocal
+            )
+        }
+
+        internal fun planCalendarSyncUpsert(
+            existingLocal: List<CalendarEventSyncRecord>,
+            mergedIncoming: List<CalendarEventSyncRecord>
+        ): CalendarUpsertPlan {
+            val existingById = existingLocal.associateBy { it.id }
+            val incomingIds = mergedIncoming.mapTo(HashSet(mergedIncoming.size)) { it.id }
+            val eventsToUpsert = mergedIncoming.filter { incoming ->
+                val local = existingById[incoming.id]
+                local == null || local.updatedAt <= incoming.updatedAt
+            }
+            val hasNewerExisting = mergedIncoming.any { incoming ->
+                val local = existingById[incoming.id]
+                local != null && local.updatedAt > incoming.updatedAt
+            }
+            val hasAddedLocal = existingById.keys.any { it !in incomingIds }
+            return CalendarUpsertPlan(
+                eventsToUpsert = eventsToUpsert,
+                hasNewerOrAddedLocalEvents = hasNewerExisting || hasAddedLocal
+            )
+        }
+    }
 }

@@ -1,0 +1,126 @@
+package com.noteit.app.sync
+
+import android.content.Context
+
+/**
+ * Room v7–safe sync metadata store backed by private SharedPreferences.
+ * Stores Drive revision identifiers, explicit local dirty flags, per-database metadata timestamps,
+ * and durable database purge tombstones without modifying the Room database schema.
+ */
+class SyncMetadataStore(context: Context) {
+    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getFoldersRevision(): String? = prefs.getString(KEY_FOLDERS_REV, null)
+    fun setFoldersRevision(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) remove(KEY_FOLDERS_REV) else putString(KEY_FOLDERS_REV, rev)
+        }.commit()
+    }
+    fun isFoldersDirty(): Boolean = prefs.getBoolean(KEY_FOLDERS_DIRTY, false)
+    fun markFoldersDirty() { prefs.edit().putBoolean(KEY_FOLDERS_DIRTY, true).commit() }
+    fun clearFoldersDirty() { prefs.edit().putBoolean(KEY_FOLDERS_DIRTY, false).commit() }
+
+    fun getCalendarRevision(): String? = prefs.getString(KEY_CALENDAR_REV, null)
+    fun setCalendarRevision(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) remove(KEY_CALENDAR_REV) else putString(KEY_CALENDAR_REV, rev)
+        }.commit()
+    }
+    @Synchronized
+    fun getCalendarDirtyGeneration(): Long = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L)
+    @Synchronized
+    fun isCalendarDirty(): Boolean = prefs.getBoolean(KEY_CALENDAR_DIRTY, false)
+    @Synchronized
+    fun markCalendarDirty() {
+        val nextGen = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L) + 1L
+        prefs.edit()
+            .putBoolean(KEY_CALENDAR_DIRTY, true)
+            .putLong(KEY_CALENDAR_DIRTY_GEN, nextGen)
+            .commit()
+    }
+    @Synchronized
+    fun clearCalendarDirty() { prefs.edit().putBoolean(KEY_CALENDAR_DIRTY, false).commit() }
+    @Synchronized
+    fun clearCalendarDirtyIfUnchanged(expectedGeneration: Long): Boolean {
+        val current = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L)
+        if (!shouldClearDirty(current, expectedGeneration)) return false
+        prefs.edit().putBoolean(KEY_CALENDAR_DIRTY, false).commit()
+        return true
+    }
+
+    fun getSyncedBlocksRevision(): String? = prefs.getString(KEY_SYNCED_BLOCKS_REV, null)
+    fun setSyncedBlocksRevision(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) remove(KEY_SYNCED_BLOCKS_REV) else putString(KEY_SYNCED_BLOCKS_REV, rev)
+        }.commit()
+    }
+    fun isSyncedBlocksDirty(): Boolean = prefs.getBoolean(KEY_SYNCED_BLOCKS_DIRTY, false)
+    fun markSyncedBlocksDirty() { prefs.edit().putBoolean(KEY_SYNCED_BLOCKS_DIRTY, true).commit() }
+    fun clearSyncedBlocksDirty() { prefs.edit().putBoolean(KEY_SYNCED_BLOCKS_DIRTY, false).commit() }
+
+    fun getDatabaseRevision(dbId: String): String? = prefs.getString("$PREFIX_DB_REV$dbId", null)
+    fun setDatabaseRevision(dbId: String, rev: String?) {
+        val key = "$PREFIX_DB_REV$dbId"
+        prefs.edit().apply {
+            if (rev == null) remove(key) else putString(key, rev)
+        }.commit()
+    }
+    fun clearDatabaseRevision(dbId: String) {
+        prefs.edit().remove("$PREFIX_DB_REV$dbId").commit()
+    }
+
+    fun getDatabaseMetaUpdatedAt(dbId: String): Long? {
+        val key = "$PREFIX_DB_META_TS$dbId"
+        return if (prefs.contains(key)) prefs.getLong(key, 0L) else null
+    }
+    fun setDatabaseMetaUpdatedAt(dbId: String, ts: Long) {
+        prefs.edit().putLong("$PREFIX_DB_META_TS$dbId", ts).commit()
+    }
+    fun clearDatabaseMetaUpdatedAt(dbId: String) {
+        prefs.edit().remove("$PREFIX_DB_META_TS$dbId").commit()
+    }
+
+    fun getPurgedDatabaseIds(): Set<String> = parseIdSet(prefs.getString(KEY_PURGED_DB_IDS, null))
+    fun markDatabasePurged(dbId: String) {
+        val updated = appendId(prefs.getString(KEY_PURGED_DB_IDS, null), dbId)
+        prefs.edit().putString(KEY_PURGED_DB_IDS, updated).commit()
+    }
+
+    companion object {
+        private const val PREFS_NAME = "noteit_sync_meta"
+        private const val KEY_FOLDERS_REV = "folders_rev"
+        private const val KEY_FOLDERS_DIRTY = "folders_dirty"
+        private const val KEY_CALENDAR_REV = "calendar_rev"
+        private const val KEY_CALENDAR_DIRTY = "calendar_dirty"
+        private const val KEY_CALENDAR_DIRTY_GEN = "calendar_dirty_gen"
+        private const val KEY_SYNCED_BLOCKS_REV = "synced_blocks_rev"
+        private const val KEY_SYNCED_BLOCKS_DIRTY = "synced_blocks_dirty"
+        private const val KEY_PURGED_DB_IDS = "purged_db_ids"
+        private const val PREFIX_DB_REV = "db_rev_"
+        private const val PREFIX_DB_META_TS = "db_meta_ts_"
+
+        fun parseIdSet(raw: String?): Set<String> =
+            raw.orEmpty().lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toSet()
+
+        fun appendId(existing: String?, id: String): String {
+            val trimmed = id.trim()
+            val entries = existing.orEmpty().lineSequence().map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+            if (trimmed.isNotBlank() && trimmed !in entries) {
+                entries.add(trimmed)
+            }
+            return entries.joinToString("\n")
+        }
+
+        fun hasRemoteRevisionChanged(
+            lastRev: String?,
+            remoteRev: String,
+            fallbackChanged: Boolean
+        ): Boolean = if (lastRev != null) lastRev != remoteRev else fallbackChanged
+
+        fun shouldClearDirty(currentGeneration: Long, expectedGeneration: Long): Boolean =
+            currentGeneration == expectedGeneration
+
+        fun nextMonotonicTimestamp(now: Long, previous: Long?): Long =
+            maxOf(now, (previous ?: 0L) + 1L)
+    }
+}

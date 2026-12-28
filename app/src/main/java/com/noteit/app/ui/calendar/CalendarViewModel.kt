@@ -135,8 +135,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 start to end
             }
             CalendarViewMode.WEEK -> {
-                val mon = anchor.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                mon.toEpochDay() to mon.plusDays(6).toEpochDay()
+                val sat = anchor.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY))
+                sat.toEpochDay() to sat.plusDays(6).toEpochDay()
             }
             CalendarViewMode.AGENDA -> {
                 anchor.minusDays(7).toEpochDay() to anchor.plusDays(60).toEpochDay()

@@ -58,7 +58,7 @@ class NoteItApplication : Application() {
         appScope.launch {
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
-            PageContentStorage.collectOrphanedPageFiles(liveRefs = { container.database.pageDao().allExternalPageReferences() })
+            container.noteRepository.cleanupOrphanedPageFiles()
             container.noteRepository.cleanupOrphanedImages()
             container.noteRepository.cleanupOrphanedPdfs()
             cleanupStaleCacheFiles()

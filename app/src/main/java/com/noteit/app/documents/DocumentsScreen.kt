@@ -70,7 +70,6 @@ import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
-import com.noteit.app.pdf.PdfExportManager
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import com.noteit.app.ui.editor.EditorTabBar
@@ -133,8 +132,8 @@ internal fun DocumentShelfItem(
     isTrash: Boolean = false,
     onOpen: () -> Unit,
     onMove: () -> Unit,
-    onExportPdf: (() -> Unit)? = null,
-    onSaveAsPdf: (() -> Unit)? = null,
+    onExportMarkdown: (() -> Unit)? = null,
+    onSaveAsMarkdown: (() -> Unit)? = null,
     onDelete: () -> Unit,
     onRestore: (() -> Unit)? = null,
     onDeleteForever: (() -> Unit)? = null
@@ -172,18 +171,18 @@ internal fun DocumentShelfItem(
                         leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null) },
                         onClick = { menuOpen = false; onMove() }
                     )
-                    if (onExportPdf != null) {
+                    if (onExportMarkdown != null) {
                         DropdownMenuItem(
-                            text = { Text("Export PDF") },
+                            text = { Text("Export Markdown") },
                             leadingIcon = { Icon(Icons.Default.Share, null) },
-                            onClick = { menuOpen = false; onExportPdf() }
+                            onClick = { menuOpen = false; onExportMarkdown() }
                         )
                     }
-                    if (onSaveAsPdf != null) {
+                    if (onSaveAsMarkdown != null) {
                         DropdownMenuItem(
-                            text = { Text("Save as PDF") },
+                            text = { Text("Save as Markdown") },
                             leadingIcon = { Icon(Icons.Default.Download, null) },
-                            onClick = { menuOpen = false; onSaveAsPdf() }
+                            onClick = { menuOpen = false; onSaveAsMarkdown() }
                         )
                     }
                     HorizontalDivider()
@@ -349,7 +348,7 @@ fun DocumentsListScreen(
     isGridView: Boolean,
     onToggleView: () -> Unit,
     store: DocumentStore,
-    pdfExporter: DocumentPdfExporter,
+    markdownExporter: DocumentMarkdownExporter,
     folders: List<FolderEntity>,
     onBack: () -> Unit,
     onOpenDocument: (String) -> Unit,
@@ -365,16 +364,16 @@ fun DocumentsListScreen(
     var moveCandidate by remember { mutableStateOf<DocumentSummary?>(null) }
     var deleteCandidate by remember { mutableStateOf<DocumentSummary?>(null) }
     var pendingSaveDocId by rememberSaveable { mutableStateOf<String?>(null) }
-    val savePdfLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    val saveMarkdownLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
     ) { uri ->
         val targetId = pendingSaveDocId
         pendingSaveDocId = null
         if (uri != null && targetId != null) {
             scope.launch {
                 val loaded = runCatching { store.scope.async { store.load(targetId) }.await() }.getOrNull()
-                val ok = loaded != null && pdfExporter.exportToUri(loaded, uri)
-                snackbarHostState.showSnackbar(if (ok) "Saved as PDF" else "Could not save PDF")
+                val ok = loaded != null && markdownExporter.exportToUri(loaded, uri)
+                snackbarHostState.showSnackbar(if (ok) "Saved as Markdown" else "Could not save Markdown")
             }
         }
     }
@@ -438,17 +437,19 @@ fun DocumentsListScreen(
                         folderLabel = summary.folderId?.let { foldersById[it]?.name },
                         onOpen = { onOpenDocument(summary.id) },
                         onMove = { moveCandidate = summary },
-                        onExportPdf = {
+                        onExportMarkdown = {
                             scope.launch {
                                 val loaded = runCatching { store.scope.async { store.load(summary.id) }.await() }.getOrNull()
-                                val file = loaded?.let { pdfExporter.exportToCacheFile(it) }
-                                if (file != null) PdfExportManager.sharePdfFile(context, file)
-                                else snackbarHostState.showSnackbar("PDF export failed")
+                                val file = loaded?.let { markdownExporter.exportToCacheFile(it) }
+                                if (file != null) DocumentMarkdownExporter.shareMarkdownFile(context, file)
+                                else snackbarHostState.showSnackbar("Markdown export failed")
                             }
                         },
-                        onSaveAsPdf = {
+                        onSaveAsMarkdown = {
                             pendingSaveDocId = summary.id
-                            savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(summary.title, fallback = "document"))
+                            saveMarkdownLauncher.launch(
+                                DocumentMarkdownExporter.suggestedMarkdownFileName(summary.title, fallback = "document")
+                            )
                         },
                         onDelete = { deleteCandidate = summary }
                     )
@@ -516,8 +517,8 @@ fun DocumentEditorPane(
     LaunchedEffect(Unit) { vm.store.refresh() }
     val doc = vm.document
     var pendingSaveDocId by rememberSaveable { mutableStateOf<String?>(null) }
-    val savePdfLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.CreateDocument("application/pdf")
+    val saveMarkdownLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("text/markdown")
     ) { uri ->
         val targetId = pendingSaveDocId
         pendingSaveDocId = null
@@ -525,8 +526,8 @@ fun DocumentEditorPane(
             scope.launch {
                 val targetDoc = vm.document?.takeIf { it.id == targetId }
                     ?: runCatching { vm.store.scope.async { vm.store.load(targetId) }.await() }.getOrNull()
-                val ok = targetDoc != null && container.documentPdfExporter.exportToUri(targetDoc, uri)
-                snackbarHostState.showSnackbar(if (ok) "Saved as PDF" else "Could not save PDF")
+                val ok = targetDoc != null && container.documentMarkdownExporter.exportToUri(targetDoc, uri)
+                snackbarHostState.showSnackbar(if (ok) "Saved as Markdown" else "Could not save Markdown")
             }
         }
     }
@@ -650,25 +651,25 @@ fun DocumentEditorPane(
                         onClick = {
                             val currentDoc = doc ?: return@IconButton
                             scope.launch {
-                                val file = container.documentPdfExporter.exportToCacheFile(currentDoc)
-                                if (file != null) PdfExportManager.sharePdfFile(context, file)
-                                else snackbarHostState.showSnackbar("PDF export failed")
+                                val file = container.documentMarkdownExporter.exportToCacheFile(currentDoc)
+                                if (file != null) DocumentMarkdownExporter.shareMarkdownFile(context, file)
+                                else snackbarHostState.showSnackbar("Markdown export failed")
                             }
                         }
                     ) {
-                        Icon(Icons.Default.Share, "Export PDF")
+                        Icon(Icons.Default.Share, "Export Markdown")
                     }
                     IconButton(
                         enabled = doc != null,
                         onClick = {
                             val currentDoc = doc ?: return@IconButton
                             pendingSaveDocId = currentDoc.id
-                            savePdfLauncher.launch(
-                                PdfExportManager.suggestedPdfFileName(currentDoc.title, fallback = "document")
+                            saveMarkdownLauncher.launch(
+                                DocumentMarkdownExporter.suggestedMarkdownFileName(currentDoc.title, fallback = "document")
                             )
                         }
                     ) {
-                        Icon(Icons.Default.Download, "Save as PDF")
+                        Icon(Icons.Default.Download, "Save as Markdown")
                     }
                     IconButton(onClick = { showHelp = true }) {
                         Icon(Icons.AutoMirrored.Filled.HelpOutline, "Editing shortcuts")

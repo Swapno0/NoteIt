@@ -8,6 +8,7 @@ import com.noteit.app.data.local.NotebookEvent
 import com.noteit.app.data.local.NotebookBase
 import com.noteit.app.sync.NotebookHistory
 import com.noteit.app.sync.NotebookState
+import com.noteit.app.sync.SyncMetadataStore
 import com.noteit.app.sync.dirty
 import kotlinx.coroutines.Job
 import com.noteit.app.data.local.FolderEntity
@@ -64,7 +65,8 @@ internal class RecentPageWrite(
 
 class NoteRepository(
     private val context: Context,
-    private val db: NoteItDatabase
+    private val db: NoteItDatabase,
+    private val syncMeta: SyncMetadataStore? = null
 ) {
     private val folderDao = db.folderDao()
     private val notebookDao = db.notebookDao()
@@ -115,12 +117,14 @@ class NoteRepository(
             updatedAt = now
         )
         folderDao.upsert(folder)
+        syncMeta?.markFoldersDirty()
         notifyChanged()
         return folder
     }
 
     suspend fun updateFolderAppearance(id: String, name: String, color: String) {
         folderDao.setAppearance(id, name, color, SyncStatus.DIRTY.name, System.currentTimeMillis())
+        syncMeta?.markFoldersDirty()
         notifyChanged()
     }
 
@@ -152,6 +156,7 @@ class NoteRepository(
                 updatedAt = System.currentTimeMillis()
             )
         )
+        syncMeta?.markFoldersDirty()
         notifyChanged()
         return true
     }
@@ -173,9 +178,18 @@ class NoteRepository(
             childFolders.forEach {
                 folderDao.update(it.copy(parentFolderId = null, syncStatus = SyncStatus.DIRTY.name, updatedAt = now))
             }
+            val childDatabases = db.userDatabaseDao().getAllActive().filter { it.folderId == id }
             db.userDatabaseDao().moveChildrenToRoot(id, SyncStatus.DIRTY.name, now)
+            childDatabases.forEach { childDb ->
+                val prevMeta = syncMeta?.getDatabaseMetaUpdatedAt(childDb.id)
+                syncMeta?.setDatabaseMetaUpdatedAt(
+                    childDb.id,
+                    SyncMetadataStore.nextMonotonicTimestamp(now, prevMeta)
+                )
+            }
             folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
         }
+        syncMeta?.markFoldersDirty()
         notifyChanged()
     }
 
@@ -484,6 +498,15 @@ class NoteRepository(
         }
         deleted
     }
+
+    suspend fun cleanupOrphanedPageFiles(maxAgeMs: Long = 15L * 60L * 1000L): Int = withContext(Dispatchers.IO) {
+        PageContentStorage.collectOrphanedPageFiles(
+            liveRefs = { pageDao.allExternalPageReferences() },
+            maxAgeMs = maxAgeMs
+        )
+    }
+
+    suspend fun countPages(notebookId: String): Int = pageDao.countPages(notebookId)
 
     suspend fun touchOpened(notebookId: String) {
         notebookDao.touchLastOpened(notebookId, System.currentTimeMillis())
@@ -798,6 +821,7 @@ class NoteRepository(
     ) {
         val json = PageContentSerializer.json.encodeToString(payload)
         syncedBlockDao.upsert(SyncedBlockEntity(syncGroupId, json, updatedAt))
+        syncMeta?.markSyncedBlocksDirty()
         notifyChanged()
     }
 

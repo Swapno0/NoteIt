@@ -81,7 +81,8 @@ data class MergedDatabaseResult(
     val createdAt: Long,
     val updatedAt: Long,
     val rows: List<DatabaseRowSyncRecord>,
-    val folderId: String? = null
+    val folderId: String? = null,
+    val metaUpdatedAt: Long? = null
 )
 
 object PlannerEngine {
@@ -127,7 +128,7 @@ object PlannerEngine {
         if (filters.isEmpty()) return rows
         val propsById = schema.properties.associateBy { it.id }
         val today = LocalDate.ofEpochDay(todayEpochDay)
-        val weekStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY)).toEpochDay()
+        val weekStart = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY)).toEpochDay()
         val weekEnd = weekStart + 6L
         val monthStart = today.withDayOfMonth(1).toEpochDay()
         val monthEnd = today.withDayOfMonth(today.lengthOfMonth()).toEpochDay()
@@ -478,7 +479,7 @@ object PlannerEngine {
                 }
                 if (dateGranularity == DateGroupGranularity.RELATIVE) {
                     val today = LocalDate.ofEpochDay(todayEpochDay)
-                    val weekEnd = today.with(TemporalAdjusters.nextOrSame(DayOfWeek.SUNDAY)).toEpochDay()
+                    val weekEnd = today.with(TemporalAdjusters.nextOrSame(DayOfWeek.FRIDAY)).toEpochDay()
                     val overdue = mutableListOf<RowModel>()
                     val todayList = mutableListOf<RowModel>()
                     val thisWeek = mutableListOf<RowModel>()
@@ -512,12 +513,12 @@ object PlannerEngine {
                             val bucket = when (dateGranularity) {
                                 DateGroupGranularity.DAY -> DateBucketKey(day, "d-$day", date.format(dayFormatter))
                                 DateGroupGranularity.WEEK -> {
-                                    val mon = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-                                    val sun = mon.plusDays(6)
+                                    val sat = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY))
+                                    val fri = sat.plusDays(6)
                                     DateBucketKey(
-                                        mon.toEpochDay(),
-                                        "w-${mon.toEpochDay()}",
-                                        "${mon.format(shortDayFormatter)} – ${sun.format(dayFormatter)}"
+                                        sat.toEpochDay(),
+                                        "w-${sat.toEpochDay()}",
+                                        "${sat.format(shortDayFormatter)} – ${fri.format(dayFormatter)}"
                                     )
                                 }
                                 DateGroupGranularity.MONTH -> {
@@ -822,6 +823,10 @@ object PlannerEngine {
     ): MergedDatabaseResult {
         val base = when {
             local == null -> remote
+            local.metaUpdatedAt != null && remote.metaUpdatedAt != null ->
+                if (remote.metaUpdatedAt >= local.metaUpdatedAt) remote else local
+            local.metaUpdatedAt != null && remote.metaUpdatedAt == null -> local
+            local.metaUpdatedAt == null && remote.metaUpdatedAt != null -> remote
             remote.updatedAt >= local.updatedAt -> remote
             else -> local
         }
@@ -834,6 +839,7 @@ object PlannerEngine {
             }
         }
         val mergedUpdatedAt = maxOf(local?.updatedAt ?: 0L, remote.updatedAt)
+        val mergedMetaUpdatedAt = listOfNotNull(local?.metaUpdatedAt, remote.metaUpdatedAt).maxOrNull()
         val createdAt = when {
             local == null -> remote.createdAt
             local.createdAt <= 0L -> remote.createdAt
@@ -852,8 +858,18 @@ object PlannerEngine {
             isDeleted = base.isDeleted,
             createdAt = createdAt,
             updatedAt = mergedUpdatedAt,
-            rows = rowMap.values.toList()
+            rows = rowMap.values.toList(),
+            metaUpdatedAt = mergedMetaUpdatedAt
         )
+    }
+
+    fun mergeRecurrenceSpecs(local: RecurrenceSpec, remote: RecurrenceSpec): RecurrenceSpec {
+        if (local.rule == remote.rule && local.rule != RecurrenceRule.NONE) {
+            val excludedEpochDays = local.excludedEpochDays + remote.excludedEpochDays
+            val untilEpochDay = listOfNotNull(local.untilEpochDay, remote.untilEpochDay).minOrNull()
+            return RecurrenceSpec(local.rule, untilEpochDay, excludedEpochDays)
+        }
+        return remote
     }
 
     fun mergeCalendarEvents(
@@ -864,8 +880,25 @@ object PlannerEngine {
         local.forEach { merged[it.id] = it }
         remote.forEach { rem ->
             val existing = merged[rem.id]
-            if (existing == null || rem.updatedAt > existing.updatedAt) {
+            if (existing == null) {
                 merged[rem.id] = rem
+            } else {
+                val winner = if (rem.updatedAt > existing.updatedAt) rem else existing
+                merged[rem.id] = if (!existing.isDeleted && !rem.isDeleted) {
+                    val localSpec = RecurrenceSpec.parse(existing.recurrenceRule)
+                    val remoteSpec = RecurrenceSpec.parse(rem.recurrenceRule)
+                    if (localSpec.rule != RecurrenceRule.NONE && localSpec.rule == remoteSpec.rule) {
+                        val mergedSpec = mergeRecurrenceSpecs(localSpec, remoteSpec)
+                        winner.copy(
+                            recurrenceRule = mergedSpec.encode(),
+                            updatedAt = maxOf(existing.updatedAt, rem.updatedAt)
+                        )
+                    } else {
+                        winner
+                    }
+                } else {
+                    winner
+                }
             }
         }
         return merged.values.toList()

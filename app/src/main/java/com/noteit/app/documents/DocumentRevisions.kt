@@ -1,5 +1,7 @@
 package com.noteit.app.documents
 
+import com.noteit.app.sync.RemoteDriveItem
+
 /** Revision graph metadata is small; content is fetched only for current heads. */
 internal object DocumentRevisions {
     const val PURGE_KIND = "document_purge"
@@ -28,6 +30,27 @@ internal object DocumentRevisions {
         val parents = valid.flatMap { it.split('.')[3].split('+') }.toSet()
         return valid.filter { it.split('.')[2] !in parents }.sorted()
     }
+
+    /**
+     * Returns remote revision items strictly older than a settled head and its immediate parent(s),
+     * leaving a 1-generation safety buffer so in-flight downloads are not disrupted.
+     */
+    fun prunableAncestors(remoteItems: List<RemoteDriveItem>, settledHeadName: String): List<RemoteDriveItem> {
+        val headParts = settledHeadName.split('.')
+        if (headParts.size != 5 || headParts[0] != "document" || headParts[4] != "json") {
+            return emptyList()
+        }
+        val keepRevs = headParts[3].split('+').filter { it.isNotBlank() && it != "root" }.toSet()
+        return remoteItems.filter { item ->
+            if (item.trashed || item.name == settledHeadName) return@filter false
+            val parts = item.name.split('.')
+            parts.size == 5 &&
+                parts[0] == "document" &&
+                parts[4] == "json" &&
+                parts[2] !in keepRevs
+        }
+    }
+
     fun conflictId(name: String): String = java.util.UUID.nameUUIDFromBytes(name.toByteArray(Charsets.UTF_8)).toString()
     fun appendHistory(existingCsv: String?, revision: String, maxEntries: Int = 32): String {
         val entries = existingCsv.orEmpty().split(',').filter { it.isNotBlank() && it != revision }.toMutableList()

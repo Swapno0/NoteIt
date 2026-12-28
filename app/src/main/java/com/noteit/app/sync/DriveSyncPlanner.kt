@@ -50,7 +50,8 @@ data class RemoteDriveItem(
     val itemKind: String?, // "folder", "notebook", "pdf_backup", "source_pdf", "pen_presets", "synced_blocks"
     val colorHex: String? = null,
     val iconName: String? = null,
-    val version: String? = null
+    val version: String? = null,
+    val md5Checksum: String? = null
 )
 
 sealed interface SyncAction {
@@ -119,6 +120,7 @@ object DriveSyncPlanner {
     const val KIND_PEN_PRESETS = "pen_presets"
     const val KIND_SYNCED_BLOCKS = "synced_blocks"
     const val KIND_USER_DATABASE = "user_database"
+    const val KIND_DATABASE_PURGE = "database_purge"
     const val KIND_CALENDAR_EVENTS = "calendar_events"
     const val KIND_NOTEBOOK_MANIFEST = "notebook_manifest"
     const val KIND_NOTEBOOK_PAGE = "notebook_page"
@@ -128,10 +130,27 @@ object DriveSyncPlanner {
     const val NOTEBOOK_GZ_SUFFIX = ".noteit.gz"
     const val NOTEBOOK_MANIFEST_GZ_SUFFIX = ".manifest.gz"
     const val DATABASE_GZ_PREFIX = "db_"
+    const val DATABASE_PURGE_PREFIX = "db."
+    const val DATABASE_PURGE_SUFFIX = ".PURGE.json"
     const val FOLDERS_INDEX_GZ_FILE = "folders_index.noteit.gz"
     const val PEN_PRESETS_GZ_FILE = "pen_presets.noteit.gz"
     const val SYNCED_BLOCKS_GZ_FILE = "synced_blocks.noteit.gz"
     const val CALENDAR_EVENTS_GZ_FILE = "calendar_events.noteit.gz"
+
+    fun databasePurgeFileName(databaseId: String): String =
+        "$DATABASE_PURGE_PREFIX$databaseId$DATABASE_PURGE_SUFFIX"
+
+    fun parseDatabasePurgeId(item: RemoteDriveItem): String? {
+        if (item.trashed) return null
+        if (item.itemKind == KIND_DATABASE_PURGE && !item.noteItId.isNullOrBlank()) {
+            return item.noteItId
+        }
+        if (item.name.startsWith(DATABASE_PURGE_PREFIX) && item.name.endsWith(DATABASE_PURGE_SUFFIX)) {
+            val id = item.name.removePrefix(DATABASE_PURGE_PREFIX).removeSuffix(DATABASE_PURGE_SUFFIX)
+            if (id.isNotBlank()) return id
+        }
+        return null
+    }
 
     private val SPECIAL_KINDS = setOf(
         NotebookHistory.KIND,
@@ -141,6 +160,7 @@ object DriveSyncPlanner {
         KIND_PEN_PRESETS,
         KIND_SYNCED_BLOCKS,
         KIND_USER_DATABASE,
+        KIND_DATABASE_PURGE,
         KIND_CALENDAR_EVENTS,
         KIND_NOTEBOOK_PAGE,
         KIND_NOTEBOOK_IMAGE

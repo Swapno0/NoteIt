@@ -35,6 +35,7 @@ private data class DriveFileDto(
     val parents: List<String> = emptyList(),
     val modifiedTime: String? = null,
     val version: String? = null,
+    val md5Checksum: String? = null,
     val trashed: Boolean = false,
     val appProperties: Map<String, String> = emptyMap()
 )
@@ -82,8 +83,9 @@ class GoogleDriveApiClient(
     companion object {
         private const val BASE_URL = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3"
-        private const val FIELDS = "id,name,mimeType,parents,modifiedTime,version,trashed,appProperties"
-        const val RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024 // 4 MiB (multiple of 256 KiB)
+        private const val FIELDS = "id,name,mimeType,parents,modifiedTime,version,md5Checksum,trashed,appProperties"
+        const val RESUMABLE_CHUNK_SIZE = 8 * 1024 * 1024 // 8 MiB (multiple of 256 KiB)
+        const val SMALL_MULTIPART_UPLOAD_THRESHOLD_BYTES = 2L * 1024L * 1024L
         const val MAX_UPLOAD_SESSION_AGE_MS = 6L * 24L * 60L * 60L * 1000L
 
         // Parses an HTTP Content-Range header such as "bytes 100-999/1000" or unknown-total range with "*".
@@ -265,9 +267,9 @@ class GoogleDriveApiClient(
             .build()
 
         val url = if (existingFileId == null) {
-            "$UPLOAD_URL/files?uploadType=multipart&fields=$FIELDS"
+            "$uploadUrl/files?uploadType=multipart&fields=$FIELDS"
         } else {
-            "$UPLOAD_URL/files/$existingFileId?uploadType=multipart&fields=$FIELDS"
+            "$uploadUrl/files/$existingFileId?uploadType=multipart&fields=$FIELDS"
         }
 
         val reqBuilder = Request.Builder()
@@ -551,19 +553,38 @@ class GoogleDriveApiClient(
         canContinue: () -> Boolean = { true },
         sessionFile: File? = null,
         onProgressBytes: ((Long) -> Unit)? = null
-    ): RemoteDriveItem = uploadFileResumable(
-        token = token,
-        existingFileId = existingFileId,
-        name = name,
-        parentId = if (existingFileId == null) "appDataFolder" else null,
-        mimeType = mimeType,
-        file = file,
-        appProperties = appProperties,
-        expectedRevision = expectedRevision,
-        canContinue = canContinue,
-        sessionFile = sessionFile,
-        onProgressBytes = onProgressBytes
-    )
+    ): RemoteDriveItem {
+        val size = file.length()
+        if (expectedRevision == null &&
+            sessionFile == null &&
+            onProgressBytes == null &&
+            size in 0L..SMALL_MULTIPART_UPLOAD_THRESHOLD_BYTES
+        ) {
+            check(canContinue()) { "Upload paused" }
+            return uploadFileMultipart(
+                token = token,
+                existingFileId = existingFileId,
+                name = name,
+                parentId = if (existingFileId == null) "appDataFolder" else null,
+                mimeType = mimeType,
+                bytes = withContext(Dispatchers.IO) { file.readBytes() },
+                appProperties = appProperties
+            )
+        }
+        return uploadFileResumable(
+            token = token,
+            existingFileId = existingFileId,
+            name = name,
+            parentId = if (existingFileId == null) "appDataFolder" else null,
+            mimeType = mimeType,
+            file = file,
+            appProperties = appProperties,
+            expectedRevision = expectedRevision,
+            canContinue = canContinue,
+            sessionFile = sessionFile,
+            onProgressBytes = onProgressBytes
+        )
+    }
 
     private fun moveAtomically(source: File, dest: File) {
         try {
@@ -791,7 +812,7 @@ class GoogleDriveApiClient(
         var pageToken: String? = null
         do {
             val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
-            val url = "$BASE_URL/files?spaces=appDataFolder&pageSize=100&fields=nextPageToken,files($FIELDS)$tokenParam"
+            val url = "$BASE_URL/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files($FIELDS)$tokenParam"
             val req = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
@@ -895,6 +916,7 @@ class GoogleDriveApiClient(
             parentId = parents.firstOrNull(),
             modifiedTimeMs = ts,
             version = version,
+            md5Checksum = md5Checksum,
             trashed = trashed,
             noteItId = appProperties["noteit_id"],
             itemKind = appProperties["noteit_kind"],

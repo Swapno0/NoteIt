@@ -31,6 +31,11 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
             syncedCount++
         }
         val allPurged = localPurged + remotePurged
+        val liveLocalAttachments = if (allPurged.isNotEmpty()) {
+            store.referencedAttachmentsExcluding(allPurged)
+        } else {
+            emptySet()
+        }
         for (id in allPurged) {
             checkActive()
             if (id !in localPurged && store.file(id).exists()) {
@@ -51,10 +56,23 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                     }
                 }
             }
-            (grouped[id].orEmpty() + mediaByDoc[id].orEmpty()).forEach { item ->
+            val safeAttachments = if (id !in localPurged && store.file(id).exists()) {
+                store.referencedAttachmentsExcluding(allPurged)
+            } else {
+                liveLocalAttachments
+            }
+            grouped[id].orEmpty().forEach { item ->
                 checkActive()
                 api.deleteFilePermanently(token, item.id)
-                if (item.itemKind == "document_attachment") media.remove(item.name)
+            }
+            if (safeAttachments != null) {
+                mediaByDoc[id].orEmpty().forEach { item ->
+                    if (item.name !in safeAttachments) {
+                        checkActive()
+                        api.deleteFilePermanently(token, item.id)
+                        media.remove(item.name)
+                    }
+                }
             }
             if (id !in localPurged || store.file(id).exists()) {
                 store.deleteDocumentPermanently(id, notify = false)
@@ -179,7 +197,15 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                 val resolved = store.load(id).copy(revision = DocumentRevisions.conflictId("merge:" + heads.joinToString("|") { it.name }))
                 store.save(resolved, false)
                 upload(resolved, heads.joinToString("+") { it.name.split('.')[2] })
-            } else store.recordSyncedRevision(id, winnerRevision)
+            } else {
+                store.recordSyncedRevision(id, winnerRevision)
+                val settledLocal = store.load(id)
+                if (settledLocal.revision == winnerRevision) {
+                    DocumentRevisions.prunableAncestors(remote, winner.name).forEach { old ->
+                        runCatching { api.deleteFilePermanently(token, old.id) }
+                    }
+                }
+            }
         }
         // Publish newly created conflict copies in the next pass as well as keep them locally.
         for (summary in store.summaries.value.filter { it.id !in ids && it.id !in allPurged }) {

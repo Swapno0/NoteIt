@@ -120,6 +120,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val ids = reorderedIds(siblings, from, to) ?: return
         viewModelScope.launch {
             library.reorder(parentId, ids)
+            syncManager.markFoldersDirty()
             syncManager.requestDebouncedSync()
         }
     }

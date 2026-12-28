@@ -59,7 +59,8 @@ internal object NotebookHistory {
 internal enum class NotebookState { ACTIVE, TRASHED, PURGED }
 internal enum class ContentAction { SKIP, UPLOAD, DOWNLOAD, COMPARE, MISSING }
 
-internal val RemoteDriveItem.revision: String get() = "$id:${version ?: "time-$modifiedTimeMs"}"
+internal val RemoteDriveItem.revision: String
+    get() = "$id:${md5Checksum?.takeIf { it.isNotBlank() }?.let { "md5-$it" } ?: version ?: "time-$modifiedTimeMs"}"
 
 internal val NotebookEntity.dirty: Boolean get() =
     syncStatus == SyncStatus.DIRTY.name || (syncStatus == SyncStatus.LOCAL_ONLY.name &&
@@ -126,8 +127,17 @@ internal data class NotebookFingerprint(
 
     companion object {
         private val json = PageContentSerializer.json
+        private val EMPTY_PAGE_CONTENT = PageContent()
+        private val sha256 = ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+        private fun sha256Bytes(bytes: ByteArray): ByteArray {
+            val md = checkNotNull(sha256.get())
+            md.reset()
+            return md.digest(bytes)
+        }
+
         private fun digest(raw: String): String = java.util.Base64.getEncoder().encodeToString(
-            MessageDigest.getInstance("SHA-256").digest(raw.toByteArray())
+            sha256Bytes(raw.toByteArray())
         )
 
         /** Exact v1-compatible metadata digest so v1 <-> v2 migration never causes spurious conflicts. */
@@ -215,12 +225,27 @@ internal data class NotebookFingerprint(
         fun pageContentHash(entry: PageManifestEntry, content: PageContent): String =
             pageHash(entry.copy(pageIndex = 0), content)
 
-        fun emptyPageHash(entry: PageManifestEntry): String = pageHash(entry, PageContent())
+        fun pageHashes(page: PageExportBundle): Pair<String, String> {
+            val normalized = page.copy(updatedAt = 0L)
+            val encoded = json.encodeToString(normalized)
+            val fullHash = digest(encoded)
+            if (normalized.pageIndex == 0) return fullHash to fullHash
+            val idPrefix = """{"id":${json.encodeToString(normalized.id)},"pageIndex":${normalized.pageIndex},"""
+            val contentHash = if (encoded.startsWith(idPrefix)) {
+                val zeroPrefix = """{"id":${json.encodeToString(normalized.id)},"pageIndex":0,"""
+                digest(zeroPrefix + encoded.substring(idPrefix.length))
+            } else {
+                digest(json.encodeToString(normalized.copy(pageIndex = 0)))
+            }
+            return fullHash to contentHash
+        }
 
-        fun emptyPageContentHash(entry: PageManifestEntry): String = pageContentHash(entry, PageContent())
+        fun emptyPageHash(entry: PageManifestEntry): String = pageHash(entry, EMPTY_PAGE_CONTENT)
+
+        fun emptyPageContentHash(entry: PageManifestEntry): String = pageContentHash(entry, EMPTY_PAGE_CONTENT)
 
         fun blobHexFromPageHash(pageHash: String): String {
-            val bytes = MessageDigest.getInstance("SHA-256").digest(pageHash.toByteArray(Charsets.UTF_8))
+            val bytes = sha256Bytes(pageHash.toByteArray(Charsets.UTF_8))
             return buildString(24) {
                 for (i in 0 until 12) {
                     val b = bytes[i].toInt() and 0xFF
@@ -397,6 +422,27 @@ internal fun conflictCopyBookmarkLabel(existing: String?): String = when {
     existing.contains("(Conflict)") -> existing
     else -> "$existing (Conflict)"
 }
+
+internal fun sortNotebookIdsLightFirst(
+    ids: Collection<String>,
+    localById: Map<String, NotebookEntity>,
+    remotePdfNotebookIds: Set<String>
+): List<String> = ids.sortedWith(
+    compareBy<String>(
+        { id ->
+            val nb = localById[id]
+            val hasPdf = nb?.pdfFileName != null || id in remotePdfNotebookIds
+            val heavyPages = (nb?.pageCount ?: 0) > 50
+            when {
+                nb != null && !hasPdf && !heavyPages -> 0
+                nb == null && !hasPdf -> 1
+                else -> 2
+            }
+        },
+        { id -> localById[id]?.pageCount ?: 0 },
+        { id -> id }
+    )
+)
 
 internal enum class MergedPageOrigin { LOCAL, REMOTE }
 
