@@ -57,6 +57,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.noteit.app.ui.components.dismissKeyboardOnOutsideTouch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -116,6 +117,7 @@ fun InsertBlockAndTemplateDialog(
     ) {
         Surface(
             modifier = Modifier
+                .dismissKeyboardOnOutsideTouch()
                 .fillMaxWidth(0.92f)
                 .heightIn(max = 680.dp),
             shape = MaterialTheme.shapes.extraLarge,
@@ -339,6 +341,7 @@ fun BlockEditorDialog(
     var confirmDeleteBlock by remember(block.id) { mutableStateOf(false) }
 
     AlertDialog(
+        modifier = Modifier.dismissKeyboardOnOutsideTouch(),
         onDismissRequest = onDismiss,
         title = {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -440,7 +443,7 @@ fun BlockEditorDialog(
                             TextButton(
                                 enabled = tabs.size < 5,
                                 onClick = {
-                                    tabs = tabs + TabItem(UUID.randomUUID().toString(), "Tab ${tabs.size + 1}", "")
+                                    tabs = tabs + TabItem(UUID.randomUUID().toString(), "")
                                 }
                             ) {
                                 Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -512,7 +515,7 @@ fun BlockEditorDialog(
                                 onClick = {
                                     if (columns.size > 2) columns = columns.take(2)
                                     else if (columns.size < 2) {
-                                        columns = columns + ColumnItem(UUID.randomUUID().toString(), "Column 2", "", NotionColor.GRAY)
+                                        columns = columns + ColumnItem(UUID.randomUUID().toString(), color = NotionColor.GRAY)
                                     }
                                 },
                                 label = { Text("2 Columns") }
@@ -521,8 +524,8 @@ fun BlockEditorDialog(
                                 selected = columns.size == 3,
                                 onClick = {
                                     if (columns.size < 3) {
-                                        val extra = (columns.size until 3).map { i ->
-                                            ColumnItem(UUID.randomUUID().toString(), "Column ${i + 1}", "", NotionColor.GREEN)
+                                        val extra = (columns.size until 3).map {
+                                            ColumnItem(UUID.randomUUID().toString(), color = NotionColor.GREEN)
                                         }
                                         columns = columns + extra
                                     }

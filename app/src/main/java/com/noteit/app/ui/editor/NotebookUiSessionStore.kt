@@ -30,7 +30,8 @@ data class NotebookUiSession(
     val eraseHighlighterOnly: Boolean? = null,
     val shapeType: String? = null,
     val shapeFillEnabled: Boolean? = null,
-    val shapeDashed: Boolean? = null
+    val shapeDashed: Boolean? = null,
+    val stylePen: String? = null
 )
 
 internal object NotebookUiSessionCodec {
@@ -64,6 +65,7 @@ internal object NotebookUiSessionCodec {
 
         return base.copy(
             toolType = resolvedTool,
+            stylePen = ToolType.entries.firstOrNull { it.isInkPen && it.name == saved.stylePen } ?: base.stylePen,
             colorArgb = saved.colorArgb ?: base.colorArgb,
             strokeWidth = saved.strokeWidth?.takeIf { it.isFinite() && it > 0f } ?: base.strokeWidth,
             opacity = saved.opacity?.takeIf { it.isFinite() }?.coerceIn(0.05f, 1f) ?: base.opacity,
@@ -82,6 +84,7 @@ internal object NotebookUiSessionCodec {
     fun withToolConfig(existing: NotebookUiSession, config: CanvasToolConfig): NotebookUiSession {
         return existing.copy(
             toolType = config.toolType.name,
+            stylePen = config.stylePen.name,
             colorArgb = config.colorArgb,
             strokeWidth = config.strokeWidth,
             opacity = config.opacity,

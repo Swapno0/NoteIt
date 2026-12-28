@@ -24,6 +24,7 @@ import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.FormatPaint
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.Redo
@@ -102,6 +103,7 @@ internal fun toolIconFor(tool: ToolType): ImageVector = when (tool) {
     ToolType.PENCIL -> Icons.Default.BorderColor
     ToolType.HIGHLIGHTER -> Icons.Default.AutoFixHigh
     ToolType.ERASER -> Icons.Default.CleaningServices
+    ToolType.CHANGE_STYLE -> Icons.Default.FormatPaint
     ToolType.LASSO -> Icons.Default.Gesture
     ToolType.CAPTURE -> Icons.Default.Crop
     ToolType.SHAPE -> Icons.Default.Category

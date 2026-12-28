@@ -1,6 +1,5 @@
 package com.noteit.app.ui.library
 
-import android.content.Intent
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
@@ -18,11 +17,9 @@ import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
-import com.noteit.app.sync.AuthResult
 import com.noteit.app.sync.SyncUiState
 import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -66,8 +63,6 @@ data class LibraryUiState(
     val breadcrumbs: List<FolderEntity> = emptyList(),
     val databases: List<UserDatabaseEntity> = emptyList(),
     val childDatabases: List<UserDatabaseEntity> = emptyList(),
-    val documents: List<DocumentSummary> = emptyList(),
-    val childDocuments: List<DocumentSummary> = emptyList(),
     val trashedDocuments: List<DocumentSummary> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
@@ -91,7 +86,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     private val _filter = MutableStateFlow(LibraryFilter.HOME)
     private val _selectedFolderId = MutableStateFlow<String?>(null)
     private val _searchQuery = MutableStateFlow("")
-    private val _isGridView = MutableStateFlow(true)
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
     val updateState: StateFlow<UpdateCheckState> = container.appUpdateManager.state
@@ -128,7 +122,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     val uiState: StateFlow<LibraryUiState> = combine(
-        combine(_filter, _selectedFolderId, _searchQuery, sortOptionFlow, _isGridView) { f, fid, q, s, g ->
+        combine(_filter, _selectedFolderId, _searchQuery, sortOptionFlow, library.gridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
         },
         combine(repo.observeFolders(), library.orders, ::orderedFolders).flowOn(Dispatchers.Default),
@@ -152,7 +146,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val syncState = arr[6] as SyncUiState
         @Suppress("UNCHECKED_CAST")
         val rawDocuments = arr[7] as List<DocumentSummary>
-        val allDocuments = rawDocuments.filterNot { it.deleted }
         val allTrashedDocuments = rawDocuments.filter { it.deleted }
 
         val folderMap = allFolders.associateBy { it.id }
@@ -207,19 +200,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                     val folder = database.folderId?.takeIf { it in folderMap }
                     (folder == effectiveFolderId || (effectiveFolderId == null && params.query.isNotBlank())) &&
                         database.name.contains(params.query.trim(), ignoreCase = true)
-                }
-            } else emptyList(),
-            documents = allDocuments,
-            childDocuments = if (params.filter == LibraryFilter.HOME) {
-                val q = params.query.trim()
-                val matching = allDocuments.filter { doc ->
-                    val folder = doc.folderId?.takeIf { it in folderMap }
-                    (folder == effectiveFolderId || (effectiveFolderId == null && q.isNotBlank())) &&
-                        (q.isBlank() || doc.title.contains(q, ignoreCase = true))
-                }
-                when (params.sort) {
-                    SortOption.TITLE -> matching.sortedBy { it.title.lowercase() }
-                    else -> matching.sortedByDescending { it.updatedAt }
                 }
             } else emptyList(),
             trashedDocuments = if (params.filter == LibraryFilter.TRASH) {
@@ -284,7 +264,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun toggleViewMode() {
-        _isGridView.value = !_isGridView.value
+        viewModelScope.launch { library.toggleGridView() }
     }
 
     fun clearStatusMessage() {
@@ -453,27 +433,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun createDocument(folderId: String? = _selectedFolderId.value, onCreated: (String) -> Unit) {
-        viewModelScope.launch {
-            val doc = container.documentStore.createDocument(folderId)
-            onCreated(doc.id)
-        }
-    }
-
-    fun moveDocument(docId: String, folderId: String?) {
-        viewModelScope.launch {
-            container.documentStore.moveDocument(docId, folderId)
-        }
-    }
-
-    fun deleteDocument(docId: String) {
-        viewModelScope.launch {
-            container.tabsManager.closeTab(docId)
-            container.documentStore.deleteDocument(docId)
-            _statusMessage.value = "Moved to Trash"
-        }
-    }
-
     fun restoreDocument(docId: String) {
         viewModelScope.launch {
             container.documentStore.restoreDocument(docId)
@@ -608,56 +567,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun exportDocumentPdfToCache(documentId: String, onReady: (File) -> Unit) {
-        viewModelScope.launch {
-            val doc = runCatching {
-                container.documentStore.scope.async { container.documentStore.load(documentId) }.await()
-            }.getOrNull()
-            val file = doc?.let { container.documentPdfExporter.exportToCacheFile(it) }
-            if (file != null) onReady(file) else _statusMessage.value = "PDF export failed"
-        }
-    }
-
-    fun saveDocumentPdfToUri(documentId: String, uri: Uri) {
-        viewModelScope.launch {
-            _statusMessage.value = "Saving PDF…"
-            val doc = runCatching {
-                container.documentStore.scope.async { container.documentStore.load(documentId) }.await()
-            }.getOrNull()
-            val ok = doc != null && container.documentPdfExporter.exportToUri(doc, uri)
-            _statusMessage.value = if (ok) "Saved as PDF" else "Could not save PDF"
-        }
-    }
-
     fun syncNow() {
-        viewModelScope.launch {
-            syncManager.syncNow(allowPdfWhileEditing = true, manual = true)
-            val ui = syncManager.uiState.value
-            val msg = ui.lastError ?: ui.progressMessage.takeIf { it.isNotBlank() }
-            if (msg != null) _statusMessage.value = msg
-        }
-    }
-
-    fun getGoogleSignInIntent(): Intent = container.driveAuthManager.getSignInIntent()
-
-    fun handleGoogleSignInResult(data: Intent?) {
-        when (val result = container.driveAuthManager.handleSignInResult(data)) {
-            is AuthResult.Success -> {
-                viewModelScope.launch {
-                    prefsRepo.setGoogleAccountEmail(result.email)
-                    if (prefsRepo.current().autoSyncEnabled) {
-                        syncManager.schedulePeriodicSync(true)
-                    }
-                    _statusMessage.value = "Signed in as ${result.email} — restoring from Google Drive…"
-                    syncManager.syncNow(allowPdfWhileEditing = true, manual = true)
-                    val ui = syncManager.uiState.value
-                    val msg = ui.lastError ?: ui.progressMessage.takeIf { it.isNotBlank() }
-                    if (msg != null) _statusMessage.value = msg
-                }
-            }
-            is AuthResult.Error -> {
-                _statusMessage.value = result.message
-            }
-        }
+        syncManager.startManualSync()
     }
 }

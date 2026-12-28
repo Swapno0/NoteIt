@@ -1,5 +1,6 @@
 package com.noteit.app
 
+import com.noteit.app.data.local.PageEntity
 import com.noteit.app.model.PageContent
 import com.noteit.app.ui.editor.EditorPanePolicy
 import com.noteit.app.ui.editor.EditorPaneRole
@@ -12,6 +13,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class EditorPanePolicyTest {
+
+    @Test
+    fun secondaryAppearanceLeavesSavedPaperAndPdfSourcesAlone() {
+        val light = PageEntity("a", "note", 0, paperColorHex = "#FAF6EE")
+        val dark = PageEntity("b", "note", 1, paperColorHex = "#000000")
+        val pdf = PageEntity("c", "note", 2, pdfPageIndex = 0, pdfFileName = "source.pdf")
+        val pages = listOf(light, dark, pdf)
+        assertTrue(pages === EditorPanePolicy.secondaryPages(pages, null))
+        val night = EditorPanePolicy.secondaryPages(pages, true)
+        val day = EditorPanePolicy.secondaryPages(pages, false)
+        assertEquals("#000000", night.first().paperColorHex)
+        assertEquals("#FFFFFF", day[1].paperColorHex)
+        assertTrue(light === day.first() && dark === night[1])
+        assertTrue(pdf === day.last() && pdf === night.last())
+        assertEquals("#FAF6EE", pages.first().paperColorHex)
+    }
+
 
     @Test
     fun optionA_locksFrontBufferStrictlyToPrimary() {

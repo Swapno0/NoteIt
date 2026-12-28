@@ -1,12 +1,24 @@
 package com.noteit.app
 
 import com.noteit.app.documents.DocumentRevisions
+import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.documents.TextBlock
 import com.noteit.app.documents.TextDocument
 import org.junit.Assert.*
 import org.junit.Test
 
 class DocumentRevisionsTest {
+    @Test fun onlyTheCurrentConfirmedRevisionShowsAsSynced() {
+        val local = DocumentSummary("doc", "Draft", "v1", deleted = false)
+        assertFalse(local.isSynced)
+        val uploaded = local.copy(syncedRevision = "v1")
+        assertTrue(uploaded.isSynced)
+        val edited = uploaded.copy(revision = "v2")
+        assertFalse(edited.isSynced)
+        assertFalse(edited.copy(syncedRevision = "v1").isSynced)
+        assertTrue(edited.copy(syncedRevision = "v2").isSynced)
+    }
+
     private fun rev(id: String, parent: String = "root") = "document.note.$id.$parent.json"
     @Test fun sequentialHistoryOnlyLoadsNewestContent() {
         assertEquals(listOf(rev("c", "b")), DocumentRevisions.heads(listOf(rev("a"), rev("b", "a"), rev("c", "b"))))

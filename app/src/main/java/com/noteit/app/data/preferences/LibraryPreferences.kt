@@ -24,6 +24,8 @@ class LibraryPreferences(context: Context) {
     private val hidden = stringSetPreferencesKey("hidden")
     private val orderKey = stringPreferencesKey("folder_orders")
     private val sortOptionKey = stringPreferencesKey("sort_option")
+    private val gridViewKey = booleanPreferencesKey("grid_view")
+    private val documentsGridViewKey = booleanPreferencesKey("documents_grid_view")
     private val json = PageContentSerializer.json
 
     val sidebar = store.data.map {
@@ -47,6 +49,17 @@ class LibraryPreferences(context: Context) {
 
     suspend fun setSortOptionName(name: String) {
         store.edit { it[sortOptionKey] = name }
+    }
+
+    val gridView = store.data.map { it[gridViewKey] ?: true }.distinctUntilChanged()
+    val documentsGridView = store.data.map { it[documentsGridViewKey] ?: true }.distinctUntilChanged()
+
+    suspend fun toggleGridView() {
+        store.edit { it[gridViewKey] = !(it[gridViewKey] ?: true) }
+    }
+
+    suspend fun toggleDocumentsGridView() {
+        store.edit { it[documentsGridViewKey] = !(it[documentsGridViewKey] ?: true) }
     }
 
     suspend fun reorder(parentId: String?, ids: List<String>) {

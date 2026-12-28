@@ -1055,7 +1055,7 @@ object StrokeCanvasRenderer {
 
                 drawWrappedText(
                     canvas = canvas,
-                    text = block.title.ifBlank { "Toggle Section" },
+                    text = block.title,
                     x = block.x + 48f,
                     y = block.y + 18f,
                     maxWidth = (block.width - 70f).coerceAtLeast(60f),

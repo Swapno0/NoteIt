@@ -106,7 +106,6 @@ class AppContainer(context: Context) {
             prefsRepo = preferencesRepository,
             authManager = driveAuthManager,
             apiClient = driveApiClient,
-            pdfExportManager = pdfExportManager,
             pdfPageCache = pdfPageCache,
             documentStore = documentStore
         ).also { manager ->

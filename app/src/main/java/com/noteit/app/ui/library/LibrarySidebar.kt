@@ -1,6 +1,7 @@
 package com.noteit.app.ui.library
 
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -11,7 +12,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.MenuOpen
+import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -20,13 +21,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.noteit.app.R
+import com.noteit.app.model.ThemeMode
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.UserDatabaseEntity
@@ -79,24 +79,57 @@ internal fun CustomizeSidebarDialog(hidden: Set<String>, onDismiss: () -> Unit, 
 }
 
 @Composable
+internal fun libraryPanelColor(mode: ThemeMode) = when (mode) {
+    ThemeMode.DARK -> Color(0xFF252527)
+    ThemeMode.LIGHT -> MaterialTheme.colorScheme.surface
+    else -> MaterialTheme.colorScheme.surfaceVariant
+}
+
+private fun LibraryFilter.iconAndCount(state: LibraryUiState) = when (this) {
+    LibraryFilter.HOME -> Icons.Outlined.Home to state.homeCount
+    LibraryFilter.ALL_NOTES -> Icons.Outlined.Description to state.allCount
+    LibraryFilter.FAVORITES -> Icons.Default.StarOutline to state.favCount
+    LibraryFilter.RECENT -> Icons.Outlined.Schedule to null
+    LibraryFilter.PDFS -> Icons.Outlined.PictureAsPdf to state.pdfCount
+    LibraryFilter.TRASH -> Icons.Outlined.Delete to state.trashCount.takeIf { it > 0 }
+}
+
+@Composable
+private fun RailButton(label: String, icon: ImageVector, selected: Boolean = false, onClick: () -> Unit) {
+    Box(
+        modifier = Modifier.size(52.dp).clip(MaterialTheme.shapes.medium).clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Box(
+            modifier = Modifier.size(42.dp).background(
+                if (selected) MaterialTheme.colorScheme.primary.copy(alpha = .16f) else Color.Transparent,
+                MaterialTheme.shapes.small
+            ),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(icon, label, Modifier.size(22.dp),
+                tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+        }
+    }
+}
+
+@Composable
 internal fun LibrarySidebar(
     state: LibraryUiState,
     activeDestination: WorkspaceDestination,
     hidden: Set<String>,
-    onCollapse: () -> Unit,
-    onCustomize: () -> Unit,
+    collapsed: Boolean,
+    onToggleSidebar: () -> Unit,
     onManage: () -> Unit,
     onSelectFilter: (LibraryFilter) -> Unit,
     onSelectCalendar: () -> Unit,
     onSelectDatabase: (String) -> Unit,
-    onNewDatabase: () -> Unit,
     onEditDatabase: (UserDatabaseEntity) -> Unit,
     onMoveDatabase: (UserDatabaseEntity) -> Unit,
     onToggleDatabaseCalendar: (UserDatabaseEntity) -> Unit,
     onDeleteDatabase: (UserDatabaseEntity) -> Unit,
     onSelectFolder: (String?) -> Unit,
     onOpenNotebook: (String) -> Unit,
-    onNewFolder: () -> Unit,
     onNewSubfolder: (String) -> Unit,
     onRenameFolder: (FolderEntity) -> Unit,
     onDeleteFolder: (FolderEntity) -> Unit,
@@ -115,6 +148,83 @@ internal fun LibrarySidebar(
     val showFolders = FOLDERS !in hidden
     val showNotes = showFolders && NOTEBOOKS !in hidden
     val showDatabases = DATABASES !in hidden
+    val isNotes = activeDestination == WorkspaceDestination.Notes
+    if (collapsed) {
+        Column(
+            Modifier.fillMaxSize().padding(top = 10.dp, bottom = 6.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            RailButton("Expand sidebar", Icons.Default.Menu, onClick = onToggleSidebar)
+            Spacer(Modifier.height(10.dp))
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                LibraryFilter.entries.forEach { filter ->
+                    if (filter == LibraryFilter.HOME || filter.name !in hidden) {
+                        RailButton(filter.label, filter.iconAndCount(state).first,
+                            isNotes && state.filter == filter && state.selectedFolderId == null) {
+                            onSelectFilter(filter)
+                        }
+                    }
+                }
+                RailButton("Documents", Icons.Outlined.Article, onClick = onOpenDocuments)
+                if (CALENDAR !in hidden) {
+                    RailButton("Calendar", Icons.Outlined.CalendarMonth,
+                        activeDestination == WorkspaceDestination.Calendar, onSelectCalendar)
+                }
+                if (showDatabases || showFolders) {
+                    HorizontalDivider(Modifier.width(52.dp).padding(horizontal = 6.dp, vertical = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .14f))
+                }
+                if (showDatabases) {
+                    var open by remember { mutableStateOf(false) }
+                    Box {
+                        RailButton("Databases", Icons.Outlined.Storage,
+                            activeDestination is WorkspaceDestination.Database) { open = true }
+                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                            if (state.databases.isEmpty()) SidebarHint("No databases yet")
+                            state.databases.forEach { db ->
+                                DropdownMenuItem(text = { Text(db.name) }, onClick = {
+                                    open = false
+                                    onSelectDatabase(db.id)
+                                })
+                            }
+                        }
+                    }
+                }
+                if (showFolders) {
+                    var open by remember { mutableStateOf(false) }
+                    Box {
+                        RailButton("Folders", if (isNotes && state.selectedFolderId != null) Icons.Default.Folder else Icons.Outlined.Folder,
+                            isNotes && state.selectedFolderId != null) { open = true }
+                        DropdownMenu(expanded = open, onDismissRequest = { open = false }) {
+                            DropdownMenuItem(text = { Text("Manage folders") }, onClick = {
+                                open = false
+                                onManage()
+                            })
+                            val rows = remember(state.folders) {
+                                folderRows(state.folders.groupBy { it.parentFolderId })
+                            }
+                            rows.forEach { (folder, depth) ->
+                                DropdownMenuItem(
+                                    leadingIcon = {
+                                        LibraryFolderIcon(parseHexColor(folder.colorHex), Modifier.size(22.dp))
+                                    },
+                                    text = { Text(folder.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                    modifier = Modifier.padding(start = (depth.coerceAtMost(5) * 12).dp),
+                                    onClick = {
+                                        open = false
+                                        onSelectFolder(folder.id)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (SYNC !in hidden) RailButton("Google Drive", Icons.Outlined.Cloud, onClick = onOpenSettings)
+            RailButton("Settings", Icons.Outlined.Settings, onClick = onOpenSettings)
+        }
+        return
+    }
     val foldersByParent = remember(state.folders, showFolders) {
         if (showFolders) state.folders.groupBy { it.parentFolderId } else emptyMap()
     }
@@ -128,49 +238,103 @@ internal fun LibrarySidebar(
             .groupBy { it.folderId }
             .mapValues { (_, list) -> list.sortedBy { it.title.lowercase() } }
     }
-    val isNotes = activeDestination == WorkspaceDestination.Notes
-    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 8.dp)) {
-        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier.padding(start = 6.dp).size(32.dp).clip(MaterialTheme.shapes.small)
-                    .background(Color(0xFF10213E)),
-                contentAlignment = Alignment.Center
-            ) {
-                Image(painterResource(R.drawable.ic_launcher_foreground), null, Modifier.requiredSize(48.dp))
+    Column(Modifier.fillMaxSize().padding(horizontal = 12.dp, vertical = 6.dp)) {
+        Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onToggleSidebar) { Icon(Icons.Default.Menu, "Toggle sidebar", Modifier.size(22.dp)) }
+            Spacer(Modifier.weight(1f))
+            IconButton(onClick = onOpenSettings) {
+                Icon(Icons.Outlined.Settings, "Settings", Modifier.size(22.dp),
+                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = .65f))
             }
-            Text("NoteIt", Modifier.weight(1f).padding(start = 10.dp),
-                style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            IconButton(onClick = onCustomize) { Icon(Icons.Default.Tune, "Customize sidebar") }
-            IconButton(onClick = onCollapse) { Icon(Icons.AutoMirrored.Filled.MenuOpen, "Collapse sidebar") }
         }
         LazyColumn(
             Modifier.weight(1f),
-            contentPadding = PaddingValues(vertical = 6.dp),
+            contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             LibraryFilter.entries.forEach { filter ->
                 if (filter != LibraryFilter.HOME && filter.name in hidden) return@forEach
                 item(key = filter.name) {
-                    val (icon, count) = when (filter) {
-                        LibraryFilter.HOME -> Icons.Default.Home to state.homeCount
-                        LibraryFilter.ALL_NOTES -> Icons.Default.Description to state.allCount
-                        LibraryFilter.FAVORITES -> Icons.Default.Star to state.favCount
-                        LibraryFilter.RECENT -> Icons.Default.Schedule to null
-                        LibraryFilter.PDFS -> Icons.Default.PictureAsPdf to state.pdfCount
-                        LibraryFilter.TRASH -> Icons.Default.Delete to state.trashCount.takeIf { it > 0 }
-                    }
+                    val (icon, count) = filter.iconAndCount(state)
                     SidebarFilterItem(filter.label, icon, count,
                         isNotes && state.filter == filter && state.selectedFolderId == null) { onSelectFilter(filter) }
                 }
             }
-            item(key = "documents") { SidebarFilterItem("Documents", Icons.Default.Article, null, false, onOpenDocuments) }
+            item(key = "documents") { SidebarFilterItem("Documents", Icons.Outlined.Article, null, false, onOpenDocuments) }
             if (CALENDAR !in hidden) item(key = CALENDAR) {
-                SidebarFilterItem("Calendar", Icons.Default.CalendarMonth, java.time.LocalDate.now().dayOfMonth,
+                SidebarFilterItem("Calendar", Icons.Outlined.CalendarMonth, java.time.LocalDate.now().dayOfMonth,
                     activeDestination == WorkspaceDestination.Calendar, onSelectCalendar)
             }
+            if (showFolders) {
+                item(key = FOLDERS) {
+                    HorizontalDivider(Modifier.padding(vertical = 8.dp),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = .14f))
+                    SidebarFilterItem("Folders", Icons.Outlined.FolderCopy, foldersByParent[null].orEmpty().size,
+                        false, onManage)
+                }
+                if (state.folders.isEmpty()) item { SidebarHint("No folders yet") }
+
+                fun LazyListScope.branch(folder: FolderEntity, depth: Int) {
+                    item(key = "folder-${folder.id}") {
+                        SidebarFolderTreeNode(
+                            folder, depth, state.selectedFolderId, expandedFolderIds,
+                            foldersByParent, notebooksByFolder, databasesByFolder,
+                            onToggleExpand = { id ->
+                                expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
+                            },
+                            onSelectFolder, onNewSubfolder, onRenameFolder, onDeleteFolder
+                        )
+                    }
+                    if (folder.id !in expandedFolderIds) return
+                    val indentDp = (depth.coerceAtMost(5) * 14).dp
+                    val childDatabases = databasesByFolder[folder.id].orEmpty()
+                    val childNotebooks = notebooksByFolder[folder.id].orEmpty()
+                    val children = foldersByParent[folder.id].orEmpty()
+                    if (children.isEmpty() && childDatabases.isEmpty() && childNotebooks.isEmpty()) {
+                        item { SidebarHint("No visible items") }
+                    }
+                    children.forEach { branch(it, depth + 1) }
+                    items(childDatabases, key = { "nested-db-${it.id}" }) { db ->
+                        Text(
+                            "${db.icon}  ${db.name}",
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.fillMaxWidth().clickable { onSelectDatabase(db.id) }
+                                .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
+                        )
+                    }
+                    items(childNotebooks, key = { "note-${it.id}" }) { nb ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(MaterialTheme.shapes.small)
+                                .clickable { onOpenNotebook(nb.id) }
+                                .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (nb.pdfFileName != null) Icons.Default.PictureAsPdf else Icons.Outlined.Description,
+                                contentDescription = null,
+                                tint = if (nb.pdfFileName != null) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                nb.title,
+                                style = MaterialTheme.typography.bodySmall,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+                foldersByParent[null].orEmpty().forEach { branch(it, 0) }
+            }
             if (showDatabases) {
-                item(key = DATABASES) { SidebarHeading("Databases", "Add database", onNewDatabase) }
-                if (state.databases.isEmpty()) item { SidebarHint("Tap + to add a database") }
+                item(key = DATABASES) { SidebarHeading("Databases") }
+                if (state.databases.isEmpty()) item { SidebarHint("No databases yet") }
                 items(state.databases, key = { "db-${it.id}" }) { db ->
                     val selected = (activeDestination as? WorkspaceDestination.Database)?.databaseId == db.id
                     var menuOpen by remember { mutableStateOf(false) }
@@ -219,71 +383,6 @@ internal fun LibrarySidebar(
                     }
                 }
             }
-            if (showFolders) {
-                item(key = FOLDERS) {
-                    SidebarHeading("Folders", "Add folder", onNewFolder)
-                    SidebarFilterItem("Manage folders", Icons.Default.FolderOpen, null, false, onManage)
-                }
-                if (state.folders.isEmpty()) item { SidebarHint("No folders yet") }
-
-                fun LazyListScope.branch(folder: FolderEntity, depth: Int) {
-                    item(key = "folder-${folder.id}") {
-                        SidebarFolderTreeNode(
-                            folder, depth, state.selectedFolderId, expandedFolderIds,
-                            foldersByParent, notebooksByFolder, databasesByFolder,
-                            onToggleExpand = { id ->
-                                expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
-                            },
-                            onSelectFolder, onNewSubfolder, onRenameFolder, onDeleteFolder
-                        )
-                    }
-                    if (folder.id !in expandedFolderIds) return
-                    val indentDp = (depth.coerceAtMost(5) * 14).dp
-                    val childDatabases = databasesByFolder[folder.id].orEmpty()
-                    val childNotebooks = notebooksByFolder[folder.id].orEmpty()
-                    val children = foldersByParent[folder.id].orEmpty()
-                    if (children.isEmpty() && childDatabases.isEmpty() && childNotebooks.isEmpty()) {
-                        item { SidebarHint("No visible items") }
-                    }
-                    children.forEach { branch(it, depth + 1) }
-                    items(childDatabases, key = { "nested-db-${it.id}" }) { db ->
-                        Text(
-                            "${db.icon}  ${db.name}",
-                            style = MaterialTheme.typography.bodySmall,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().clickable { onSelectDatabase(db.id) }
-                                .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
-                        )
-                    }
-                    items(childNotebooks, key = { "note-${it.id}" }) { nb ->
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(MaterialTheme.shapes.small)
-                                .clickable { onOpenNotebook(nb.id) }
-                                .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (nb.pdfFileName != null) Icons.Default.PictureAsPdf else Icons.Default.Description,
-                                contentDescription = null,
-                                tint = if (nb.pdfFileName != null) WarningAmber else MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                nb.title,
-                                style = MaterialTheme.typography.bodySmall,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-                foldersByParent[null].orEmpty().forEach { branch(it, 0) }
-            }
         }
         if (SYNC !in hidden) {
             Spacer(Modifier.height(8.dp))
@@ -293,12 +392,11 @@ internal fun LibrarySidebar(
 }
 
 @Composable
-private fun SidebarHeading(title: String, addLabel: String, onAdd: () -> Unit) {
+private fun SidebarHeading(title: String) {
     HorizontalDivider(Modifier.padding(top = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
-    Row(Modifier.fillMaxWidth().padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+    Row(Modifier.fillMaxWidth().padding(start = 10.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
-        IconButton(onClick = onAdd) { Icon(Icons.Default.Add, addLabel, Modifier.size(20.dp)) }
     }
 }
 
@@ -353,7 +451,7 @@ private fun SyncCard(state: LibraryUiState, onOpenSettings: () -> Unit, onSyncNo
                     !connected -> "Sync folders & notes directly to Drive"
                     state.syncState.isSyncing -> state.syncState.progressMessage.ifBlank { "Syncing…" }
                     syncError != null -> syncError
-                    else -> "My Drive / NoteIt • ${formatRelativeTime(state.preferences.lastSyncTimestampMs)}"
+                    else -> "Last sync • ${formatRelativeTime(state.preferences.lastSyncTimestampMs)}"
                 },
                 style = MaterialTheme.typography.labelSmall,
                 color = if (connected && !state.syncState.isSyncing && syncError != null) {
@@ -380,6 +478,7 @@ private fun SyncCard(state: LibraryUiState, onOpenSettings: () -> Unit, onSyncNo
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SidebarFolderTreeNode(
     folder: FolderEntity,
@@ -409,10 +508,16 @@ private fun SidebarFolderTreeNode(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
+            .padding(start = 14.dp)
             .clip(MaterialTheme.shapes.small)
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
-            .clickable { onSelectFolder(folder.id) }
-            .padding(start = indentDp + 2.dp, end = 4.dp, top = 4.dp, bottom = 4.dp)
+            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = .16f) else Color.Transparent)
+            .combinedClickable(
+                onClick = { onSelectFolder(folder.id) },
+                onLongClickLabel = "Folder options",
+                onLongClick = { menuOpen = true }
+            )
+            .heightIn(min = 44.dp)
+            .padding(start = indentDp + 4.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
     ) {
         IconButton(
             onClick = { onToggleExpand(folder.id) },
@@ -425,28 +530,26 @@ private fun SidebarFolderTreeNode(
                 modifier = Modifier.size(16.dp)
             )
         }
-        LibraryFolderIcon(tint, Modifier.size(22.dp))
-        Spacer(Modifier.width(7.dp))
+        LibraryFolderIcon(tint, Modifier.size(21.dp), filled = selected)
+        Spacer(Modifier.width(14.dp))
         Text(
             folder.name,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1,
+            fontSize = 16.sp,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f)
         )
         if (hasChildren) {
             Text(
-                "${childFolders.size + childNotebooks.size}",
+                "${childFolders.size + childNotebooks.size + childDatabases.size}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(end = 2.dp)
             )
         }
         Box {
-            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
-                Icon(Icons.Default.MoreVert, contentDescription = "Folder options", modifier = Modifier.size(15.dp))
-            }
             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                 DropdownMenuItem(
                     text = { Text("New Subfolder") },
@@ -479,22 +582,24 @@ private fun SidebarFilterItem(
         modifier = Modifier
             .fillMaxWidth()
             .clip(MaterialTheme.shapes.small)
-            .background(if (selected) MaterialTheme.colorScheme.primaryContainer else Color.Transparent)
+            .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = .16f) else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 9.dp)
+            .heightIn(min = 50.dp)
+            .padding(horizontal = 14.dp, vertical = 8.dp)
     ) {
         Icon(
             icon,
             contentDescription = null,
-            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(19.dp)
+            tint = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.size(21.dp)
         )
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(18.dp))
         Text(
             label,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+            fontSize = 16.sp,
+            color = MaterialTheme.colorScheme.onSurface,
             modifier = Modifier.weight(1f)
         )
         if (count != null) {

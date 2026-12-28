@@ -21,7 +21,8 @@ enum class ToolType(val displayName: String) {
     BLOCK("Blocks"),
     IMAGE("Image"),
     LASER("Laser"),
-    HAND("Pan / Zoom");
+    HAND("Pan / Zoom"),
+    CHANGE_STYLE("Change Style");
 
     val isInkPen: Boolean
         get() = this == FOUNTAIN || this == FOUNTAIN_SOFT || this == BALLPOINT || this == BRUSH || this == PENCIL
@@ -49,7 +50,8 @@ enum class ToolbarItem(val displayName: String, val toolType: ToolType? = null) 
     BLOCK("Blocks", ToolType.BLOCK),
     IMAGE("Image", ToolType.IMAGE),
     LASER("Laser", ToolType.LASER),
-    HAND("Pan / Zoom", ToolType.HAND);
+    HAND("Pan / Zoom", ToolType.HAND),
+    CHANGE_STYLE("Change Style", ToolType.CHANGE_STYLE);
 
     companion object {
         fun fromTool(tool: ToolType): ToolbarItem = entries.first { it.toolType == tool }
@@ -225,6 +227,7 @@ data class ToolbarConfig(
             ToolType.PENCIL,
             ToolType.HIGHLIGHTER,
             ToolType.ERASER,
+            ToolType.CHANGE_STYLE,
             ToolType.LASSO,
             ToolType.CAPTURE,
             ToolType.SHAPE,
@@ -248,6 +251,7 @@ data class ToolbarConfig(
             ToolbarItem.BALLPOINT,
             ToolbarItem.HIGHLIGHTER,
             ToolbarItem.ERASER,
+            ToolbarItem.CHANGE_STYLE,
             ToolbarItem.LASSO,
             ToolbarItem.CAPTURE,
             ToolbarItem.SHAPE,

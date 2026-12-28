@@ -27,6 +27,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.verticalScroll
@@ -37,7 +38,6 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Close
@@ -91,6 +91,7 @@ import com.noteit.app.ui.components.ConfirmDeleteDialog
 import java.time.LocalDate
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.noteit.app.ui.components.dismissKeyboardOnOutsideTouch
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
@@ -161,8 +162,7 @@ fun EditorScreen(
     viewModel: EditorViewModel,
     onBack: () -> Unit,
     onSwitchTab: (String, com.noteit.app.model.EditorTabKind) -> Unit = { _, _ -> },
-    onCloseTab: (String) -> Unit = {},
-    onCreateNewDocument: () -> Unit = {}
+    onCloseTab: (String) -> Unit = {}
 ) {
     val state by key(viewModel) { viewModel.state.collectAsState() }
     val primaryBudget by key(viewModel) { viewModel.prefetchBudget.collectAsState() }
@@ -277,6 +277,7 @@ fun EditorScreen(
     }
     var showCustomizeToolbar by remember { mutableStateOf(false) }
     var showSecondaryPicker by remember { mutableStateOf(false) }
+    var renameTitle by remember(viewModel) { mutableStateOf<String?>(null) }
     var showSecondaryTitlePicker by remember { mutableStateOf(false) }
     var showOpenTabPicker by remember { mutableStateOf(false) }
     var showInsertBlockDialog by remember(viewModel) { mutableStateOf(false) }
@@ -458,114 +459,126 @@ fun EditorScreen(
                     color = MaterialTheme.colorScheme.surface,
                     shadowElevation = 2.dp
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                    ) {
-                        IconButton(onClick = {
-                            viewModel.flushSaveImmediately()
-                            onBack()
-                        }) {
-                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                        }
-
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                state.notebook?.title ?: "Note",
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-
-                        // Page overview trigger pill
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = MaterialTheme.colorScheme.surfaceVariant,
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        // Reserve a tappable title even when every PDF and split action is visible.
+                        val actionWidth = (maxWidth - 176.dp).coerceAtLeast(64.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier
-                                .clickable { showPageOverview = true }
-                                .padding(horizontal = 2.dp)
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                            ) {
-                                Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(5.dp))
-                                LivePageIndicatorText(
-                                    pageIndexFlow = viewModel.scrollDisplayPageIndex,
-                                    pageCount = state.pages.size
-                                )
+                            IconButton(onClick = {
+                                viewModel.flushSaveImmediately()
+                                onBack()
+                            }) {
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                             }
-                        }
 
-                        PdfOutlineButton(pdfText)
-                        PdfSearchButton(pdfText)
-                        if (pdfText.hasPdfPages) {
-                            IconButton(onClick = {
-                                uiScope.launch {
-                                    container.preferencesRepository.setPdfDarkMode(!preferences.pdfDarkMode)
-                                }
-                            }) {
-                                Icon(
-                                    imageVector = if (preferences.pdfDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
-                                    contentDescription = if (preferences.pdfDarkMode) "Switch PDF to light mode" else "Switch PDF to dark mode",
-                                    tint = if (preferences.pdfDarkMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            Box(
+                                modifier = Modifier.weight(1f)
+                                    .clickable(enabled = state.notebook != null, onClickLabel = "Rename notebook") {
+                                        renameTitle = state.notebook?.title
+                                    }.padding(vertical = 12.dp),
+                                contentAlignment = Alignment.CenterStart
+                            ) {
+                                Text(
+                                    state.notebook?.title ?: "Note",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
-                        }
-                        if (state.hasClipboard) {
-                            IconButton(onClick = viewModel::pasteClipboard) {
-                                Icon(
-                                    Icons.Default.ContentPaste,
-                                    contentDescription = "Paste copied selection onto this page",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
-                        IconButton(onClick = { showSecondaryPicker = true }) {
-                            Icon(
-                                Icons.Default.VerticalSplit,
-                                contentDescription = "Split / Popup Note",
-                                tint = if (state.secondaryNotebookId != null) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        if (state.secondaryNotebookId != null) {
-                            IconButton(onClick = {
-                                viewModel.sendPageReferenceToSecondary(
-                                    onDeliverToSecondary = secondaryVm?.let { sec ->
-                                        { block -> sec.appendExternalBlock(block) }
+
+                            Row(
+                                modifier = Modifier.widthIn(max = actionWidth).horizontalScroll(rememberScrollState()),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                // Page overview trigger pill
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceVariant,
+                                    modifier = Modifier
+                                        .clickable { showPageOverview = true }
+                                        .padding(horizontal = 2.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Default.GridView, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        LivePageIndicatorText(
+                                            pageIndexFlow = viewModel.scrollDisplayPageIndex,
+                                            pageCount = state.pages.size
+                                        )
                                     }
-                                )
-                            }) {
-                                Icon(
-                                    Icons.Default.Link,
-                                    contentDescription = "Send Flexcil Page Link to Second Pane",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                                }
+
+                                PdfOutlineButton(pdfText)
+                                PdfSearchButton(pdfText)
+                                if (pdfText.hasPdfPages) {
+                                    IconButton(onClick = {
+                                        uiScope.launch {
+                                            container.preferencesRepository.setPdfDarkMode(!preferences.pdfDarkMode)
+                                        }
+                                    }) {
+                                        Icon(
+                                            imageVector = if (preferences.pdfDarkMode) Icons.Default.LightMode else Icons.Default.DarkMode,
+                                            contentDescription = if (preferences.pdfDarkMode) "Switch PDF to light mode" else "Switch PDF to dark mode",
+                                            tint = if (preferences.pdfDarkMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                                        )
+                                    }
+                                }
+                                if (state.hasClipboard) {
+                                    IconButton(onClick = viewModel::pasteClipboard) {
+                                        Icon(
+                                            Icons.Default.ContentPaste,
+                                            contentDescription = "Paste copied selection onto this page",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { showSecondaryPicker = true }) {
+                                    Icon(
+                                        Icons.Default.VerticalSplit,
+                                        contentDescription = "Split / Popup Note",
+                                        tint = if (state.secondaryNotebookId != null) MaterialTheme.colorScheme.primary
+                                        else MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                if (state.secondaryNotebookId != null) {
+                                    IconButton(onClick = {
+                                        viewModel.sendPageReferenceToSecondary(
+                                            onDeliverToSecondary = secondaryVm?.let { sec ->
+                                                { block -> sec.appendExternalBlock(block) }
+                                            }
+                                        )
+                                    }) {
+                                        Icon(
+                                            Icons.Default.Link,
+                                            contentDescription = "Send Flexcil Page Link to Second Pane",
+                                            tint = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
+                                IconButton(onClick = { viewModel.exportPdf { sharePdf(it) } }) {
+                                    Icon(Icons.Default.Share, contentDescription = "Export PDF")
+                                }
+                                IconButton(onClick = {
+                                    val title = state.notebook?.title ?: "note"
+                                    savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(title))
+                                }) {
+                                    Icon(Icons.Default.Download, contentDescription = "Save as PDF")
+                                }
+                                IconButton(onClick = { viewModel.toggleFullscreen() }) {
+                                    Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen")
+                                }
+                                IconButton(onClick = { showMoreSheet = true }) {
+                                    Icon(Icons.Default.MoreVert, contentDescription = "Page & Toolbar Options")
+                                }
                             }
-                        }
-                        IconButton(onClick = { viewModel.exportPdf { sharePdf(it) } }) {
-                            Icon(Icons.Default.Share, contentDescription = "Export PDF")
-                        }
-                        IconButton(onClick = {
-                            val title = state.notebook?.title ?: "note"
-                            savePdfLauncher.launch(PdfExportManager.suggestedPdfFileName(title))
-                        }) {
-                            Icon(Icons.Default.Download, contentDescription = "Save as PDF")
-                        }
-                        IconButton(onClick = { viewModel.syncNow() }) {
-                            Icon(Icons.Default.CloudSync, contentDescription = "Sync to Google Drive")
-                        }
-                        IconButton(onClick = { viewModel.toggleFullscreen() }) {
-                            Icon(Icons.Default.Fullscreen, contentDescription = "Fullscreen")
-                        }
-                        IconButton(onClick = { showMoreSheet = true }) {
-                            Icon(Icons.Default.MoreVert, contentDescription = "Page & Toolbar Options")
                         }
                     }
                 }
@@ -890,6 +903,7 @@ fun EditorScreen(
                                     onSelectTool = ::selectEditorTool,
                                     onOpenPalette = openPalette,
                                     onSetColor = viewModel::setInkColor,
+                                    onSetStylePen = viewModel::setStylePen,
                                     onSetWidth = viewModel::setToolWidth,
                                     onSetOpacity = viewModel::setOpacity,
                                     onSetPressure = viewModel::setPressureSensitivity,
@@ -1213,7 +1227,7 @@ fun EditorScreen(
                     Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = splitOrder) {
                         key(viewModel) { primaryContent(Modifier.weight(effectiveSplitRatio).fillMaxHeight()) }
                         SplitDividerLine(isDragging = isDraggingSplitDivider)
-                        key(secondaryVm) {
+                        SecondaryPaneHost(secondaryVm, preferences) {
                             UnifiedSecondaryPane(
                                 container = container,
                                 viewModel = secondaryVm,
@@ -1280,7 +1294,7 @@ fun EditorScreen(
                 } else {
                         key(viewModel) { primaryContent(Modifier.fillMaxSize()) }
                         if (secondaryVm != null) {
-                            key(secondaryVm) {
+                            SecondaryPaneHost(secondaryVm, preferences) {
                                 UnifiedSecondaryPane(
                                     container = container,
                                     viewModel = secondaryVm,
@@ -1558,7 +1572,6 @@ fun EditorScreen(
     if (showOpenTabPicker) {
         OpenTabPickerDialog(
             notebooks = allNotebooks,
-            documents = activeDocuments,
             openTabIds = tabsState.tabs.mapTo(HashSet()) { it.notebookId },
             onDismiss = { showOpenTabPicker = false },
             onCreateNewNote = {
@@ -1566,22 +1579,12 @@ fun EditorScreen(
                 viewModel.flushSaveImmediately()
                 viewModel.createNotebookInNewTab { newId -> onSwitchTab(newId, com.noteit.app.model.EditorTabKind.NOTEBOOK) }
             },
-            onCreateNewDocument = {
-                showOpenTabPicker = false
-                viewModel.flushSaveImmediately()
-                onCreateNewDocument()
-            },
             onSelectNotebook = { id ->
                 showOpenTabPicker = false
                 if (id != state.notebook?.id) {
                     viewModel.flushSaveImmediately()
                     onSwitchTab(id, com.noteit.app.model.EditorTabKind.NOTEBOOK)
                 }
-            },
-            onSelectDocument = { id ->
-                showOpenTabPicker = false
-                viewModel.flushSaveImmediately()
-                onSwitchTab(id, com.noteit.app.model.EditorTabKind.DOCUMENT)
             }
         )
     }
@@ -1599,6 +1602,27 @@ fun EditorScreen(
                 showSecondaryPicker = false
                 viewModel.openSecondaryNote(id, splitMode = split)
             }
+        )
+    }
+
+    renameTitle?.let { title ->
+        AlertDialog(
+            modifier = Modifier.dismissKeyboardOnOutsideTouch(),
+            onDismissRequest = { renameTitle = null },
+            title = { Text("Rename notebook") },
+            text = {
+                OutlinedTextField(
+                    value = title, onValueChange = { renameTitle = it },
+                    label = { Text("Notebook title") }, singleLine = true
+                )
+            },
+            confirmButton = {
+                TextButton(enabled = title.isNotBlank(), onClick = {
+                    viewModel.renameNotebook(title)
+                    renameTitle = null
+                }) { Text("Rename") }
+            },
+            dismissButton = { TextButton(onClick = { renameTitle = null }) { Text("Cancel") } }
         )
     }
 
@@ -2069,6 +2093,7 @@ internal fun TextBoxEditorDialog(
 
     AlertDialog(
         onDismissRequest = onDismiss,
+        modifier = Modifier.dismissKeyboardOnOutsideTouch(),
         title = { Text(if (existing == null) "Add Text Box" else "Edit Text Box") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {

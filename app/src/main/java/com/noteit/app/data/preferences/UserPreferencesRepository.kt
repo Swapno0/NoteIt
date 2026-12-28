@@ -40,7 +40,6 @@ data class UserPreferences(
     val googleAccountEmail: String? = null,
     val driveRootFolderId: String? = null,
     val autoSyncEnabled: Boolean = true,
-    val exportPdfOnSync: Boolean = true,
     val lastSyncTimestampMs: Long = 0L,
     val lastSyncMessage: String = "Not synced yet",
     val penPresetsUpdatedAtMs: Long = 0L,
@@ -53,6 +52,7 @@ data class UserPreferences(
     val legacyDriveMigrationDone: Boolean = false,
     val splitSidesSwapped: Boolean = false,
     val showTileGridOverlay: Boolean = false,
+    val secondaryDarkMode: Boolean? = null,
     val pdfDarkMode: Boolean = false
 )
 
@@ -76,7 +76,6 @@ class UserPreferencesRepository(private val context: Context) {
         val GOOGLE_EMAIL = stringPreferencesKey("google_email")
         val DRIVE_ROOT_ID = stringPreferencesKey("drive_root_id")
         val AUTO_SYNC = booleanPreferencesKey("auto_sync")
-        val EXPORT_PDF_ON_SYNC = booleanPreferencesKey("export_pdf_on_sync")
         val LAST_SYNC_TS = longPreferencesKey("last_sync_ts")
         val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
         val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
@@ -88,6 +87,7 @@ class UserPreferencesRepository(private val context: Context) {
         val PEN_PRESETS_LAST_SYNCED_AT = longPreferencesKey("pen_presets_last_synced_at")
         val LEGACY_DRIVE_MIGRATION_DONE = booleanPreferencesKey("legacy_drive_migration_done")
         val SHOW_TILE_GRID_OVERLAY = booleanPreferencesKey("show_tile_grid_overlay")
+        val SECONDARY_DARK_MODE = booleanPreferencesKey("secondary_dark_mode")
         val PDF_DARK_MODE = booleanPreferencesKey("pdf_dark_mode")
     }
 
@@ -117,7 +117,6 @@ class UserPreferencesRepository(private val context: Context) {
             googleAccountEmail = p[Keys.GOOGLE_EMAIL]?.takeIf { it.isNotBlank() },
             driveRootFolderId = p[Keys.DRIVE_ROOT_ID]?.takeIf { it.isNotBlank() },
             autoSyncEnabled = p[Keys.AUTO_SYNC] ?: true,
-            exportPdfOnSync = p[Keys.EXPORT_PDF_ON_SYNC] ?: true,
             lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
             lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet",
             penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
@@ -129,6 +128,7 @@ class UserPreferencesRepository(private val context: Context) {
             penPresetsLastSyncedAtMs = p[Keys.PEN_PRESETS_LAST_SYNCED_AT] ?: 0L,
             legacyDriveMigrationDone = p[Keys.LEGACY_DRIVE_MIGRATION_DONE] ?: false,
             showTileGridOverlay = p[Keys.SHOW_TILE_GRID_OVERLAY] ?: false,
+            secondaryDarkMode = p[Keys.SECONDARY_DARK_MODE],
             pdfDarkMode = p[Keys.PDF_DARK_MODE] ?: false
         )
     }
@@ -153,6 +153,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setShowTileGridOverlay(enabled: Boolean) {
         context.dataStore.edit { it[Keys.SHOW_TILE_GRID_OVERLAY] = enabled }
+    }
+
+    suspend fun setSecondaryDarkMode(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.SECONDARY_DARK_MODE] = enabled }
     }
 
     suspend fun setPdfDarkMode(enabled: Boolean) {
@@ -238,10 +242,6 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setAutoSyncEnabled(enabled: Boolean) {
         context.dataStore.edit { it[Keys.AUTO_SYNC] = enabled }
-    }
-
-    suspend fun setExportPdfOnSync(enabled: Boolean) {
-        context.dataStore.edit { it[Keys.EXPORT_PDF_ON_SYNC] = enabled }
     }
 
     suspend fun setLastSync(timestampMs: Long, message: String) {

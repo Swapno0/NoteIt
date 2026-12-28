@@ -3,11 +3,11 @@
 A Flexcil- and Notion-inspired native Android handwriting & PDF note-taking app built with **Kotlin + Jetpack Compose + Material 3**, featuring direct **Google Drive sync** and zero external backend servers.
 
 ## Features
-- **Smooth low-latency handwriting**: Fountain, Ballpoint, Brush, Pencil & Highlighter with pressure/velocity sensitivity, Catmull-Rom smoothing, `MotionEventPredictor`, palm rejection, stylus tail/button eraser, hold-to-snap shapes, lasso selection, partial stroke eraser, multi-touch zoom/pan, and laser pointer.
-- **Notion-style structured blocks & page templates**: Headings (H1–H3), Callouts with emoji icons, Quotes, interactive Tabs, 2/3-Column boards, collapsible Toggles, 10-color Notion backgrounds, and 6 one-tap page templates (**Study Guide**, **Meeting Notes**, **Cornell + Callouts**, **3-Column Board**, **Tabbed Project Hub**, **Reading & Quotes**).
-- **Flexcil-style Split Screen & Floating Popup Notes**: Open two notes side-by-side (or two pages of the same notebook), mirror **Live Synced Blocks** across files, and create clickable **Jump-Back Reference Links** (`↗ Source · p.X`).
+- **Smooth low-latency handwriting**: Fountain, Ballpoint, Brush, Pencil & Highlighter with pressure/velocity sensitivity, Catmull-Rom smoothing, `MotionEventPredictor`, palm rejection, stylus tail/button eraser, hold-to-snap shapes, lasso selection, partial stroke eraser, multi-touch zoom/pan, and laser pointer. Select **Change Style**, choose a pen, color and thickness, then brush across existing handwriting. Undo reverses one sweep at a time.
+- **Notion-style structured blocks & page templates**: Headings (H1–H3), Callouts with optional emoji icons, Quotes, interactive Tabs, 2/3-Column boards, collapsible Toggles, 10-color Notion backgrounds, and 6 one-tap page templates (**Study Guide**, **Meeting Notes**, **Cornell + Callouts**, **3-Column Board**, **Tabbed Project Hub**, **Reading & Quotes**).
+- **Flexcil-style Split Screen & Floating Popup Notes**: Open two notes side-by-side (or two pages of the same notebook), mirror **Live Synced Blocks** across files, and create clickable **Jump-Back Reference Links** (`↗ Source · p.X`). The secondary pane has its own light and dark modes. Fullscreen hides its toolbar.
 - **PDF import, annotation & export**: Annotate multi-page PDFs and export/share crisp vector-rendered PDFs.
-- **Samsung Notes–grade Google Drive sync**: Syncs nested folders (with colors/icons/moves), `.noteit.json` notebooks, embedded images, original `.source.pdf` backgrounds, readable `.pdf` backups, saved pen presets, and live synced blocks directly to `My Drive / NoteIt/`.
+- **Google Drive sync** keeps editable notebooks, documents, folders, original PDF backgrounds, presets, and synced blocks in private Drive app data. Use the export or share action to make a readable PDF.
 - **Built-in GitHub Releases updater**: Check, download, and install updates right from **Settings → App Updates**.
 
 ## Build Locally

@@ -5,6 +5,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -22,6 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.noteit.app.model.ThemeMode
+import com.noteit.app.ui.components.parseHexColor
 import com.noteit.app.data.local.FolderEntity
 
 @Composable
@@ -29,11 +33,11 @@ internal fun LibraryTopBar(
     state: LibraryUiState,
     openTabCount: Int,
     onResumeTabs: () -> Unit,
-    onToggleSidebar: () -> Unit,
     onSelectFolder: (String?) -> Unit,
     onQuery: (String) -> Unit,
     onSelect: () -> Unit,
     onNewFolder: () -> Unit,
+    onNewDatabase: () -> Unit,
     onManageFolders: () -> Unit,
     onCustomize: () -> Unit,
     onImport: () -> Unit,
@@ -78,24 +82,34 @@ internal fun LibraryTopBar(
     }
 
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val roomy = maxWidth >= 560.dp
+        val roomy = maxWidth >= 480.dp
         Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 4.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 6.dp, end = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onToggleSidebar) { Icon(Icons.Default.Menu, "Toggle sidebar") }
-            if (state.breadcrumbs.isEmpty()) {
+            if (state.filter == LibraryFilter.HOME && state.breadcrumbs.isNotEmpty()) {
+                Surface(
+                    modifier = Modifier.weight(1f),
+                    shape = when (state.preferences.themeMode) {
+                        ThemeMode.LIGHT, ThemeMode.DARK -> CircleShape
+                        else -> MaterialTheme.shapes.medium
+                    },
+                    color = libraryPanelColor(state.preferences.themeMode)
+                ) {
+                    FolderPath(state.breadcrumbs, onSelectFolder)
+                }
+            } else {
                 Text(
                     state.filter.label,
                     style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    modifier = Modifier.weight(1f).clickable { onSelectFolder(null) }
+                    modifier = Modifier.weight(1f)
+                        .then(if (state.filter == LibraryFilter.HOME) Modifier else Modifier.clickable { onSelectFolder(null) })
+                        .padding(start = if (roomy) 20.dp else 12.dp)
                 )
-            } else {
-                FolderPath(state.breadcrumbs, onSelectFolder, Modifier.weight(1f))
             }
-            if (openTabCount > 0) {
+            Spacer(Modifier.width(8.dp))
+            if (roomy && openTabCount > 0) {
                 IconButton(onClick = onResumeTabs) {
                     BadgedBox(badge = { Badge { Text("$openTabCount") } }) {
                         Icon(Icons.Default.Tab, "Resume tabs ($openTabCount)")
@@ -104,11 +118,6 @@ internal fun LibraryTopBar(
             }
             if (roomy) {
                 IconButton(onClick = onImport) { Icon(Icons.Default.UploadFile, "Import PDF") }
-                IconButton(onClick = { sorting = true }) { Icon(Icons.AutoMirrored.Filled.Sort, "Sort") }
-                IconButton(onClick = onToggleView) {
-                    Icon(if (state.isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
-                        "Toggle Grid/List")
-                }
             }
             IconButton(onClick = { searching = true }) { Icon(Icons.Default.Search, "Search") }
             Box {
@@ -126,15 +135,19 @@ internal fun LibraryTopBar(
                         action("Select multiple", Icons.Default.Checklist, onSelect)
                     }
                     if (!roomy) {
-                        action("Sort", Icons.AutoMirrored.Filled.Sort) { sorting = true }
-                        if (state.isGridView) action("List view", Icons.AutoMirrored.Filled.ViewList, onToggleView)
-                        else action("Grid view", Icons.Default.GridView, onToggleView)
+                        if (openTabCount > 0) action("Resume tabs ($openTabCount)", Icons.Default.Tab, onResumeTabs)
                         action("Import PDF", Icons.Default.UploadFile, onImport)
                     }
+                    action("Sort", Icons.AutoMirrored.Filled.Sort) { sorting = true }
+                    if (state.isGridView) action("List view", Icons.AutoMirrored.Filled.ViewList, onToggleView)
+                    else action("Grid view", Icons.Default.GridView, onToggleView)
                     if (state.filter == LibraryFilter.TRASH && state.trashCount > 0) {
                         action("Empty trash", Icons.Default.DeleteForever, onEmptyTrash)
                     }
-                    action("New folder", Icons.Default.CreateNewFolder, onNewFolder)
+                    if (state.filter != LibraryFilter.TRASH) {
+                        action("Create folder", Icons.Default.CreateNewFolder, onNewFolder)
+                        action("Create database", Icons.Default.Storage, onNewDatabase)
+                    }
                     action("Manage folders", Icons.Default.FolderOpen, onManageFolders)
                     action("Customize sidebar", Icons.Default.Tune, onCustomize)
                     action("Settings", Icons.Default.Settings, onSettings)
@@ -154,27 +167,35 @@ internal fun LibraryTopBar(
 }
 
 @Composable
-private fun FolderPath(path: List<FolderEntity>, onSelect: (String?) -> Unit, modifier: Modifier) {
-    // Keep the current folder visible on narrow screens, with ancestors a swipe away.
-    key(path.last().id) {
+private fun FolderPath(path: List<FolderEntity>, onSelect: (String?) -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurface.copy(alpha = .58f)
+    // Scroll deep paths to the current folder, leaving the ancestors reachable by swiping.
+    key(path.lastOrNull()?.id) {
         Row(
-            modifier.horizontalScroll(rememberScrollState(), reverseScrolling = true),
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState(), reverseScrolling = true)
+                .padding(end = 12.dp).heightIn(min = 48.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Home", style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.clickable { onSelect(null) }.padding(vertical = 12.dp))
+            IconButton(onClick = { onSelect(null) }) {
+                Icon(Icons.Default.Home, "Home", Modifier.size(21.dp), tint = MaterialTheme.colorScheme.primary)
+            }
             path.forEachIndexed { index, folder ->
-                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null,
-                    Modifier.padding(horizontal = 3.dp).size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
-                val current = index == path.lastIndex
-                Text(
-                    folder.name,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = if (current) FontWeight.Bold else FontWeight.Normal,
-                    color = if (current) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clickable { onSelect(folder.id) }.padding(vertical = 12.dp)
-                )
+                Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, null, Modifier.size(16.dp), tint = muted)
+                Row(
+                    Modifier.clickable { onSelect(folder.id) }.heightIn(min = 48.dp).padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp)
+                ) {
+                    LibraryFolderIcon(parseHexColor(folder.colorHex), Modifier.size(22.dp))
+                    Text(
+                        folder.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        color = if (index == path.lastIndex) MaterialTheme.colorScheme.onSurface else muted
+                    )
+                }
             }
         }
     }

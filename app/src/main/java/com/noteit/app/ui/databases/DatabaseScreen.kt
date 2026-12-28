@@ -37,7 +37,6 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FilterList
 import androidx.compose.material.icons.filled.GroupWork
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
@@ -107,7 +106,6 @@ import java.util.Locale
 fun DatabaseScreen(
     viewModel: DatabaseViewModel,
     isWideScreen: Boolean,
-    onOpenDrawer: () -> Unit,
     onOpenNotebook: (String) -> Unit
 ) {
     val state by viewModel.uiState.collectAsState()
@@ -181,11 +179,6 @@ fun DatabaseScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        if (!isWideScreen) {
-                            IconButton(onClick = onOpenDrawer) {
-                                Icon(Icons.Default.Menu, contentDescription = "Menu")
-                            }
-                        }
                         Surface(
                             shape = MaterialTheme.shapes.small,
                             color = parseHexColor(db.colorHex).copy(alpha = 0.16f),

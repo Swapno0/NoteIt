@@ -1,8 +1,8 @@
 # Google Drive Sync Setup for NoteIt
 
-NoteIt syncs your folders, handwritten notebooks (`.noteit.json` with embedded images), and optional readable PDF backups directly into a **visible `NoteIt/` folder** inside your Google Drive (`My Drive / NoteIt`).
+NoteIt syncs editable notebooks, documents, folders and original PDF backgrounds to private Google Drive app data. Use **Save as PDF** to create a readable copy.
 
-It uses the least-privilege `https://www.googleapis.com/auth/drive.file` OAuth scope, so NoteIt can only access files and folders it creates or opens.
+NoteIt requests `drive.appdata` for editable sync data and `drive.file` for access to legacy files created or opened through the app.
 
 ## Step 1: Create a Google Cloud Project & Enable Drive API
 1. Go to [Google Cloud Console](https://console.cloud.google.com/).
@@ -15,6 +15,7 @@ It uses the least-privilege `https://www.googleapis.com/auth/drive.file` OAuth s
 3. Fill in the app name (`NoteIt`), user support email, and developer contact email.
 4. On the **Scopes** step, add:
    - `https://www.googleapis.com/auth/drive.file`
+   - `https://www.googleapis.com/auth/drive.appdata`
 5. Add your Google email address under **Test users** (while the app is in Testing mode).
 
 ## Step 3: Get Your App's SHA-1 Fingerprint
@@ -39,7 +40,7 @@ For a **release** build, replace `~/.android/debug.keystore` with your release k
 1. Open **NoteIt → Settings → Google Drive Sync**.
 2. Tap **Connect Google Drive** and sign in with your Google account.
 3. Grant access to Drive files created by NoteIt.
-4. NoteIt will automatically create `My Drive / NoteIt`, mirror your folder hierarchy, upload `.noteit.json` notebook files (plus optional `.pdf` backups), and sync every 30 minutes when online.
+4. Check the sync status in Settings or the Google Drive card in the sidebar. NoteIt can still import older notebooks from `My Drive / NoteIt`.
 
 ## Troubleshooting
 - **Error code `10` (DEVELOPER_ERROR):** The SHA-1 fingerprint or package name (`com.noteit.app`) in Google Cloud Console does not match the APK signing key. Double-check both values and wait 2–5 minutes after saving.

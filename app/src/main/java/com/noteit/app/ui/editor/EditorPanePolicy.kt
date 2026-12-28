@@ -1,5 +1,7 @@
 package com.noteit.app.ui.editor
 
+import com.noteit.app.data.local.PageEntity
+import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PageContent
 
 /**
@@ -34,6 +36,15 @@ data class PanePrefetchBudget(
 )
 
 object EditorPanePolicy {
+    /** Only preview copies change. PDFs use the renderer's independent color filter. */
+    fun secondaryPages(pages: List<PageEntity>, dark: Boolean?): List<PageEntity> {
+        if (dark == null) return pages
+        return pages.map { page ->
+            if (page.pdfPageIndex != null || PaperColorPalette.isDarkPaper(page.paperColorHex) == dark) page
+            else page.copy(paperColorHex = if (dark) PaperColorPalette.PURE_BLACK_HEX else "#FFFFFF")
+        }
+    }
+
     /**
      * Single shared raster width across Primary, Split, and Popup so `PageRasterKey`
      * matches 1:1 when the same notebook is visible in multiple panes.

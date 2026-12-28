@@ -20,7 +20,7 @@ class EditorToolOptionsTest {
         assertEquals(listOf(ToolType.BALLPOINT), SecondaryTools.inkPens)
         assertEquals(
             listOf(
-                ToolType.BALLPOINT, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.LASSO,
+                ToolType.BALLPOINT, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.CHANGE_STYLE, ToolType.LASSO,
                 ToolType.CAPTURE, ToolType.SHAPE, ToolType.IMAGE
             ),
             SecondaryTools.toolbar

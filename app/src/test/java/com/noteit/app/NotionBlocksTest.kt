@@ -20,6 +20,23 @@ import org.junit.Test
 class NotionBlocksTest {
 
     @Test
+    fun insertedBlocksAndNestedFieldsStartBlank() {
+        for (type in BlockType.entries) {
+            val block = NotionTemplates.createSingleBlock(type, columnCount = 3)
+            assertEquals("", block.icon)
+            assertEquals("", block.title)
+            assertEquals("", block.body)
+            if (type == BlockType.TABS) assertEquals(3, block.tabs.size)
+            if (type == BlockType.COLUMNS) assertEquals(3, block.columns.size)
+            assertTrue(block.tabs.all { it.title.isEmpty() && it.body.isEmpty() })
+            assertTrue(block.columns.all { it.header.isEmpty() && it.body.isEmpty() })
+        }
+        val list = NotionTemplates.createSingleBlock(BlockType.COLOR_SECTION, prefix = "• ")
+        assertEquals("• ", list.body)
+    }
+
+
+    @Test
     fun roundTripsAllBlockTypesInJson() {
         val blocks = listOf(
             CanvasBlock("b1", BlockType.HEADER_1, 40f, 40f, 1000f, 120f, title = "Main Header", body = "Subtitle", icon = "📖", color = NotionColor.BLUE),

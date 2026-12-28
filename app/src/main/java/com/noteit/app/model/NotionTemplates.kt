@@ -51,133 +51,38 @@ object NotionTemplates {
         columnCount: Int = 2,
         prefix: String? = null
     ): CanvasBlock {
-        val id = UUID.randomUUID().toString()
-        return when (type) {
-            BlockType.HEADER_1 -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 112f,
-                title = "Heading 1 Title",
-                body = "Subtitle or date",
-                icon = "📝",
-                color = color
-            )
-            BlockType.HEADER_2 -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 88f,
-                title = "Section Heading",
-                icon = "📌",
-                color = color
-            )
-            BlockType.HEADER_3 -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 760f,
-                height = 70f,
-                title = "Subheading",
-                icon = "",
-                color = color
-            )
-            BlockType.CALLOUT -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 160f,
-                title = "Key Insight",
-                body = "Write an important takeaway here, or handwrite directly on top of this callout.",
-                icon = "💡",
-                color = color
-            )
-            BlockType.QUOTE -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 980f,
-                height = 150f,
-                title = "— Author / Source",
-                body = "\"Good notes turn fleeting thoughts into lasting understanding.\"",
-                icon = "",
-                color = color
-            )
-            BlockType.TABS -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 380f,
-                title = "Tabbed Notes",
-                color = color,
-                tabs = listOf(
-                    TabItem(UUID.randomUUID().toString(), "Overview", "Capture your main summary here. Tap another tab above to switch!"),
-                    TabItem(UUID.randomUUID().toString(), "Details", "Deep-dive points, formulas, or examples."),
-                    TabItem(UUID.randomUUID().toString(), "Summary", "Review questions and key takeaways.")
-                ),
-                activeTabIndex = 0
-            )
-            BlockType.COLUMNS -> {
-                val safeCols = columnCount.coerceIn(2, 3)
-                val palette = if (safeCols == 3) {
-                    listOf(NotionColor.BLUE, NotionColor.GREEN, NotionColor.ORANGE)
-                } else {
-                    listOf(color, NotionColor.GRAY)
-                }
-                val colItems = (0 until safeCols).map { idx ->
-                    ColumnItem(
-                        id = UUID.randomUUID().toString(),
-                        header = "Column ${idx + 1}",
-                        body = "Add typed notes or sketch freely in this column.",
-                        color = palette.getOrElse(idx) { NotionColor.DEFAULT }
-                    )
-                }
-                CanvasBlock(
-                    id = id,
-                    blockType = type,
-                    x = x,
-                    y = y,
-                    width = 1040f,
-                    height = 420f,
-                    title = "Columns",
-                    color = color,
-                    columns = colItems
-                )
-            }
-            BlockType.TOGGLE -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 220f,
-                title = "Toggle Section (tap to expand / collapse)",
-                body = "Hidden details, answers, or checklists go inside this collapsible toggle.",
-                color = color,
-                isExpanded = true
-            )
-            BlockType.COLOR_SECTION -> CanvasBlock(
-                id = id,
-                blockType = type,
-                x = x,
-                y = y,
-                width = 1040f,
-                height = 320f,
-                title = if (prefix == null) "NOTES AREA" else "",
-                body = prefix.orEmpty(),
-                color = color
-            )
+        val height = when (type) {
+            BlockType.HEADER_1 -> 112f
+            BlockType.HEADER_2 -> 88f
+            BlockType.HEADER_3 -> 70f
+            BlockType.CALLOUT -> 160f
+            BlockType.QUOTE -> 150f
+            BlockType.TABS -> 380f
+            BlockType.COLUMNS -> 420f
+            BlockType.TOGGLE -> 220f
+            BlockType.COLOR_SECTION -> 320f
         }
+        val width = when (type) {
+            BlockType.HEADER_3 -> 760f
+            BlockType.QUOTE -> 980f
+            else -> 1040f
+        }
+        val palette = if (columnCount >= 3) {
+            listOf(NotionColor.BLUE, NotionColor.GREEN, NotionColor.ORANGE)
+        } else listOf(color, NotionColor.GRAY)
+        return CanvasBlock(
+            id = UUID.randomUUID().toString(), blockType = type,
+            x = x, y = y, width = width, height = height, color = color,
+            icon = "",
+            // Only explicit list and divider commands supply a prefix.
+            body = if (type == BlockType.COLOR_SECTION) prefix.orEmpty() else "",
+            tabs = if (type == BlockType.TABS) List(3) {
+                TabItem(UUID.randomUUID().toString(), "")
+            } else emptyList(),
+            columns = if (type == BlockType.COLUMNS) palette.map {
+                ColumnItem(UUID.randomUUID().toString(), color = it)
+            } else emptyList()
+        )
     }
 
     fun createTemplateContent(template: NotionPageTemplate): PageContent {

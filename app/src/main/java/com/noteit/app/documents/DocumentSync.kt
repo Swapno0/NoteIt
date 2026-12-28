@@ -90,7 +90,7 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                 } finally { temp.delete() }
             }
             // Persist base & known revision immediately before checkActive() so an interrupted sync cannot lose ancestry.
-            store.syncPrefs.edit().putString("base-${doc.id}", doc.revision).commit()
+            store.recordSyncedRevision(doc.id, doc.revision)
             store.recordKnownRevision(doc.id, doc.revision)
             checkActive()
         }
@@ -162,7 +162,7 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                 store.save(downloaded, false)
                 if (winnerRevision != null) {
                     store.recordKnownRevision(id, winnerRevision)
-                    if (heads.size == 1) store.syncPrefs.edit().putString("base-$id", winnerRevision).commit()
+                    if (heads.size == 1) store.recordSyncedRevision(id, winnerRevision)
                 }
             }
             if (!winnerDownloaded && local?.revision != winnerRevision) {
@@ -171,7 +171,7 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                 store.save(downloaded, false)
                 if (winnerRevision != null) {
                     store.recordKnownRevision(id, winnerRevision)
-                    if (heads.size == 1) store.syncPrefs.edit().putString("base-$id", winnerRevision).commit()
+                    if (heads.size == 1) store.recordSyncedRevision(id, winnerRevision)
                 }
             }
             checkActive()
@@ -179,7 +179,7 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                 val resolved = store.load(id).copy(revision = DocumentRevisions.conflictId("merge:" + heads.joinToString("|") { it.name }))
                 store.save(resolved, false)
                 upload(resolved, heads.joinToString("+") { it.name.split('.')[2] })
-            } else store.syncPrefs.edit().putString("base-$id", winnerRevision).commit()
+            } else store.recordSyncedRevision(id, winnerRevision)
         }
         // Publish newly created conflict copies in the next pass as well as keep them locally.
         for (summary in store.summaries.value.filter { it.id !in ids && it.id !in allPurged }) {

@@ -1218,13 +1218,21 @@ class EditorViewModel(
     fun selectTool(tool: ToolType) {
         val current = _state.value.toolConfig
         val adjusted = when {
+            tool == ToolType.CHANGE_STYLE -> current.copy(
+                toolType = tool,
+                stylePen = current.toolType.takeIf { it.isInkPen } ?: current.stylePen,
+                strokeWidth = if (current.toolType == ToolType.HIGHLIGHTER) 4.5f else current.strokeWidth.coerceIn(1.5f, 22f),
+                opacity = if (current.toolType == ToolType.HIGHLIGHTER) 1f else current.opacity
+            )
             tool == ToolType.HIGHLIGHTER && current.toolType != ToolType.HIGHLIGHTER ->
                 current.copy(toolType = tool, colorArgb = 0xFFFDE047, strokeWidth = 28f, opacity = 0.42f)
             tool.isInkPen && current.toolType == ToolType.HIGHLIGHTER ->
                 current.copy(toolType = tool, colorArgb = 0xFF1E293B, strokeWidth = 4.5f, opacity = 1f)
             else -> current.copy(toolType = tool)
         }
-        val togglePopover = if (current.toolType == tool && tool != ToolType.HAND && tool != ToolType.LASER && tool != ToolType.IMAGE && tool != ToolType.BLOCK) {
+        val togglePopover = if (tool == ToolType.CHANGE_STYLE && current.toolType != tool) {
+            tool
+        } else if (current.toolType == tool && tool != ToolType.HAND && tool != ToolType.LASER && tool != ToolType.IMAGE && tool != ToolType.BLOCK) {
             if (_state.value.openPopoverTool == tool) null else tool
         } else null
         val clearBlock = if (tool != ToolType.BLOCK) null else _state.value.selectedBlockId
@@ -1511,8 +1519,11 @@ class EditorViewModel(
 
     fun applyPreset(preset: PenPresetEntity) {
         val tool = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.FOUNTAIN)
-        val nextConfig = _state.value.toolConfig.copy(
-            toolType = tool,
+        val current = _state.value.toolConfig
+        val styling = current.toolType == ToolType.CHANGE_STYLE && tool.isInkPen
+        val nextConfig = current.copy(
+            toolType = if (styling) ToolType.CHANGE_STYLE else tool,
+            stylePen = if (styling) tool else current.stylePen,
             colorArgb = preset.colorArgb,
             strokeWidth = preset.strokeWidth,
             opacity = preset.opacity,
@@ -1573,6 +1584,13 @@ class EditorViewModel(
         val nextConfig = _state.value.toolConfig.copy(colorArgb = argb)
         _state.value = _state.value.copy(toolConfig = nextConfig)
         persistToolConfig(nextConfig)
+    }
+
+    fun setStylePen(pen: ToolType) {
+        if (!pen.isInkPen) return
+        val next = _state.value.toolConfig.copy(stylePen = pen)
+        _state.value = _state.value.copy(toolConfig = next)
+        persistToolConfig(next)
     }
 
     fun setToolWidth(width: Float) {
@@ -1637,6 +1655,16 @@ class EditorViewModel(
     fun setToolbarDock(dock: ToolbarDockPosition) {
         _state.value = _state.value.copy(toolbarDock = dock)
         viewModelScope.launch { prefsRepo.setToolbarDockPosition(dock) }
+    }
+
+    fun renameNotebook(title: String) {
+        if (!isPrimary) return
+        val notebook = _state.value.notebook ?: return
+        val name = title.trim()
+        if (name.isEmpty() || name == notebook.title) return
+        viewModelScope.launch {
+            repo.updateNotebookAppearance(notebook.id, name, notebook.coverColorHex)
+        }
     }
 
     fun toggleFullscreen() {
@@ -2289,19 +2317,6 @@ class EditorViewModel(
             val ok = container.pdfExportManager.exportToUri(nb, pages, uri)
             _state.value = _state.value.copy(
                 statusMessage = if (ok) "Saved as PDF" else "Could not save PDF"
-            )
-        }
-    }
-
-    fun syncNow() {
-        viewModelScope.launch {
-            flushSaveSuspending()
-            val ok = container.driveSyncManager.syncNow(allowPdfWhileEditing = true, manual = true)
-            val ui = container.driveSyncManager.uiState.value
-            _state.value = _state.value.copy(
-                statusMessage = ui.lastError ?: ui.progressMessage.ifBlank {
-                    if (ok) "Synced with Google Drive" else "Sync failed"
-                }
             )
         }
     }

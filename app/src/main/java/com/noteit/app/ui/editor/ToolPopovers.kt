@@ -61,6 +61,7 @@ fun ToolSettingsPopover(
     onOpenPalette: () -> Unit,
     onSetColor: (Long) -> Unit,
     onSetWidth: (Float) -> Unit,
+    onSetStylePen: (ToolType) -> Unit,
     onSetOpacity: (Float) -> Unit,
     onSetPressure: (Float) -> Unit,
     onSetSmoothing: (Float) -> Unit,
@@ -87,7 +88,7 @@ fun ToolSettingsPopover(
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.weight(1f)
                 )
-                if (tool.isDrawingTool || tool == ToolType.SHAPE) {
+                if (tool.isDrawingTool || tool == ToolType.CHANGE_STYLE || tool == ToolType.SHAPE) {
                     InkPaletteButton(config.colorArgb, onOpenPalette)
                 }
                 IconButton(onClick = onDismiss, modifier = Modifier.size(26.dp)) {
@@ -96,13 +97,19 @@ fun ToolSettingsPopover(
             }
 
             when {
-                tool.isInkPen -> {
-                    if (onSelectTool != null) {
+                tool.isInkPen || tool == ToolType.CHANGE_STYLE -> {
+                    val changingStyle = tool == ToolType.CHANGE_STYLE
+                    if (changingStyle) {
+                        Text("Brush over handwriting to restyle entire strokes.",
+                            style = MaterialTheme.typography.bodySmall)
+                    }
+                    val choosePen = if (changingStyle) onSetStylePen else onSelectTool
+                    if (choosePen != null) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
                                 FilterChip(
-                                    selected = config.toolType == pen,
-                                    onClick = { onSelectTool(pen) },
+                                    selected = (if (changingStyle) config.stylePen else config.toolType) == pen,
+                                    onClick = { choosePen(pen) },
                                     label = { Text(pen.displayName) }
                                 )
                             }
@@ -123,24 +130,26 @@ fun ToolSettingsPopover(
                         range = 0.2f..1f,
                         onValueChange = onSetOpacity
                     )
-                    LabeledSlider(
-                        label = "Pressure Sensitivity",
-                        valueText = "${(config.pressureSensitivity * 100).toInt()}%",
-                        value = config.pressureSensitivity,
-                        range = 0f..1f,
-                        onValueChange = onSetPressure
-                    )
-                    LabeledSlider(
-                        label = "Stroke Smoothing",
-                        valueText = "${(config.smoothing * 100).toInt()}%",
-                        value = config.smoothing,
-                        range = 0f..0.9f,
-                        onValueChange = onSetSmoothing
-                    )
+                    if (!changingStyle) {
+                        LabeledSlider(
+                            label = "Pressure Sensitivity",
+                            valueText = "${(config.pressureSensitivity * 100).toInt()}%",
+                            value = config.pressureSensitivity,
+                            range = 0f..1f,
+                            onValueChange = onSetPressure
+                        )
+                        LabeledSlider(
+                            label = "Stroke Smoothing",
+                            valueText = "${(config.smoothing * 100).toInt()}%",
+                            value = config.smoothing,
+                            range = 0f..0.9f,
+                            onValueChange = onSetSmoothing
+                        )
 
-                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        Text("Hold to snap shapes", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
-                        Switch(checked = config.autoShapeSnapEnabled, onCheckedChange = onSetAutoSnap)
+                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                            Text("Hold to snap shapes", style = MaterialTheme.typography.labelMedium, modifier = Modifier.weight(1f))
+                            Switch(checked = config.autoShapeSnapEnabled, onCheckedChange = onSetAutoSnap)
+                        }
                     }
 
                     ColorGrid(InkColorPalette.fullColors, config.colorArgb, onSetColor)

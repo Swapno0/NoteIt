@@ -9,7 +9,7 @@ internal object SecondaryTools {
     val inkPens = listOf(ToolType.BALLPOINT)
     val allowedPresetTools = setOf(ToolType.BALLPOINT, ToolType.HIGHLIGHTER)
     val toolbar = listOf(
-        pen, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.LASSO, ToolType.CAPTURE,
+        pen, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.CHANGE_STYLE, ToolType.LASSO, ToolType.CAPTURE,
         ToolType.SHAPE, ToolType.IMAGE
     )
 

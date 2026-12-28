@@ -158,7 +158,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            "Editable data: hidden compressed App Data • PDFs: My Drive / NoteIt",
+                            "Editable notes and documents sync to private Drive app data.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -197,12 +197,6 @@ fun SettingsScreen(
                     subtitle = "Syncs automatically after you leave a note or app (never while writing)",
                     checked = prefs.autoSyncEnabled,
                     onCheckedChange = viewModel::setAutoSync
-                )
-                SwitchSettingRow(
-                    title = "Upload readable PDF backups",
-                    subtitle = "Saves clean .pdf copies in My Drive / NoteIt (internal sync data stays hidden & GZIP-compressed)",
-                    checked = prefs.exportPdfOnSync,
-                    onCheckedChange = viewModel::setExportPdfOnSync
                 )
             }
 

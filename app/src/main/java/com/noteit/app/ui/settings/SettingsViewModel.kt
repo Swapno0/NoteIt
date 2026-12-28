@@ -63,7 +63,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
                         syncManager.schedulePeriodicSync(true)
                     }
                     _message.value = "Connected as ${result.email}"
-                    syncManager.startManualSync(allowPdfWhileEditing = true)
+                    syncManager.startManualSync()
                 }
             }
             is AuthResult.Error -> {
@@ -82,7 +82,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun syncNow() {
-        syncManager.startManualSync(allowPdfWhileEditing = true)
+        syncManager.startManualSync()
     }
 
     fun setAutoSync(enabled: Boolean) {
@@ -91,10 +91,6 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
             val email = prefsRepo.current().googleAccountEmail
             syncManager.schedulePeriodicSync(enabled && !email.isNullOrBlank())
         }
-    }
-
-    fun setExportPdfOnSync(enabled: Boolean) {
-        viewModelScope.launch { prefsRepo.setExportPdfOnSync(enabled) }
     }
 
     fun setThemeMode(mode: ThemeMode) {

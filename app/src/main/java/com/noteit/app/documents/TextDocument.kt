@@ -61,8 +61,11 @@ data class DocumentSummary(
     val deleted: Boolean,
     val folderId: String? = null,
     val coverColor: String = "blue",
-    val updatedAt: Long = 0L
-)
+    val updatedAt: Long = 0L,
+    val syncedRevision: String? = null
+) {
+    val isSynced: Boolean get() = revision == syncedRevision
+}
 
 data class SlashCommand(
     val key: String,

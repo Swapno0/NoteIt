@@ -37,8 +37,22 @@ class DocumentStore(context: Context) {
         deleted = deleted,
         folderId = folderId,
         coverColor = coverColor,
-        updatedAt = updatedAt
+        updatedAt = updatedAt,
+        syncedRevision = syncPrefs.getString("base-$id", null)
     )
+
+    // Serialize acknowledgements with saves so an older upload cannot mark newer edits synced.
+    suspend fun recordSyncedRevision(id: String, revision: String?) {
+        mutex.withLock {
+            val key = "base-$id"
+            if (syncPrefs.getString(key, null) == revision) return
+            syncPrefs.edit().putString(key, revision).commit()
+            summaries.value = summaries.value.map {
+                if (it.id == id) it.copy(syncedRevision = revision) else it
+            }
+        }
+    }
+
     suspend fun load(id: String): TextDocument = withContext(Dispatchers.IO) {
         mutex.withLock { json.decodeFromString<TextDocument>(AtomicFile(file(id)).openRead().bufferedReader().use { it.readText() }) }
     }

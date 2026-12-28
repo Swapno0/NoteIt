@@ -78,7 +78,8 @@ data class CanvasToolConfig(
     val autoShapeSnapEnabled: Boolean = true,
     val palmRejectionMode: PalmRejectionMode = PalmRejectionMode.AUTO_STYLUS_PRIORITY,
     val pageScrollDirection: PageScrollDirection = PageScrollDirection.VERTICAL,
-    val motionPredictionEnabled: Boolean = true
+    val motionPredictionEnabled: Boolean = true,
+    val stylePen: ToolType = ToolType.BALLPOINT
 )
 
 data class PagePreviewData(
@@ -663,6 +664,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var scalePivotX = 0f
     private var scalePivotY = 0f
     private var isMultiTouchGesture = false
+    private var styleBrush: StyleBrush? = null
+    private var styleStart: PageContent? = null
+    private var stylePoint: Pair<Float, Float>? = null
     private var lastEraserPoint: Pair<Float, Float>? = null
     private var pendingEraseSnapshot: PageContent? = null
 
@@ -963,6 +967,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (contentVersion != -1L) {
             lockActivePageForEditing(invalidateIfNewlyLocked = false)
         }
+        finishStyleGesture(cancel = true)
         pageContent = resolvedContent
         contentVersion = version
         cacheDirty = true
@@ -1044,6 +1049,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun finalizeOrCancelPageTransientWorkBeforeSwitch() {
+        finishStyleGesture(cancel = false)
         snapHandler.removeCallbacks(snapRunnable)
         snappedPreviewShape = null
         activeWetStrokeId?.let { wetId ->
@@ -2033,6 +2039,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
             StrokeCanvasRenderer.drawShape(canvas, previewShape)
         }
 
+        stylePoint?.let { (x, y) ->
+            hoverInnerPaint.color = toolConfig.colorArgb.toInt()
+            hoverInnerPaint.strokeWidth = 2f / totalScale
+            canvas.drawCircle(x, y, StyleBrush.RADIUS, hoverInnerPaint)
+        }
+
         // Eraser visual cursor
         lastEraserPoint?.let { (ex, ey) ->
             canvas.drawCircle(ex, ey, toolConfig.eraserRadius, eraserFillPaint)
@@ -2291,6 +2303,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val distanceAlpha = (1f - (hoverDistance / 20f)).coerceIn(0.32f, 1f)
             val hoverRadiusPx = if (hoverIsEraser) {
                 max(4f * density, toolConfig.eraserRadius * totalScale)
+            } else if (toolConfig.toolType == ToolType.CHANGE_STYLE) {
+                StyleBrush.RADIUS * totalScale
             } else {
                 max(3f * density, toolConfig.strokeWidth * 0.5f * totalScale)
             }
@@ -3184,6 +3198,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             ToolType.HAND, ToolType.IMAGE -> handleFingerNavigation(event, px, py)
             ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL, ToolType.HIGHLIGHTER ->
                 handleInkTool(event, pointerIndex, action, px, py, effectiveTool)
+            ToolType.CHANGE_STYLE -> handleStyleTool(event, pointerIndex, action, px, py)
             ToolType.ERASER -> handleEraserTool(event, pointerIndex, action, px, py)
             ToolType.LASSO -> handleLassoTool(action, px, py)
             ToolType.CAPTURE -> handleCaptureTool(event, pointerIndex, action, px, py)
@@ -4215,6 +4230,56 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
+    private fun handleStyleTool(event: MotionEvent, pointerIndex: Int, action: Int, px: Float, py: Float) {
+        if (action == MotionEvent.ACTION_CANCEL) {
+            finishStyleGesture(cancel = true)
+            return
+        }
+        if (action == MotionEvent.ACTION_DOWN) {
+            lockActivePageForEditing()
+            flushWetStrokesBeforeTransform()
+            styleStart = pageContent
+            styleBrush = StyleBrush(toolConfig)
+            stylePoint = px to py
+        }
+        val brush = styleBrush ?: return
+        var previous = stylePoint ?: return
+        val segments = ArrayList<EraserSegment>(event.historySize + 1)
+        fun append(x: Float, y: Float) {
+            segments.add(EraserSegment(previous.first, previous.second, x, y))
+            previous = x to y
+        }
+        for (h in 0 until event.historySize) {
+            val (x, y) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+            append(x, y)
+        }
+        append(px, py)
+        stylePoint = previous
+        val updated = brush.apply(pageContent, segments)
+        if (updated !== pageContent) {
+            pageContent = updated
+            cacheDirty = true
+        }
+        if (action == MotionEvent.ACTION_UP) finishStyleGesture(cancel = false)
+        invalidate()
+    }
+
+    private fun finishStyleGesture(cancel: Boolean) {
+        val before = styleStart ?: return
+        styleStart = null
+        stylePoint = null
+        styleBrush = null
+        if (before !== pageContent) {
+            if (cancel) {
+                pageContent = before
+                cacheDirty = true
+            } else {
+                onContentMutated?.invoke(before, pageContent)
+            }
+        }
+        invalidate()
+    }
+
     private fun handleEraserTool(event: MotionEvent, pointerIndex: Int, action: Int, px: Float, py: Float) {
         when (action) {
             MotionEvent.ACTION_DOWN -> {
@@ -4700,6 +4765,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     private fun cancelActiveStroke() {
+        finishStyleGesture(cancel = true)
         snapHandler.removeCallbacks(snapRunnable)
         stopEdgeAutoScroll()
         activeWetStrokeId?.let { wetId ->

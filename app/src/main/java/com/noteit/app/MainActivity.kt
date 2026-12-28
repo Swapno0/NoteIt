@@ -76,10 +76,9 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onOpenNotebook = { id -> openTabInWorkspace(id, EditorTabKind.NOTEBOOK) },
-                            onOpenDocument = { id -> openTabInWorkspace(id, EditorTabKind.DOCUMENT) },
                             onOpenSettings = { navController.navigate("settings") },
                             onOpenDocuments = { navController.navigate("documents") },
-                            databaseContent = { dbId, isWide, onOpenDrawer ->
+                            databaseContent = { dbId, isWide ->
                                 val dbVm: DatabaseViewModel = viewModel(
                                     key = "database-main",
                                     factory = simpleFactory { DatabaseViewModel(container) }
@@ -88,11 +87,10 @@ class MainActivity : ComponentActivity() {
                                 DatabaseScreen(
                                     viewModel = dbVm,
                                     isWideScreen = isWide,
-                                    onOpenDrawer = onOpenDrawer,
                                     onOpenNotebook = { nbId -> openTabInWorkspace(nbId, EditorTabKind.NOTEBOOK) }
                                 )
                             },
-                            calendarContent = { isWide, onOpenDrawer, onOpenDatabase ->
+                            calendarContent = { isWide, onOpenDatabase ->
                                 val calVm: CalendarViewModel = viewModel(
                                     key = "calendar-main",
                                     factory = simpleFactory { CalendarViewModel(container) }
@@ -100,7 +98,6 @@ class MainActivity : ComponentActivity() {
                                 CalendarScreen(
                                     viewModel = calVm,
                                     isWideScreen = isWide,
-                                    onOpenDrawer = onOpenDrawer,
                                     onOpenNotebook = { nbId, pageIdx ->
                                         container.tabsManager.openTab(nbId, EditorTabKind.NOTEBOOK)
                                         if (pageIdx != null) {
@@ -182,10 +179,7 @@ class MainActivity : ComponentActivity() {
                                     viewModel = primary,
                                     onBack = { navController.popBackStack() },
                                     onSwitchTab = ::switchActive,
-                                    onCloseTab = ::closeTab,
-                                    onCreateNewDocument = {
-                                        workspace.createDocumentAndSwitch { id, kind -> switchActive(id, kind) }
-                                    }
+                                    onCloseTab = ::closeTab
                                 )
                             }
                         }
@@ -194,7 +188,11 @@ class MainActivity : ComponentActivity() {
                     composable("documents") {
                         val folders by container.noteRepository.observeFolders().collectAsState(initial = emptyList())
                         val scope = rememberCoroutineScope()
+                        val library = container.preferencesRepository.library
+                        val gridView by library.documentsGridView.collectAsState(initial = null)
                         DocumentsListScreen(
+                            isGridView = gridView ?: return@composable,
+                            onToggleView = { scope.launch { library.toggleDocumentsGridView() } },
                             store = container.documentStore,
                             pdfExporter = container.documentPdfExporter,
                             folders = folders,

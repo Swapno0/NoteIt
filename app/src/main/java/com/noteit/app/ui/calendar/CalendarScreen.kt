@@ -38,7 +38,6 @@ import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MenuBook
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
@@ -119,7 +118,6 @@ import java.util.Locale
 fun CalendarScreen(
     viewModel: CalendarViewModel,
     isWideScreen: Boolean,
-    onOpenDrawer: () -> Unit,
     onOpenNotebook: (String, Int?) -> Unit,
     onOpenDatabase: (String) -> Unit
 ) {
@@ -235,11 +233,6 @@ fun CalendarScreen(
                         .padding(horizontal = 12.dp, vertical = 10.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                        if (!isWideScreen) {
-                            IconButton(onClick = onOpenDrawer) {
-                                Icon(Icons.Default.Menu, contentDescription = "Menu")
-                            }
-                        }
                         Text(
                             state.anchorDate.format(monthTitleFmt),
                             style = MaterialTheme.typography.titleLarge,

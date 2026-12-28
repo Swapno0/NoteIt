@@ -36,6 +36,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import com.noteit.app.ui.components.dismissKeyboardOnOutsideTouch
+import com.noteit.app.ui.components.SyncStatusDot
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -69,7 +71,6 @@ import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
 import com.noteit.app.pdf.PdfExportManager
-import com.noteit.app.ui.components.formatRelativeTime
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import com.noteit.app.ui.editor.EditorTabBar
@@ -142,8 +143,7 @@ internal fun DocumentShelfItem(
     val rawColor = documentCoverColor(document.coverColor)
     val accent = if (rawColor == Color.Transparent) MaterialTheme.colorScheme.primary else rawColor
     val displayTitle = document.title.ifBlank { "Untitled document" }
-    val timeLabel = if (document.updatedAt > 0L) formatRelativeTime(document.updatedAt) else "Document"
-    val subtitle = if (!folderLabel.isNullOrBlank()) "$folderLabel • $timeLabel" else if (grid) timeLabel else "Document • $timeLabel"
+    val subtitle = folderLabel?.takeIf { it.isNotBlank() } ?: "Document"
 
     val menuBox: @Composable (Boolean) -> Unit = { compact ->
         Box {
@@ -201,7 +201,6 @@ internal fun DocumentShelfItem(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(CardShape)
                 .clickable(enabled = !isTrash, onClick = onOpen)
         ) {
             // Flat typed-page cover (no notebook spine or heavy shadow) to clearly distinguish from handwritten notebooks.
@@ -255,11 +254,14 @@ internal fun DocumentShelfItem(
                         maxLines = 3,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        val lineColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.16f)
-                        Box(Modifier.fillMaxWidth(0.92f).height(4.dp).clip(PillShape).background(lineColor))
-                        Box(Modifier.fillMaxWidth(0.78f).height(4.dp).clip(PillShape).background(lineColor))
-                        Box(Modifier.fillMaxWidth(0.60f).height(4.dp).clip(PillShape).background(lineColor))
+                    Box(Modifier.fillMaxWidth()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            val lineColor = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.16f)
+                            Box(Modifier.fillMaxWidth(0.92f).height(4.dp).clip(PillShape).background(lineColor))
+                            Box(Modifier.fillMaxWidth(0.78f).height(4.dp).clip(PillShape).background(lineColor))
+                            Box(Modifier.fillMaxWidth(0.60f).height(4.dp).clip(PillShape).background(lineColor))
+                        }
+                        SyncStatusDot(document.isSynced, Modifier.align(Alignment.BottomEnd))
                     }
                 }
             }
@@ -268,11 +270,11 @@ internal fun DocumentShelfItem(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                     Text(
                         displayTitle,
                         style = MaterialTheme.typography.titleSmall,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
@@ -316,6 +318,7 @@ internal fun DocumentShelfItem(
                             tint = accent,
                             modifier = Modifier.size(16.dp)
                         )
+                        SyncStatusDot(document.isSynced, Modifier.align(Alignment.BottomEnd).padding(3.dp))
                     }
                 }
                 Spacer(Modifier.width(12.dp))
@@ -343,6 +346,8 @@ internal fun DocumentShelfItem(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DocumentsListScreen(
+    isGridView: Boolean,
+    onToggleView: () -> Unit,
     store: DocumentStore,
     pdfExporter: DocumentPdfExporter,
     folders: List<FolderEntity>,
@@ -357,7 +362,6 @@ fun DocumentsListScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
-    var isGridView by remember { mutableStateOf(true) }
     var moveCandidate by remember { mutableStateOf<DocumentSummary?>(null) }
     var deleteCandidate by remember { mutableStateOf<DocumentSummary?>(null) }
     var pendingSaveDocId by rememberSaveable { mutableStateOf<String?>(null) }
@@ -386,7 +390,7 @@ fun DocumentsListScreen(
                     IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Library") }
                 },
                 actions = {
-                    IconButton(onClick = { isGridView = !isGridView }) {
+                    IconButton(onClick = onToggleView) {
                         Icon(
                             if (isGridView) Icons.AutoMirrored.Filled.ViewList else Icons.Default.GridView,
                             contentDescription = if (isGridView) "List view" else "Grid view"
@@ -596,7 +600,7 @@ fun DocumentEditorPane(
         containerColor = MaterialTheme.colorScheme.background,
         snackbarHost = { SnackbarHost(snackbarHostState) }
     ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).imePadding()) {
+        Column(Modifier.fillMaxSize().dismissKeyboardOnOutsideTouch().padding(padding).imePadding()) {
             val activeTabId = doc?.id ?: tabsState.activeNotebookId.orEmpty()
             if (tabsState.tabs.isNotEmpty()) {
                 EditorTabBar(
