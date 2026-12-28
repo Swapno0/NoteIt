@@ -171,6 +171,9 @@ interface PageDao {
     @Query("SELECT contentJson FROM pages WHERE contentJson LIKE '@file:sync-%'")
     suspend fun stagedPageReferences(): List<String>
 
+    @Query("SELECT contentJson FROM pages WHERE contentJson LIKE '@file:%'")
+    suspend fun allExternalPageReferences(): List<String>
+
     @Query("SELECT DISTINCT notebookId FROM pages")
     suspend fun notebookIdsWithPages(): List<String>
 

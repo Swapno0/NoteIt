@@ -40,6 +40,9 @@ enum class LibraryFilter(val label: String) {
     TRASH("Trash")
 }
 
+internal fun effectiveFolderIdForItem(folderId: String?, activeFolderIds: Set<String>): String? =
+    folderId?.takeIf { it in activeFolderIds }
+
 enum class SortOption(val label: String) {
     UPDATED("Recently Modified"),
     OPENED("Recently Opened"),
@@ -153,7 +156,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val breadcrumbs = buildBreadcrumbs(effectiveFolderId, folderMap)
 
         val childFolders = if (params.filter == LibraryFilter.HOME && params.query.isBlank()) {
-            allFolders.filter { it.parentFolderId == effectiveFolderId }
+            allFolders.filter { effectiveFolderIdForItem(it.parentFolderId, folderMap.keys) == effectiveFolderId }
         } else emptyList()
 
         val source = when (params.filter) {
@@ -168,7 +171,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                 } else if (params.query.isNotBlank()) {
                     allNotebooks
                 } else {
-                    allNotebooks.filter { it.folderId == null && !it.isHiddenFromHome() }
+                    allNotebooks.filter { effectiveFolderIdForItem(it.folderId, folderMap.keys) == null && !it.isHiddenFromHome() }
                 }
             }
         }
@@ -216,7 +219,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             trashCount = trash.size + allTrashedDocuments.size,
             hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY } ||
                 allTrashedDocuments.any { it.title.endsWith(" (Offline edits)") },
-            homeCount = allNotebooks.count { it.folderId == null && !it.isHiddenFromHome() },
+            homeCount = allNotebooks.count { effectiveFolderIdForItem(it.folderId, folderMap.keys) == null && !it.isHiddenFromHome() },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },
             pdfCount = allNotebooks.count { it.pdfFileName != null },

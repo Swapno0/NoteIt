@@ -76,7 +76,7 @@ class NoteRepository(
 
     var onLocalDataChanged: (() -> Unit)? = null
 
-    private fun notifyChanged() {
+    internal fun notifyChanged() {
         onLocalDataChanged?.invoke()
     }
 
@@ -390,7 +390,10 @@ class NoteRepository(
         }
         (pages.mapNotNull { it.pdfFileName } + listOfNotNull(nb.pdfFileName)).distinct().forEach {
             File(pdfDir, it).delete()
+            File(pdfDir, "$it.part").delete()
+            File(pdfDir, "$it.part.meta").delete()
         }
+        com.noteit.app.sync.RestoreStagingCache(context.filesDir).clearNotebook(id)
         nb.thumbnailPath?.let { File(it).delete() }
         if (candidates.isNotEmpty()) deleteUnreferencedImages(candidates)
     }
@@ -435,9 +438,47 @@ class NoteRepository(
         if (files.isEmpty()) return@withContext 0
         val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
         val referenced = collectAllReferencedImageFileNames() ?: return@withContext 0
+        val partCutoffMs = System.currentTimeMillis() - com.noteit.app.sync.RestoreStagingCache.DEFAULT_MAX_AGE_MS
         var deleted = 0
         for (file in files) {
-            if (file.isFile && file.lastModified() < cutoffMs && file.name !in referenced) {
+            if (!file.isFile) continue
+            if ((file.name.endsWith(".part") || file.name.endsWith(".part.meta")) && file.lastModified() >= partCutoffMs) {
+                continue
+            }
+            if (file.lastModified() < cutoffMs && file.name !in referenced) {
+                if (file.delete()) deleted++
+            }
+        }
+        deleted
+    }
+
+    /**
+     * Deletes PDF files in [pdfDir] no longer referenced by any notebook or page row.
+     * Skips `.part`/`.part.meta` partial downloads (managed separately by TTL pruning).
+     */
+    suspend fun cleanupOrphanedPdfs(): Int = withContext(Dispatchers.IO) {
+        val files = pdfDir.listFiles() ?: return@withContext 0
+        if (files.isEmpty()) return@withContext 0
+        val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
+        val referenced = HashSet<String>()
+        runCatching {
+            val sqlDb = db.openHelper.readableDatabase
+            sqlDb.query("SELECT DISTINCT pdfFileName FROM notebooks WHERE pdfFileName IS NOT NULL AND pdfFileName != ''").use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getString(0)?.let { referenced.add(it) }
+                }
+            }
+            sqlDb.query("SELECT DISTINCT pdfFileName FROM pages WHERE pdfFileName IS NOT NULL AND pdfFileName != ''").use { cursor ->
+                while (cursor.moveToNext()) {
+                    cursor.getString(0)?.let { referenced.add(it) }
+                }
+            }
+        }.getOrElse { return@withContext 0 }
+        var deleted = 0
+        for (file in files) {
+            if (!file.isFile) continue
+            if (file.name.endsWith(".part") || file.name.endsWith(".part.meta")) continue
+            if (file.lastModified() < cutoffMs && file.name !in referenced) {
                 if (file.delete()) deleted++
             }
         }
@@ -895,6 +936,19 @@ class NoteRepository(
             pageDao.insertDownloaded(pages)
         }
         notebookDao.putBase(NotebookBase(synced.id, fingerprints))
+    }
+
+    suspend fun insertStandaloneConflictCopy(
+        notebook: NotebookEntity,
+        pages: List<PageEntity>,
+        canApply: () -> Boolean
+    ) = db.withTransaction {
+        check(canApply()) { "Notebook sync deferred while editing." }
+        check(pages.isNotEmpty() && pages.all { it.notebookId == notebook.id }) {
+            "Invalid conflict copy pages."
+        }
+        notebookDao.upsert(notebook)
+        pageDao.insertDownloaded(pages)
     }
 
     suspend fun updateNotebookDrivePdfFileId(id: String, drivePdfFileId: String?) {

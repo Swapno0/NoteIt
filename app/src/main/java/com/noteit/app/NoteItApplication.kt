@@ -58,8 +58,9 @@ class NoteItApplication : Application() {
         appScope.launch {
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
-            PageContentStorage.collectStagedFiles { container.database.pageDao().stagedPageReferences() }
+            PageContentStorage.collectOrphanedPageFiles(liveRefs = { container.database.pageDao().allExternalPageReferences() })
             container.noteRepository.cleanupOrphanedImages()
+            container.noteRepository.cleanupOrphanedPdfs()
             cleanupStaleCacheFiles()
             NoteItDatabase.seedIfNeeded(container.database)
             val prefs = container.preferencesRepository.current()
@@ -100,6 +101,10 @@ class NoteItApplication : Application() {
                     }
                 }
             }
+        }
+        runCatching {
+            com.noteit.app.sync.RestoreStagingCache(filesDir).pruneStale(nowMs = now)
+            com.noteit.app.sync.RestoreStagingCache.pruneStalePartialDownloads(File(filesDir, "pdfs"), nowMs = now)
         }
         PageBinaryCache.pruneDiskCache()
         if (::container.isInitialized) {

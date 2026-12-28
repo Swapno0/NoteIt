@@ -12,8 +12,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.URLEncoder
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.util.concurrent.TimeUnit
 
@@ -44,6 +48,17 @@ private data class DriveMetadataPayload(
     val trashed: Boolean? = null
 )
 
+@Serializable
+internal data class ResumableUploadSession(
+    val sessionUri: String,
+    val fileLength: Long,
+    val lastModifiedMs: Long,
+    val name: String,
+    val existingFileId: String? = null,
+    val parentId: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
 class DriveApiException(val code: Int, override val message: String) : Exception(message)
 
 class GoogleDriveApiClient(
@@ -51,16 +66,59 @@ class GoogleDriveApiClient(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(60, TimeUnit.SECONDS)
-        .build()
+        .build(),
+    private val baseUrl: String = BASE_URL,
+    private val uploadUrl: String = UPLOAD_URL
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    internal data class ContentRangeSpec(
+        val start: Long,
+        val end: Long,
+        val totalLength: Long?
+    )
 
     companion object {
         private const val BASE_URL = "https://www.googleapis.com/drive/v3"
         private const val UPLOAD_URL = "https://www.googleapis.com/upload/drive/v3"
         private const val FIELDS = "id,name,mimeType,parents,modifiedTime,version,trashed,appProperties"
         const val RESUMABLE_CHUNK_SIZE = 4 * 1024 * 1024 // 4 MiB (multiple of 256 KiB)
+        const val MAX_UPLOAD_SESSION_AGE_MS = 6L * 24L * 60L * 60L * 1000L
+
+        // Parses an HTTP Content-Range header such as "bytes 100-999/1000" or unknown-total range with "*".
+        internal fun parseContentRange(header: String?): ContentRangeSpec? {
+            if (header.isNullOrBlank()) return null
+            val trimmed = header.trim()
+            if (!trimmed.startsWith("bytes ", ignoreCase = true)) return null
+            val spec = trimmed.substring(6).trim()
+            val slashIdx = spec.indexOf('/')
+            if (slashIdx <= 0 || slashIdx + 1 >= spec.length) return null
+            val rangePart = spec.substring(0, slashIdx).trim()
+            val totalPart = spec.substring(slashIdx + 1).trim()
+            val dashIdx = rangePart.indexOf('-')
+            if (dashIdx <= 0 || dashIdx + 1 >= rangePart.length) return null
+            val start = rangePart.substring(0, dashIdx).trim().toLongOrNull() ?: return null
+            val end = rangePart.substring(dashIdx + 1).trim().toLongOrNull() ?: return null
+            if (start < 0L || end < start) return null
+            val total = if (totalPart == "*") {
+                null
+            } else {
+                val parsed = totalPart.toLongOrNull() ?: return null
+                if (parsed <= end) return null
+                parsed
+            }
+            return ContentRangeSpec(start = start, end = end, totalLength = total)
+        }
+
+        // Parses a 416 Range Not Satisfiable Content-Range header carrying an unknown range and total length.
+        internal fun parseUnsatisfiableRangeTotal(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val trimmed = header.trim()
+            if (!trimmed.startsWith("bytes */", ignoreCase = true)) return null
+            val totalStr = trimmed.substring(8).trim()
+            return totalStr.toLongOrNull()?.takeIf { it >= 0L }
+        }
 
         /**
          * Parses a Drive resumable upload `Range` header such as `"bytes=0-4194303"`
@@ -229,6 +287,41 @@ class GoogleDriveApiClient(
         }
     }
 
+    private fun persistUploadSession(file: File, session: ResumableUploadSession) {
+        val parent = file.parentFile
+        if (parent != null && !parent.exists()) parent.mkdirs()
+        val tmp = File(parent, "${file.name}.tmp")
+        tmp.writeText(json.encodeToString(session))
+        moveAtomically(tmp, file)
+    }
+
+    private fun loadMatchingUploadSession(
+        file: File,
+        totalSize: Long,
+        lastModifiedMs: Long,
+        name: String,
+        existingFileId: String?,
+        parentId: String?
+    ): ResumableUploadSession? {
+        if (!file.isFile) return null
+        val session = runCatching {
+            json.decodeFromString<ResumableUploadSession>(file.readText())
+        }.getOrNull()
+        val valid = session != null &&
+            session.sessionUri.isNotBlank() &&
+            session.fileLength == totalSize &&
+            session.lastModifiedMs == lastModifiedMs &&
+            session.name == name &&
+            session.existingFileId == existingFileId &&
+            session.parentId == parentId &&
+            System.currentTimeMillis() - session.createdAtMs <= MAX_UPLOAD_SESSION_AGE_MS
+        if (!valid) {
+            file.delete()
+            return null
+        }
+        return session
+    }
+
     suspend fun uploadFileResumable(
         token: String,
         existingFileId: String?,
@@ -238,105 +331,211 @@ class GoogleDriveApiClient(
         file: File,
         appProperties: Map<String, String>,
         expectedRevision: String? = null,
-        canContinue: () -> Boolean = { true }
+        canContinue: () -> Boolean = { true },
+        sessionFile: File? = null,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): RemoteDriveItem = withContext(Dispatchers.IO) {
         val totalSize = file.length().coerceAtLeast(0L)
-        val meta = DriveMetadataPayload(
-            name = name,
-            mimeType = if (existingFileId == null) mimeType else null,
-            parents = if (existingFileId == null && parentId != null) listOf(parentId) else null,
-            appProperties = appProperties
-        )
-        val initUrl = if (existingFileId == null) {
-            "$UPLOAD_URL/files?uploadType=resumable&fields=$FIELDS"
-        } else {
-            "$UPLOAD_URL/files/$existingFileId?uploadType=resumable&fields=$FIELDS"
-        }
-        val initBody = json.encodeToString(meta).toRequestBody(jsonMediaType)
-        val initReqBuilder = Request.Builder()
-            .url(initUrl)
-            .header("Authorization", "Bearer $token")
-            .header("X-Upload-Content-Type", mimeType)
-            .header("X-Upload-Content-Length", totalSize.toString())
-        if (existingFileId != null && expectedRevision != null) {
-            val request = Request.Builder().url("$BASE_URL/files/$existingFileId?fields=$FIELDS")
-                .header("Authorization", "Bearer $token").build()
-            httpClient.newCall(request).execute().use { res ->
-                if (!res.isSuccessful) throw DriveApiException(res.code, "Could not verify remote revision")
-                val latest = json.decodeFromString<DriveFileDto>(res.body?.string().orEmpty()).toRemoteItem()
-                check(!latest.trashed && latest.revision == expectedRevision) { "Drive changed during sync. Retry to merge." }
-                res.header("ETag")?.let { initReqBuilder.header("If-Match", it) }
-            }
-        }
-        val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
-
-        val sessionUri = httpClient.newCall(initReq).execute().use { res ->
-            if (!res.isSuccessful) {
-                val body = res.body?.string().orEmpty()
-                throw DriveApiException(res.code, "Resumable upload init failed (${res.code}): $body")
-            }
-            res.header("Location")?.takeIf { it.isNotBlank() }
-                ?: throw DriveApiException(res.code, "Resumable upload missing Location header")
-        }
-
+        val lastModifiedMs = file.lastModified()
         val mediaType = mimeType.toMediaType()
-        if (totalSize == 0L) {
-            val req = Request.Builder()
-                .url(sessionUri)
-                .header("Content-Range", "bytes */0")
-                .put(ByteArray(0).toRequestBody(mediaType))
-                .build()
-            return@withContext httpClient.newCall(req).execute().use { res ->
-                val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw DriveApiException(res.code, "Empty resumable upload failed (${res.code}): $body")
-                json.decodeFromString<DriveFileDto>(body).toRemoteItem()
-            }
-        }
 
-        val chunkBufSize = minOf(RESUMABLE_CHUNK_SIZE.toLong(), totalSize).toInt().coerceAtLeast(1)
-        val buffer = ByteArray(chunkBufSize)
-        var offset = 0L
+        for (sessionAttempt in 0..1) {
+            var sessionUri: String? = null
+            var offset = 0L
+            var resumedSession = false
 
-        RandomAccessFile(file, "r").use { raf ->
-            while (offset < totalSize) {
-                check(canContinue()) { "Upload paused" }
-                raf.seek(offset)
-                val remaining = (totalSize - offset).coerceAtMost(buffer.size.toLong()).toInt()
-                var bytesRead = 0
-                while (bytesRead < remaining) {
-                    val r = raf.read(buffer, bytesRead, remaining - bytesRead)
-                    if (r < 0) break
-                    bytesRead += r
-                }
-                if (bytesRead <= 0) break
-
-                val rangeEnd = offset + bytesRead - 1L
-                val chunkReq = Request.Builder()
-                    .url(sessionUri)
-                    .header("Content-Range", "bytes $offset-$rangeEnd/$totalSize")
-                    .put(buffer.toRequestBody(mediaType, 0, bytesRead))
-                    .build()
-
-                val completedItem = httpClient.newCall(chunkReq).execute().use { res ->
-                    when {
-                        res.code == 308 -> {
-                            val ackEnd = parseResumableRangeEnd(res.header("Range"))
-                            check(ackEnd != null && ackEnd in offset..rangeEnd) { "Drive did not confirm the upload. Retry required." }
-                            offset = ackEnd + 1L
-                            null
-                        }
-                        res.isSuccessful -> {
-                            val body = res.body?.string().orEmpty()
-                            json.decodeFromString<DriveFileDto>(body).toRemoteItem()
-                        }
-                        else -> {
-                            val body = res.body?.string().orEmpty()
-                            throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+            if (sessionAttempt == 0 && sessionFile != null && expectedRevision == null && totalSize > 0L) {
+                val saved = loadMatchingUploadSession(
+                    file = sessionFile,
+                    totalSize = totalSize,
+                    lastModifiedMs = lastModifiedMs,
+                    name = name,
+                    existingFileId = existingFileId,
+                    parentId = parentId
+                )
+                if (saved != null) {
+                    check(canContinue()) { "Upload paused" }
+                    val probeReq = Request.Builder()
+                        .url(saved.sessionUri)
+                        .header("Content-Range", "bytes */$totalSize")
+                        .put(ByteArray(0).toRequestBody(mediaType))
+                        .build()
+                    val probeResult = httpClient.newCall(probeReq).execute().use { res ->
+                        when {
+                            res.code == 308 -> {
+                                val rangeHeader = res.header("Range")
+                                if (rangeHeader == null) {
+                                    sessionUri = saved.sessionUri
+                                    offset = 0L
+                                    resumedSession = true
+                                } else {
+                                    val ackEnd = parseResumableRangeEnd(rangeHeader)
+                                    if (ackEnd != null && ackEnd in 0 until totalSize) {
+                                        sessionUri = saved.sessionUri
+                                        offset = ackEnd + 1L
+                                        resumedSession = true
+                                    } else {
+                                        sessionFile.delete()
+                                    }
+                                }
+                                null
+                            }
+                            res.isSuccessful -> {
+                                sessionFile.delete()
+                                onProgressBytes?.invoke(totalSize)
+                                val body = res.body?.string().orEmpty()
+                                json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+                            }
+                            res.code == 404 || res.code == 410 -> {
+                                sessionFile.delete()
+                                null
+                            }
+                            else -> {
+                                val body = res.body?.string().orEmpty()
+                                throw DriveApiException(res.code, "Resumable upload status check failed (${res.code}): $body")
+                            }
                         }
                     }
+                    if (probeResult != null) return@withContext probeResult
                 }
-                if (completedItem != null) return@withContext completedItem
             }
+
+            if (sessionUri == null) {
+                val meta = DriveMetadataPayload(
+                    name = name,
+                    mimeType = if (existingFileId == null) mimeType else null,
+                    parents = if (existingFileId == null && parentId != null) listOf(parentId) else null,
+                    appProperties = appProperties
+                )
+                val initUrl = if (existingFileId == null) {
+                    "$uploadUrl/files?uploadType=resumable&fields=$FIELDS"
+                } else {
+                    "$uploadUrl/files/$existingFileId?uploadType=resumable&fields=$FIELDS"
+                }
+                val initBody = json.encodeToString(meta).toRequestBody(jsonMediaType)
+                val initReqBuilder = Request.Builder()
+                    .url(initUrl)
+                    .header("Authorization", "Bearer $token")
+                    .header("X-Upload-Content-Type", mimeType)
+                    .header("X-Upload-Content-Length", totalSize.toString())
+                if (existingFileId != null && expectedRevision != null) {
+                    val request = Request.Builder().url("$baseUrl/files/$existingFileId?fields=$FIELDS")
+                        .header("Authorization", "Bearer $token").build()
+                    httpClient.newCall(request).execute().use { res ->
+                        if (!res.isSuccessful) throw DriveApiException(res.code, "Could not verify remote revision")
+                        val latest = json.decodeFromString<DriveFileDto>(res.body?.string().orEmpty()).toRemoteItem()
+                        check(!latest.trashed && latest.revision == expectedRevision) { "Drive changed during sync. Retry to merge." }
+                        res.header("ETag")?.let { initReqBuilder.header("If-Match", it) }
+                    }
+                }
+                val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
+
+                sessionUri = httpClient.newCall(initReq).execute().use { res ->
+                    if (!res.isSuccessful) {
+                        val body = res.body?.string().orEmpty()
+                        throw DriveApiException(res.code, "Resumable upload init failed (${res.code}): $body")
+                    }
+                    res.header("Location")?.takeIf { it.isNotBlank() }
+                        ?: throw DriveApiException(res.code, "Resumable upload missing Location header")
+                }
+                offset = 0L
+                resumedSession = false
+                if (sessionFile != null && expectedRevision == null && totalSize > 0L) {
+                    persistUploadSession(
+                        sessionFile,
+                        ResumableUploadSession(
+                            sessionUri = sessionUri,
+                            fileLength = totalSize,
+                            lastModifiedMs = lastModifiedMs,
+                            name = name,
+                            existingFileId = existingFileId,
+                            parentId = parentId
+                        )
+                    )
+                }
+            }
+
+            val activeSessionUri = sessionUri
+            if (totalSize == 0L) {
+                val req = Request.Builder()
+                    .url(activeSessionUri)
+                    .header("Content-Range", "bytes */0")
+                    .put(ByteArray(0).toRequestBody(mediaType))
+                    .build()
+                return@withContext httpClient.newCall(req).execute().use { res ->
+                    val body = res.body?.string().orEmpty()
+                    if (!res.isSuccessful) throw DriveApiException(res.code, "Empty resumable upload failed (${res.code}): $body")
+                    sessionFile?.delete()
+                    onProgressBytes?.invoke(0L)
+                    json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+                }
+            }
+
+            val chunkBufSize = minOf(RESUMABLE_CHUNK_SIZE.toLong(), totalSize).toInt().coerceAtLeast(1)
+            val buffer = ByteArray(chunkBufSize)
+            var restartSession = false
+
+            if (offset > 0L) {
+                onProgressBytes?.invoke(offset)
+            }
+
+            RandomAccessFile(file, "r").use { raf ->
+                while (offset < totalSize) {
+                    check(canContinue()) { "Upload paused" }
+                    raf.seek(offset)
+                    val remaining = (totalSize - offset).coerceAtMost(buffer.size.toLong()).toInt()
+                    var bytesRead = 0
+                    while (bytesRead < remaining) {
+                        val r = raf.read(buffer, bytesRead, remaining - bytesRead)
+                        if (r < 0) break
+                        bytesRead += r
+                    }
+                    if (bytesRead <= 0) break
+
+                    val rangeEnd = offset + bytesRead - 1L
+                    val chunkReq = Request.Builder()
+                        .url(activeSessionUri)
+                        .header("Content-Range", "bytes $offset-$rangeEnd/$totalSize")
+                        .put(buffer.toRequestBody(mediaType, 0, bytesRead))
+                        .build()
+
+                    val completedItem = httpClient.newCall(chunkReq).execute().use { res ->
+                        when {
+                            res.code == 308 -> {
+                                val ackEnd = parseResumableRangeEnd(res.header("Range"))
+                                check(ackEnd != null && ackEnd in offset..rangeEnd) { "Drive did not confirm the upload. Retry required." }
+                                offset = ackEnd + 1L
+                                onProgressBytes?.invoke(offset)
+                                null
+                            }
+                            res.isSuccessful -> {
+                                sessionFile?.delete()
+                                onProgressBytes?.invoke(totalSize)
+                                val body = res.body?.string().orEmpty()
+                                json.decodeFromString<DriveFileDto>(body).toRemoteItem()
+                            }
+                            res.code == 404 || res.code == 410 -> {
+                                sessionFile?.delete()
+                                if (resumedSession && sessionAttempt == 0) {
+                                    restartSession = true
+                                    null
+                                } else {
+                                    val body = res.body?.string().orEmpty()
+                                    throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+                                }
+                            }
+                            else -> {
+                                val body = res.body?.string().orEmpty()
+                                throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+                            }
+                        }
+                    }
+                    if (completedItem != null) return@withContext completedItem
+                    if (restartSession) break
+                }
+            }
+            if (restartSession) continue
+            throw DriveApiException(500, "Resumable upload ended before server returned completion metadata")
         }
         throw DriveApiException(500, "Resumable upload ended before server returned completion metadata")
     }
@@ -349,7 +548,9 @@ class GoogleDriveApiClient(
         file: File,
         appProperties: Map<String, String>,
         expectedRevision: String? = null,
-        canContinue: () -> Boolean = { true }
+        canContinue: () -> Boolean = { true },
+        sessionFile: File? = null,
+        onProgressBytes: ((Long) -> Unit)? = null
     ): RemoteDriveItem = uploadFileResumable(
         token = token,
         existingFileId = existingFileId,
@@ -359,68 +560,213 @@ class GoogleDriveApiClient(
         file = file,
         appProperties = appProperties,
         expectedRevision = expectedRevision,
-        canContinue = canContinue
+        canContinue = canContinue,
+        sessionFile = sessionFile,
+        onProgressBytes = onProgressBytes
     )
+
+    private fun moveAtomically(source: File, dest: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                dest.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE
+            )
+        } catch (_: AtomicMoveNotSupportedException) {
+            Files.move(
+                source.toPath(),
+                dest.toPath(),
+                StandardCopyOption.REPLACE_EXISTING
+            )
+        } catch (_: Exception) {
+            source.copyTo(dest, overwrite = true)
+            source.delete()
+        }
+    }
 
     suspend fun downloadFileToFile(
         token: String,
         fileId: String,
         destFile: File,
         canContinue: () -> Boolean = { true },
-        onProgressBytes: ((Long) -> Unit)? = null
+        onProgressBytes: ((Long) -> Unit)? = null,
+        resume: Boolean = false,
+        remoteVersion: String? = null
     ): Boolean = withContext(Dispatchers.IO) {
         val parent = destFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
         val tempFile = File(parent, "${destFile.name}.part")
-        val req = Request.Builder()
-            .url("$BASE_URL/files/$fileId?alt=media")
-            .header("Authorization", "Bearer $token")
-            .get()
-            .build()
+        val metaFile = File(parent, "${destFile.name}.part.meta")
+        val resumeKey = "$fileId|${remoteVersion.orEmpty()}"
+
+        var resumeOffset = 0L
+        if (resume) {
+            val savedKey = if (metaFile.isFile) runCatching { metaFile.readText().trim() }.getOrNull() else null
+            if (tempFile.isFile && tempFile.length() > 0L && savedKey == resumeKey) {
+                resumeOffset = tempFile.length()
+            } else {
+                tempFile.delete()
+                metaFile.delete()
+            }
+        } else {
+            tempFile.delete()
+            metaFile.delete()
+        }
 
         var succeeded = false
         try {
-            httpClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) {
-                    throw DriveApiException(res.code, "Download failed (${res.code})")
+            val reportStepBytes = 256L * 1024L
+            for (attempt in 0..1) {
+                check(canContinue()) { "Download paused" }
+                val reqBuilder = Request.Builder()
+                    .url("$baseUrl/files/$fileId?alt=media")
+                    .header("Authorization", "Bearer $token")
+                    .get()
+                if (resume && resumeOffset > 0L) {
+                    reqBuilder.header("Range", "bytes=$resumeOffset-")
                 }
-                val bodyStream = res.body?.byteStream() ?: return@withContext false
-                bodyStream.use { input ->
-                    FileOutputStream(tempFile).use { output ->
-                        val buffer = ByteArray(64 * 1024)
-                        var totalBytes = 0L
-                        var lastReportedBytes = 0L
-                        val reportStepBytes = 256L * 1024L
-                        while (true) {
-                            check(canContinue()) { "Download paused" }
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            output.write(buffer, 0, n)
-                            totalBytes += n
-                            if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
-                                lastReportedBytes = totalBytes
-                                onProgressBytes(totalBytes)
+
+                var retryFromScratch = false
+                var completedVia416 = false
+                httpClient.newCall(reqBuilder.build()).execute().use { res ->
+                    when {
+                        res.code == 416 && resume && resumeOffset > 0L -> {
+                            val serverTotal = parseUnsatisfiableRangeTotal(res.header("Content-Range"))
+                            if (serverTotal != null && serverTotal == resumeOffset && tempFile.length() == serverTotal) {
+                                moveAtomically(tempFile, destFile)
+                                metaFile.delete()
+                                onProgressBytes?.invoke(serverTotal)
+                                succeeded = destFile.exists()
+                                completedVia416 = true
+                            } else if (attempt == 0) {
+                                tempFile.delete()
+                                metaFile.delete()
+                                resumeOffset = 0L
+                                retryFromScratch = true
+                            } else {
+                                tempFile.delete()
+                                metaFile.delete()
+                                throw DriveApiException(416, "Download range mismatch (416)")
                             }
                         }
-                        if (onProgressBytes != null && totalBytes > 0L && totalBytes != lastReportedBytes) {
-                            onProgressBytes(totalBytes)
+
+                        res.code == 206 -> {
+                            val spec = parseContentRange(res.header("Content-Range"))
+                            if (!resume || spec == null || spec.start != resumeOffset) {
+                                tempFile.delete()
+                                metaFile.delete()
+                                resumeOffset = 0L
+                                if (attempt == 0) {
+                                    retryFromScratch = true
+                                } else {
+                                    throw DriveApiException(206, "Invalid partial content range")
+                                }
+                            } else {
+                                val body = res.body ?: return@withContext false
+                                val bodyContentLen = body.contentLength().takeIf { it >= 0L }
+                                onProgressBytes?.invoke(resumeOffset)
+                                var sessionBytes = 0L
+                                var lastReportedBytes = resumeOffset
+                                body.byteStream().use { input ->
+                                    FileOutputStream(tempFile, true).use { output ->
+                                        val buffer = ByteArray(64 * 1024)
+                                        while (true) {
+                                            check(canContinue()) { "Download paused" }
+                                            val n = input.read(buffer)
+                                            if (n < 0) break
+                                            output.write(buffer, 0, n)
+                                            sessionBytes += n
+                                            val totalBytes = resumeOffset + sessionBytes
+                                            if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
+                                                lastReportedBytes = totalBytes
+                                                onProgressBytes(totalBytes)
+                                            }
+                                        }
+                                        val finalBytes = resumeOffset + sessionBytes
+                                        if (onProgressBytes != null && finalBytes > 0L && finalBytes != lastReportedBytes) {
+                                            onProgressBytes(finalBytes)
+                                        }
+                                        output.flush()
+                                        output.fd.sync()
+                                    }
+                                }
+                                val expectedSessionBytes = bodyContentLen ?: (spec.end - spec.start + 1L)
+                                if (sessionBytes != expectedSessionBytes ||
+                                    (spec.totalLength != null && tempFile.length() != spec.totalLength)
+                                ) {
+                                    throw IOException("Incomplete download (${tempFile.length()} bytes received)")
+                                }
+                            }
                         }
-                        output.flush()
+
+                        res.code == 200 -> {
+                            val body = res.body ?: return@withContext false
+                            val expectedBytes = body.contentLength().takeIf { it >= 0L }
+                            resumeOffset = 0L
+                            if (resume) {
+                                metaFile.writeText(resumeKey)
+                            }
+                            var totalBytes = 0L
+                            var lastReportedBytes = 0L
+                            body.byteStream().use { input ->
+                                FileOutputStream(tempFile, false).use { output ->
+                                    val buffer = ByteArray(64 * 1024)
+                                    while (true) {
+                                        check(canContinue()) { "Download paused" }
+                                        val n = input.read(buffer)
+                                        if (n < 0) break
+                                        output.write(buffer, 0, n)
+                                        totalBytes += n
+                                        if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
+                                            lastReportedBytes = totalBytes
+                                            onProgressBytes(totalBytes)
+                                        }
+                                    }
+                                    if (onProgressBytes != null && totalBytes > 0L && totalBytes != lastReportedBytes) {
+                                        onProgressBytes(totalBytes)
+                                    }
+                                    output.flush()
+                                    output.fd.sync()
+                                }
+                            }
+                            if (expectedBytes != null && totalBytes != expectedBytes) {
+                                throw IOException("Incomplete download ($totalBytes/$expectedBytes bytes)")
+                            }
+                        }
+
+                        else -> {
+                            if (res.code == 404 || res.code == 410) {
+                                tempFile.delete()
+                                metaFile.delete()
+                            }
+                            throw DriveApiException(res.code, "Download failed (${res.code})")
+                        }
                     }
                 }
+
+                if (completedVia416) {
+                    return@withContext succeeded
+                }
+                if (retryFromScratch) {
+                    continue
+                }
+
+                moveAtomically(tempFile, destFile)
+                metaFile.delete()
+                succeeded = destFile.exists()
+                return@withContext succeeded
             }
-            if (destFile.exists() && !destFile.delete()) {
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-            } else if (!tempFile.renameTo(destFile)) {
-                tempFile.copyTo(destFile, overwrite = true)
-                tempFile.delete()
-            }
-            succeeded = destFile.exists()
-            succeeded
+            false
         } finally {
-            if (!succeeded && tempFile.exists()) {
-                tempFile.delete()
+            if (!succeeded) {
+                if (!resume) {
+                    tempFile.delete()
+                    metaFile.delete()
+                } else if (tempFile.exists() && tempFile.length() == 0L) {
+                    tempFile.delete()
+                    metaFile.delete()
+                }
             }
         }
     }

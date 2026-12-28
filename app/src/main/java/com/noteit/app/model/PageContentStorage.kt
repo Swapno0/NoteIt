@@ -199,6 +199,26 @@ object PageContentStorage {
         candidates.filterNot { it.name in live }.forEach { it.delete() }
     }
 
+    internal suspend fun collectOrphanedPageFiles(
+        liveRefs: suspend () -> List<String>,
+        maxAgeMs: Long = 24 * 60 * 60 * 1000L
+    ): Int {
+        val cutoff = System.currentTimeMillis() - maxAgeMs
+        val candidates = pagesDir?.listFiles { file ->
+            file.isFile &&
+                (file.name.endsWith(JSON_GZIP_EXT) || file.name.endsWith(BINARY_GZIP_EXT)) &&
+                file.lastModified() < cutoff
+        } ?: return 0
+        if (candidates.isEmpty()) return 0
+        val live = runCatching { liveRefs() }.getOrElse { return 0 }
+            .mapTo(hashSetOf(), ::fileNameFromRef)
+        var deleted = 0
+        for (file in candidates) {
+            if (file.name !in live && file.delete()) deleted++
+        }
+        return deleted
+    }
+
     /**
      * Writes canonical page content directly as a crash-safe GZIP-compressed `NIB1` binary file.
      * Deletes any superseded legacy `.json.gz` only after the new binary file is atomically in place.

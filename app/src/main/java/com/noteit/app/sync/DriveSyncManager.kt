@@ -344,8 +344,9 @@ class DriveSyncManager(
             var token: String? = null
             var finishedCleanly = false
             try {
-                token = authManager.getAccessToken(prefs.googleAccountEmail)
-                if (token.isNullOrBlank()) {
+                val initialToken = authManager.getAccessToken(prefs.googleAccountEmail)
+                token = initialToken
+                if (initialToken.isNullOrBlank()) {
                     _uiState.value = SyncUiState(
                         isSyncing = false,
                         lastError = "Unable to obtain Google Drive access token. Please reconnect in Settings.",
@@ -355,20 +356,27 @@ class DriveSyncManager(
                     return@withLock false
                 }
 
-                val ok = try {
-                    executeSyncPass(token)
-                } catch (e: DriveApiException) {
-                    if (e.code == 401) {
-                        authManager.invalidateToken(token)
-                        val refreshed = authManager.getAccessToken(prefs.googleAccountEmail)
-                        if (refreshed.isNullOrBlank()) {
+                var currentToken: String = initialToken
+                var ok = false
+                var attempts = 0
+                while (true) {
+                    try {
+                        ok = executeSyncPass(currentToken)
+                        break
+                    } catch (e: DriveApiException) {
+                        if (e.code == 401 && attempts < 3) {
+                            attempts++
+                            authManager.invalidateToken(currentToken)
+                            val refreshed = authManager.getAccessToken(prefs.googleAccountEmail)
+                            if (refreshed.isNullOrBlank()) {
+                                throw e
+                            }
+                            currentToken = refreshed
+                            token = refreshed
+                            _uiState.value = _uiState.value.copy(progressMessage = "Refreshing Google Drive session…")
+                        } else {
                             throw e
                         }
-                        token = refreshed
-                        _uiState.value = _uiState.value.copy(progressMessage = "Refreshing Google Drive session…")
-                        executeSyncPass(refreshed)
-                    } else {
-                        throw e
                     }
                 }
                 finishedCleanly = true
@@ -387,7 +395,8 @@ class DriveSyncManager(
             } catch (e: Exception) {
                 if (!canApply()) {
                     pendingSyncAfterEdit = true
-                    _uiState.value = SyncUiState(progressMessage = "Sync deferred")
+                    if (manual) pendingManual = true
+                    _uiState.value = SyncUiState(progressMessage = "Sync paused — will resume")
                     finishedCleanly = true
                     return@withLock false
                 }
@@ -475,9 +484,15 @@ class DriveSyncManager(
 
         if (notebooks.recovered > 0) summary += " • Offline edits saved in Trash. Restore to keep separately."
         if (notebooks.conflicts > 0) summary += " • ${notebooks.conflicts} conflicting versions preserved"
-        if (notebooks.missing.isNotEmpty()) {
-            val error = "Drive copy missing or ambiguous. Local changes kept for: " +
-                notebooks.missing.take(3).joinToString()
+        if (notebooks.missing.isNotEmpty() || notebooks.failed.isNotEmpty()) {
+            val parts = mutableListOf<String>()
+            if (notebooks.missing.isNotEmpty()) {
+                parts.add("Drive copy missing or ambiguous. Local changes kept for: " + notebooks.missing.take(3).joinToString())
+            }
+            if (notebooks.failed.isNotEmpty()) {
+                parts.add("Some notebooks could not sync and will retry: " + notebooks.failed.take(3).joinToString())
+            }
+            val error = parts.joinToString(" • ")
             prefsRepo.setLastSync(now, error)
             _uiState.value = SyncUiState(lastError = error, progressMessage = summary)
             return false

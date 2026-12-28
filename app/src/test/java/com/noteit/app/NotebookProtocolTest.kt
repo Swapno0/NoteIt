@@ -4,6 +4,7 @@ import com.noteit.app.data.local.NotebookEntity
 import com.noteit.app.data.local.NotebookEvent
 import com.noteit.app.model.*
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -181,7 +182,8 @@ class NotebookProtocolTest {
                 bookmarkColorHex = p.bookmarkColorHex,
                 updatedAt = p.updatedAt,
                 pageHash = hash,
-                pageBlobName = NotebookFingerprint.pageBlobName(bundle.id, p.id, hash)
+                pageBlobName = NotebookFingerprint.pageBlobName(bundle.id, p.id, hash),
+                contentHash = NotebookFingerprint.pageContentHash(p)
             )
         }
         return NotebookManifestV2(
@@ -226,12 +228,17 @@ class NotebookProtocolTest {
         val competingSamePage = toManifest(original.copy(pages = listOf(pages[0].copy(bookmarkLabel = "There"), pages[1])))
         assertNull(mergeManifests(mBase, mLeft, competingSamePage))
         assertNull(mergeManifests(mBase, toManifest(left.copy(title = "Other")), mRight))
-        assertNull(mergeManifests(mBase, mLeft, toManifest(right.copy(pages = pages.take(1)))))
+
+        // Deleting an untouched page on one device while editing another page now merges cleanly.
+        val deletedUntouched = mergeManifests(mBase, mLeft, toManifest(right.copy(pages = pages.take(1))))!!
+        assertEquals(listOf("page0"), deletedUntouched.pages.map { it.id })
+        assertEquals("Here", deletedUntouched.pages.single().bookmarkLabel)
+        assertEquals("Renamed", deletedUntouched.title)
     }
 
     @Test fun deltaUploadAndOrphanCleanupOnlyTouchChangedOrUnusedBlobs() {
         val m = toManifest(original, images = listOf("keep.png"))
-        val p0Blob = RemoteDriveItem("b0", m.pages[0].pageBlobName, "application/gzip", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
+        val p0Blob = RemoteDriveItem("b0", m.pages[0].pageBlobName!!, "application/gzip", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
         val staleBlob = RemoteDriveItem("bs", "page.a.page0.deadbeef.nbin.gz", "application/gzip", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_PAGE)
         val keepImg = RemoteDriveItem("i0", NotebookFingerprint.imageBlobName("a", "keep.png"), "image/png", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_IMAGE)
         val staleImg = RemoteDriveItem("is", NotebookFingerprint.imageBlobName("a", "old.png"), "image/png", null, 1, false, "a", DriveSyncPlanner.KIND_NOTEBOOK_IMAGE)
@@ -259,5 +266,114 @@ class NotebookProtocolTest {
         assertTrue(selectCanonicalRemoteNotebook(listOf(manifest1, manifest2)).hasDuplicateConflict)
         assertTrue(selectCanonicalRemoteNotebook(listOf(file, v1b)).hasDuplicateConflict)
         assertEquals(file, selectCanonicalRemoteNotebook(listOf(file)).primary)
+    }
+
+    private fun sampleStroke(id: String = "s1") = InkStroke(
+        id = id,
+        toolType = ToolType.BALLPOINT,
+        colorArgb = 0xFF1E293B,
+        strokeWidth = 3f,
+        points = listOf(StrokePoint(10f, 10f, 0.5f, 1L), StrokePoint(30f, 30f, 0.5f, 2L))
+    )
+
+    private fun toSparseManifest(bundle: NotebookExportBundle, images: List<String> = emptyList()): NotebookManifestV2 {
+        val entries = bundle.pages.map { p ->
+            val hash = NotebookFingerprint.pageHash(p)
+            PageManifestEntry(
+                id = p.id,
+                pageIndex = p.pageIndex,
+                widthPt = p.widthPt,
+                heightPt = p.heightPt,
+                template = p.template,
+                paperColorHex = p.paperColorHex,
+                pdfPageIndex = p.pdfPageIndex,
+                pdfFileName = p.pdfFileName,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex,
+                updatedAt = p.updatedAt,
+                pageHash = hash,
+                pageBlobName = if (p.content.isEmpty) null else NotebookFingerprint.pageBlobName(bundle.id, p.id, hash),
+                contentHash = NotebookFingerprint.pageContentHash(p)
+            )
+        }
+        return toManifest(bundle, images).copy(pages = entries)
+    }
+
+    @Test fun sparseManifestSkipsBlankPageUploadsAndCleansClearedBlobs() {
+        val drawnBundle = original.copy(
+            pages = listOf(
+                pages[0].copy(content = PageContent(strokes = listOf(sampleStroke()))),
+                pages[1] // blank
+            )
+        )
+        val sparse = toSparseManifest(drawnBundle)
+        assertNotNull(sparse.pages[0].pageBlobName)
+        assertNull(sparse.pages[1].pageBlobName)
+        assertFalse(sparse.pages[0].isSparseEmpty())
+        assertTrue(sparse.pages[1].isSparseEmpty())
+
+        assertEquals(listOf("page0"), computePagesToUpload(sparse, emptySet()).map { it.id })
+
+        // Clearing page 0 back to blank removes its blob from the manifest and marks the remote blob as orphan
+        val oldRemoteBlob = RemoteDriveItem(
+            "old0", sparse.pages[0].pageBlobName!!, "application/gzip", null, 1, false, "a",
+            DriveSyncPlanner.KIND_NOTEBOOK_PAGE
+        )
+        val clearedManifest = toSparseManifest(original)
+        assertEquals(emptyList<PageManifestEntry>(), computePagesToUpload(clearedManifest, emptySet()))
+        val orphans = computeOrphanBlobsToDelete(clearedManifest, listOf(oldRemoteBlob), emptyList(), emptyList())
+        assertEquals(listOf("old0"), orphans.map { it.id })
+    }
+
+    @Test fun blankPageMetadataEditUpdatesHashWithoutRequiringBlobUpload() {
+        val ruledManifest = toSparseManifest(original)
+        val gridBundle = original.copy(pages = listOf(pages[0].copy(template = "GRID"), pages[1]))
+        val gridManifest = toSparseManifest(gridBundle)
+
+        val p0Ruled = ruledManifest.pages[0]
+        val p0Grid = gridManifest.pages[0]
+        assertNotEquals(p0Ruled.pageHash, p0Grid.pageHash)
+        assertTrue(p0Ruled.isSparseEmpty())
+        assertTrue(p0Grid.isSparseEmpty())
+        assertEquals(NotebookFingerprint.emptyPageHash(p0Ruled), p0Ruled.pageHash)
+        assertEquals(NotebookFingerprint.emptyPageHash(p0Grid), p0Grid.pageHash)
+        assertNull(p0Grid.pageBlobName)
+        assertTrue(computePagesToUpload(gridManifest, emptySet()).isEmpty())
+    }
+
+    @Test fun manifestJsonHandlesNullOmittedAndNonNullPageBlobName() {
+        val mixed = original.copy(
+            pages = listOf(
+                pages[0].copy(content = PageContent(strokes = listOf(sampleStroke()))),
+                pages[1]
+            )
+        )
+        val manifest = toSparseManifest(mixed)
+        val encoded = PageContentSerializer.json.encodeToString(manifest)
+        val decoded = PageContentSerializer.json.decodeFromString<NotebookManifestV2>(encoded)
+        assertEquals(manifest.pages[0].pageBlobName, decoded.pages[0].pageBlobName)
+        assertNull(decoded.pages[1].pageBlobName)
+
+        // Legacy or compact JSON with omitted pageBlobName key
+        val omittedJson = encoded.replace("\"pageBlobName\":null,", "").replace(",\"pageBlobName\":null", "")
+        val decodedOmitted = PageContentSerializer.json.decodeFromString<NotebookManifestV2>(omittedJson)
+        assertNull(decodedOmitted.pages[1].pageBlobName)
+        assertEquals(manifest.pages[0].pageBlobName, decodedOmitted.pages[0].pageBlobName)
+    }
+
+    @Test fun mergeManifestsSupportsSparseAndNonBlankPages() {
+        val drawnLeft = original.copy(
+            pages = listOf(pages[0].copy(content = PageContent(strokes = listOf(sampleStroke()))), pages[1])
+        )
+        val metaRight = original.copy(
+            pages = listOf(pages[0], pages[1].copy(template = "DOT_GRID"))
+        )
+        val mLeft = toSparseManifest(drawnLeft)
+        val mRight = toSparseManifest(metaRight)
+        val merged = mergeManifests(base, mLeft, mRight)!!
+
+        assertEquals(mLeft.pages[0].pageBlobName, merged.pages.first { it.id == "page0" }.pageBlobName)
+        assertNull(merged.pages.first { it.id == "page1" }.pageBlobName)
+        assertEquals("DOT_GRID", merged.pages.first { it.id == "page1" }.template)
     }
 }

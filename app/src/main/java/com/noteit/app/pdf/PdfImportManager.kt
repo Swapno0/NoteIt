@@ -89,8 +89,11 @@ class PdfImportManager(
             )
         }
 
-        db.notebookDao().upsert(notebook)
-        db.pageDao().upsertAll(pages)
+        db.withTransaction {
+            db.notebookDao().upsert(notebook)
+            db.pageDao().upsertAll(pages)
+        }
+        repository.notifyChanged()
         notebook
     }
 

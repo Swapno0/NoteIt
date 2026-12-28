@@ -36,6 +36,7 @@ internal class NotebookSync(
     private val canApply: () -> Boolean
 ) {
     private val json = PageContentSerializer.json
+    private val restoreStaging = RestoreStagingCache(context.filesDir)
     private val pendingPrefs by lazy {
         context.getSharedPreferences("notebook_sync_pending", Context.MODE_PRIVATE)
     }
@@ -52,11 +53,12 @@ internal class NotebookSync(
     private fun checkpoint() = check(canApply()) { "Notebook sync deferred while editing." }
     val uploaded = mutableSetOf<String>()
     val missing = mutableListOf<String>()
+    val failed = mutableListOf<String>()
     val unresolvedIds = mutableSetOf<String>()
     var recovered = 0
     var conflicts = 0
     private var states = emptyMap<String, NotebookState>()
-    private var sources = emptyMap<Pair<String?, String>, RemoteDriveItem>()
+    private val sources = mutableMapOf<Pair<String?, String>, RemoteDriveItem>()
     private var remoteById = emptyMap<String, List<RemoteDriveItem>>()
     private val remotePageBlobs = mutableMapOf<String, MutableMap<String, RemoteDriveItem>>()
     private val remoteImageBlobs = mutableMapOf<String, MutableMap<String, RemoteDriveItem>>()
@@ -65,6 +67,21 @@ internal class NotebookSync(
         val manifest: NotebookManifestV2,
         val pagesById: Map<String, PageEntity>,
         val imagesByPageId: Map<String, Set<String>>
+    )
+
+    private sealed interface PreparedPageSource {
+        data object Empty : PreparedPageSource
+        data class LocalReuse(val page: PageEntity) : PreparedPageSource
+        data class StagedBlob(val file: File, val strokeCount: Int) : PreparedPageSource
+    }
+
+    private data class StagedPageResult(
+        val file: File,
+        val strokeCount: Int,
+        val isEmpty: Boolean,
+        val imageNames: Set<String>,
+        val fromCache: Boolean,
+        val contentHash: String
     )
 
     suspend fun reconcileHistory(items: List<RemoteDriveItem>) {
@@ -84,7 +101,8 @@ internal class NotebookSync(
                 .removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
         }
         val pdfs = items.filter { !it.trashed && it.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF }
-        sources = pdfs.associateBy { it.noteItId to it.name }
+        sources.clear()
+        pdfs.forEach { sources[it.noteItId to it.name] = it }
         val pdfsById = pdfs.groupBy { it.noteItId }
 
         remotePageBlobs.clear()
@@ -115,6 +133,7 @@ internal class NotebookSync(
             }
             remotePageBlobs.remove(id)
             remoteImageBlobs.remove(id)
+            restoreStaging.clearNotebook(id)
             if (id in locals) repository.deletePermanently(id)
             clearPendingUploads(id)
         }
@@ -162,60 +181,214 @@ internal class NotebookSync(
             if (state == NotebookState.PURGED || nb?.syncStatus == NoteRepository.RECOVERY) continue
             if (nb != null && nb.isDeleted != (state == NotebookState.TRASHED)) continue // new local event
             val selection = selectCanonicalRemoteNotebook(remoteById[id].orEmpty())
-            if (selection.hasDuplicateConflict) {
-                // Never let an arbitrary duplicate overwrite another copy.
-                unresolvedIds.add(id)
-                missing.add("${nb?.title ?: id} (multiple Drive copies)")
-                continue
-            }
-            val remote = selection.primary
-            val action = DriveSyncPlanner.contentAction(nb, remote, state, nb != null && id !in populated)
-            if (action == ContentAction.SKIP) continue
-            val label = shortTitle(
-                nb?.title ?: remote?.name
+            val fallbackLabel = shortTitle(
+                nb?.title ?: selection.primary?.name
                     ?.removeSuffix(DriveSyncPlanner.NOTEBOOK_MANIFEST_GZ_SUFFIX)
                     ?.removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
-                    ?: "Notebook"
+                    ?: selection.duplicateManifests.firstOrNull()?.name
+                        ?.removeSuffix(DriveSyncPlanner.NOTEBOOK_MANIFEST_GZ_SUFFIX)
+                    ?: id
             )
-            progress("Syncing \"$label\" (${index + 1}/${ids.size})…")
-            when (action) {
-                ContentAction.MISSING -> {
-                    unresolvedIds.add(id)
-                    missing.add(nb!!.title)
-                    continue
-                }
-                ContentAction.DOWNLOAD -> {
-                    if (isV2ManifestItem(remote!!)) {
-                        downloadV2(nb, remote, preloadedManifest = null, conflict = false, onStatus = progress)
+            try {
+                val remote = if (selection.hasDuplicateConflict) {
+                    if (selection.duplicateManifests.size > 1) {
+                        val resolved = resolveDuplicateManifests(id, selection.duplicateManifests, progress)
+                        if (resolved == null) {
+                            unresolvedIds.add(id)
+                            missing.add("${nb?.title ?: id} (multiple Drive copies)")
+                            continue
+                        }
+                        resolved
                     } else {
-                        val bundle = readLegacyV1(remote, label, progress)
-                        check(bundle.id == id)
-                        restoreLegacyAssets(bundle)
-                        applyLegacyV1(nb, remote, bundle)
+                        // Never let an arbitrary duplicate v1 copy overwrite another copy.
+                        unresolvedIds.add(id)
+                        missing.add("${nb?.title ?: id} (multiple Drive copies)")
+                        continue
                     }
+                } else {
+                    selection.primary
                 }
-                ContentAction.UPLOAD -> {
-                    val scan = buildLocalManifest(nb!!)
-                    val existingManifest = remote?.takeIf(::isV2ManifestItem)
-                    val supersededV1 = if (remote != null && !isV2ManifestItem(remote)) {
-                        listOf(remote) + selection.supersededV1
-                    } else {
-                        selection.supersededV1
+                val action = DriveSyncPlanner.contentAction(nb, remote, state, nb != null && id !in populated)
+                if (action == ContentAction.SKIP) continue
+                val label = shortTitle(
+                    nb?.title ?: remote?.name
+                        ?.removeSuffix(DriveSyncPlanner.NOTEBOOK_MANIFEST_GZ_SUFFIX)
+                        ?.removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
+                        ?: "Notebook"
+                )
+                progress("Syncing \"$label\" (${index + 1}/${ids.size})…")
+                when (action) {
+                    ContentAction.MISSING -> {
+                        unresolvedIds.add(id)
+                        missing.add(nb!!.title)
+                        continue
                     }
-                    uploadV2(nb, scan, existingManifest, supersededV1, onStatus = progress)
-                }
-                ContentAction.COMPARE -> {
-                    if (isV2ManifestItem(remote!!)) {
-                        compareV2(nb!!, remote, selection.supersededV1, onStatus = progress)
-                    } else {
-                        compareLegacyV1(nb!!, remote, onStatus = progress)
+                    ContentAction.DOWNLOAD -> {
+                        if (isV2ManifestItem(remote!!)) {
+                            downloadV2(nb, remote, preloadedManifest = null, conflict = false, onStatus = progress)
+                        } else {
+                            val bundle = readLegacyV1(remote, label, progress)
+                            check(bundle.id == id)
+                            restoreLegacyAssets(bundle)
+                            applyLegacyV1(nb, remote, bundle)
+                        }
                     }
+                    ContentAction.UPLOAD -> {
+                        val scan = buildLocalManifest(nb!!)
+                        val existingManifest = remote?.takeIf(::isV2ManifestItem)
+                        val supersededV1 = if (remote != null && !isV2ManifestItem(remote)) {
+                            listOf(remote) + selection.supersededV1
+                        } else {
+                            selection.supersededV1
+                        }
+                        uploadV2(nb, scan, existingManifest, supersededV1, onStatus = progress)
+                    }
+                    ContentAction.COMPARE -> {
+                        if (isV2ManifestItem(remote!!)) {
+                            compareV2(nb!!, remote, selection.supersededV1, onStatus = progress)
+                        } else {
+                            compareLegacyV1(nb!!, remote, onStatus = progress)
+                        }
+                    }
+                    ContentAction.SKIP -> continue
                 }
-                ContentAction.SKIP -> continue
+                count++
+            } catch (t: Throwable) {
+                if (shouldAbortSyncPass(t, canApply)) throw t
+                unresolvedIds.add(id)
+                failed.add(fallbackLabel)
             }
-            count++
         }
         return count
+    }
+
+    private suspend fun resolveDuplicateManifests(
+        notebookId: String,
+        duplicates: List<RemoteDriveItem>,
+        onStatus: (String) -> Unit
+    ): RemoteDriveItem? {
+        val loaded = mutableListOf<Pair<RemoteDriveItem, NotebookManifestV2>>()
+        for (item in duplicates) {
+            checkpoint()
+            val manifest = try {
+                readManifestV2(item)
+            } catch (t: Throwable) {
+                if (shouldAbortSyncPass(t, canApply)) throw t
+                return null
+            }
+            if (manifest.id != notebookId) return null
+            loaded.add(item to manifest)
+        }
+        val plan = classifyDuplicateManifests(loaded)
+        for ((loserItem, loserManifest) in plan.divergentExtras) {
+            checkpoint()
+            val label = shortTitle(loserManifest.title)
+            onStatus("Resolving duplicate copy of \"$label\"…")
+            restorePdfs(loserManifest.id, loserManifest.title, loserManifest.pdfFileName, loserManifest.pages, onStatus)
+            restoreImagesV2(loserManifest.id, loserManifest.title, loserManifest.images, failIfMissingRemote = true, onStatus = onStatus)
+            val stagedSources = loserManifest.pages.sortedBy { it.pageIndex }.map { entry ->
+                checkpoint()
+                if (entry.isSparseEmpty()) {
+                    check(entry.pageHash == NotebookFingerprint.emptyPageHash(entry)) {
+                        "Page hash mismatch for blank page ${entry.pageIndex + 1}."
+                    }
+                    entry to PreparedPageSource.Empty
+                } else {
+                    val staged = ensureStagedPageBlob(loserManifest.id, entry) {
+                        onStatus("Downloading duplicate \"$label\" — page ${entry.pageIndex + 1}…")
+                    }
+                    entry to if (staged.isEmpty) {
+                        PreparedPageSource.Empty
+                    } else {
+                        PreparedPageSource.StagedBlob(staged.file, staged.strokeCount)
+                    }
+                }
+            }
+            materializeStagedImages(loserManifest.id, loserManifest.images)
+
+            val conflictId = java.util.UUID.randomUUID().toString()
+            val pdfMap = mutableMapOf<String, String>()
+            val newMainPdfName = loserManifest.pdfFileName?.let { origName ->
+                val srcFile = repository.pdfFile(origName)
+                check(srcFile.isFile && srcFile.length() > 0L) { "Missing source PDF for duplicate copy of ${loserManifest.title}" }
+                val targetName = "$conflictId.pdf"
+                val dstFile = repository.pdfFile(targetName)
+                PageContentStorage.writeAtomically(dstFile) { out ->
+                    srcFile.inputStream().buffered().use { it.copyTo(out) }
+                }
+                pdfMap[origName] = targetName
+                targetName
+            }
+            for (pagePdf in loserManifest.pages.mapNotNull { it.pdfFileName }.distinct()) {
+                if (pagePdf in pdfMap) continue
+                val srcFile = repository.pdfFile(pagePdf)
+                check(srcFile.isFile && srcFile.length() > 0L) { "Missing inserted PDF for duplicate copy of ${loserManifest.title}" }
+                val targetName = "${conflictId}_pdf_${java.util.UUID.randomUUID()}.pdf"
+                val dstFile = repository.pdfFile(targetName)
+                PageContentStorage.writeAtomically(dstFile) { out ->
+                    srcFile.inputStream().buffered().use { it.copyTo(out) }
+                }
+                pdfMap[pagePdf] = targetName
+            }
+
+            val now = System.currentTimeMillis()
+            val conflictPages = stagedSources.map { (entry, source) ->
+                checkpoint()
+                val (contentRef, strokeCount) = when (source) {
+                    PreparedPageSource.Empty -> "" to 0
+                    is PreparedPageSource.StagedBlob ->
+                        PageContentStorage.stageVerifiedBinaryFile(source.file) to source.strokeCount
+                    is PreparedPageSource.LocalReuse -> error("Unexpected local reuse in duplicate manifest resolution")
+                }
+                PageEntity(
+                    id = java.util.UUID.randomUUID().toString(),
+                    notebookId = conflictId,
+                    pageIndex = entry.pageIndex,
+                    widthPt = entry.widthPt,
+                    heightPt = entry.heightPt,
+                    template = entry.template,
+                    paperColorHex = entry.paperColorHex,
+                    bookmarkLabel = entry.bookmarkLabel,
+                    bookmarkColorHex = entry.bookmarkColorHex,
+                    pdfFileName = entry.pdfFileName?.let { pdfMap[it] },
+                    pdfPageIndex = entry.pdfPageIndex,
+                    contentJson = contentRef,
+                    strokeCount = strokeCount,
+                    updatedAt = now
+                )
+            }
+            val conflictEntity = NotebookEntity(
+                id = conflictId,
+                title = "${loserManifest.title} (Conflict)",
+                folderId = loserManifest.folderId,
+                coverColorHex = loserManifest.coverColorHex,
+                coverStyle = loserManifest.coverStyle,
+                defaultTemplate = loserManifest.defaultTemplate,
+                defaultPaperColorHex = loserManifest.defaultPaperColorHex,
+                pdfFileName = newMainPdfName,
+                pageCount = conflictPages.size.coerceAtLeast(1),
+                isFavorite = loserManifest.isFavorite,
+                isDeleted = states[notebookId] == NotebookState.TRASHED,
+                isDatabaseNotebook = false,
+                driveFileId = null,
+                remoteRevision = null,
+                drivePdfFileId = null,
+                driveSourcePdfFileId = null,
+                syncStatus = SyncStatus.DIRTY.name,
+                createdAt = loserManifest.createdAt,
+                updatedAt = now,
+                lastOpenedAt = now,
+                lastSyncedAt = 0L
+            )
+            repository.insertStandaloneConflictCopy(conflictEntity, conflictPages, canApply)
+            apiClient.deleteFilePermanently(token, loserItem.id)
+            conflicts++
+        }
+        for (extraItem in plan.identicalExtras) {
+            checkpoint()
+            apiClient.deleteFilePermanently(token, extraItem.id)
+        }
+        return plan.winner.first
     }
 
     private suspend fun compareV2(
@@ -243,9 +416,10 @@ internal class NotebookSync(
                 downloadV2(nb, remote, preloadedManifest = remoteManifest, conflict = false, onStatus = onStatus)
             }
             CompareResolution.MERGE_OR_CONFLICT -> {
-                val merged = base?.let { mergeManifests(it, localScan.manifest, remoteManifest, left, right) }
-                if (merged != null) {
-                    uploadMergedV2(nb, localScan, remote, remoteManifest, merged, supersededV1, onStatus = onStatus)
+                val plan = base?.let { mergeManifestsDetailed(it, localScan.manifest, remoteManifest, left, right) }
+                if (plan != null) {
+                    uploadMergedV2(nb, localScan, remote, remoteManifest, plan, supersededV1, onStatus = onStatus)
+                    if (plan.conflictPageCount > 0) conflicts += plan.conflictPageCount
                 } else {
                     downloadV2(nb, remote, preloadedManifest = remoteManifest, conflict = true, onStatus = onStatus)
                     if (nb.isDeleted) recovered++ else conflicts++
@@ -314,22 +488,22 @@ internal class NotebookSync(
             }
             allImages.addAll(pageImages)
             imagesByPageId[p.id] = pageImages
-            val hash = NotebookFingerprint.pageHash(
-                PageExportBundle(
-                    id = p.id,
-                    pageIndex = p.pageIndex,
-                    widthPt = p.widthPt,
-                    heightPt = p.heightPt,
-                    template = p.template,
-                    paperColorHex = p.paperColorHex,
-                    pdfPageIndex = p.pdfPageIndex,
-                    pdfFileName = p.pdfFileName,
-                    content = content,
-                    updatedAt = 0L,
-                    bookmarkLabel = p.bookmarkLabel,
-                    bookmarkColorHex = p.bookmarkColorHex
-                )
+            val pageBundle = PageExportBundle(
+                id = p.id,
+                pageIndex = p.pageIndex,
+                widthPt = p.widthPt,
+                heightPt = p.heightPt,
+                template = p.template,
+                paperColorHex = p.paperColorHex,
+                pdfPageIndex = p.pdfPageIndex,
+                pdfFileName = p.pdfFileName,
+                content = content,
+                updatedAt = 0L,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex
             )
+            val hash = NotebookFingerprint.pageHash(pageBundle)
+            val contentHash = NotebookFingerprint.pageContentHash(pageBundle)
             PageManifestEntry(
                 id = p.id,
                 pageIndex = p.pageIndex,
@@ -343,7 +517,8 @@ internal class NotebookSync(
                 bookmarkColorHex = p.bookmarkColorHex,
                 updatedAt = p.updatedAt,
                 pageHash = hash,
-                pageBlobName = NotebookFingerprint.pageBlobName(notebook.id, p.id, hash)
+                pageBlobName = if (content.isEmpty) null else NotebookFingerprint.pageBlobName(notebook.id, p.id, hash),
+                contentHash = contentHash
             )
         }
 
@@ -414,9 +589,6 @@ internal class NotebookSync(
     private fun pdfNames(bundle: NotebookExportBundle): List<String> =
         (listOfNotNull(bundle.pdfFileName) + bundle.pages.mapNotNull { it.pdfFileName }).distinct()
 
-    private fun drivePdfName(notebookId: String, mainPdfName: String?, name: String): String =
-        if (name == mainPdfName) "$notebookId.source.pdf" else name
-
     private fun imageMimeType(fileName: String): String = when {
         fileName.endsWith(".png", ignoreCase = true) -> "image/png"
         fileName.endsWith(".webp", ignoreCase = true) -> "image/webp"
@@ -432,15 +604,18 @@ internal class NotebookSync(
         onStatus: ((String) -> Unit)? = null
     ): String? {
         var mainPdfId: String? = null
-        val sourceMap = sources.toMutableMap()
         val label = shortTitle(notebookTitle)
         for (name in pdfNames(mainPdfName, pages)) {
             checkpoint()
             val key = drivePdfName(notebookId, mainPdfName, name)
             val file = repository.pdfFile(name)
-            val asset = sourceMap[notebookId to key] ?: run {
+            val asset = sources[notebookId to key] ?: run {
                 check(file.isFile && file.length() > 0L) { "Missing source PDF in $notebookTitle" }
-                onStatus?.invoke("Uploading PDF for \"$label\"…")
+                val sessionFile = restoreStaging.uploadSessionFile(notebookId, key)
+                val resuming = sessionFile.isFile
+                val totalMb = String.format(java.util.Locale.US, "%.1f", file.length() / (1024.0 * 1024.0))
+                val verb = if (resuming) "Resuming PDF upload" else "Uploading PDF"
+                onStatus?.invoke("$verb for \"$label\"…")
                 apiClient.uploadAppDataFileFromFile(
                     token = token,
                     existingFileId = null,
@@ -448,10 +623,16 @@ internal class NotebookSync(
                     mimeType = DriveSyncPlanner.MIME_PDF,
                     file = file,
                     appProperties = mapOf("noteit_id" to notebookId, "noteit_kind" to DriveSyncPlanner.KIND_SOURCE_PDF),
-                    canContinue = canApply
+                    canContinue = canApply,
+                    sessionFile = sessionFile,
+                    onProgressBytes = onStatus?.let { cb ->
+                        { bytes ->
+                            val sentMb = String.format(java.util.Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+                            cb("$verb for \"$label\" ($sentMb/$totalMb MB)…")
+                        }
+                    }
                 ).also {
-                    sourceMap[notebookId to key] = it
-                    sources = sourceMap
+                    sources[notebookId to key] = it
                 }
             }
             if (name == mainPdfName) mainPdfId = asset.id
@@ -496,10 +677,12 @@ internal class NotebookSync(
         entry: PageManifestEntry,
         content: PageContent
     ) {
+        val blobName = entry.pageBlobName?.takeIf { it.isNotBlank() } ?: return
+        if (content.isEmpty) return
         val existingMap = remotePageBlobs.getOrPut(notebookId) { mutableMapOf() }
-        if (entry.pageBlobName in existingMap) return
+        if (blobName in existingMap) return
         val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
-        val tmpGz = File(syncTmpDir, "${entry.pageBlobName}.${System.nanoTime()}.tmp")
+        val tmpGz = File(syncTmpDir, "$blobName.${System.nanoTime()}.tmp")
         try {
             PageContentStorage.writeAtomically(tmpGz) { out ->
                 GZIPOutputStream(BufferedOutputStream(out)).use { gz ->
@@ -511,7 +694,7 @@ internal class NotebookSync(
             val uploaded = apiClient.uploadAppDataFileFromFile(
                 token = token,
                 existingFileId = null,
-                name = entry.pageBlobName,
+                name = blobName,
                 mimeType = "application/gzip",
                 file = tmpGz,
                 appProperties = mapOf(
@@ -520,7 +703,7 @@ internal class NotebookSync(
                 ),
                 canContinue = canApply
             )
-            existingMap[entry.pageBlobName] = uploaded
+            existingMap[blobName] = uploaded
         } finally {
             tmpGz.delete()
         }
@@ -599,92 +782,221 @@ internal class NotebookSync(
         checkpoint()
     }
 
+    private fun isGzipFile(file: File): Boolean = runCatching {
+        FileInputStream(file).use { fis ->
+            val magic = ByteArray(2)
+            fis.read(magic) == 2 && magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
+        }
+    }.getOrDefault(false)
+
     private suspend fun uploadMergedV2(
         notebook: NotebookEntity,
         localScan: LocalManifestScan,
         remoteItem: RemoteDriveItem,
         remoteManifest: NotebookManifestV2,
-        merged: NotebookManifestV2,
+        plan: ManifestMergePlan,
         supersededV1: List<RemoteDriveItem>,
         onStatus: ((String) -> Unit)? = null
     ) {
+        val merged = plan.manifest
         val label = shortTitle(notebook.title)
+        restoreStaging.pruneNotebook(
+            merged.id,
+            plan.pages.filter { it.origin == MergedPageOrigin.REMOTE }
+                .mapNotNull { it.sourceEntry.pageBlobName?.takeIf(String::isNotBlank) }.toSet(),
+            (localScan.manifest.images + remoteManifest.images + merged.images).toSet()
+        )
         val localEntryById = localScan.manifest.pages.associateBy { it.id }
-        val mergedPageEntities = ArrayList<PageEntity>(merged.pages.size)
+        val preparedPages = ArrayList<Pair<PageManifestEntry, PreparedPageSource>>(plan.pages.size)
+        val normalizedEntries = ArrayList<PageManifestEntry>(plan.pages.size)
         val finalImages = linkedSetOf<String>()
-        val pagesToUpload = mutableListOf<Pair<PageManifestEntry, PageContent>>()
+        val localPagesToUpload = mutableListOf<Pair<PageManifestEntry, PageEntity>>()
+        val stagedPagesToUpload = mutableListOf<Pair<PageManifestEntry, File>>()
 
-        for (entry in merged.pages) {
+        for (planPage in plan.pages) {
             checkpoint()
-            val localEntry = localEntryById[entry.id]
-            val fromLocal = localEntry != null && localEntry.pageHash == entry.pageHash
-            if (fromLocal) {
-                val localEntity = localScan.pagesById.getValue(entry.id)
-                val content = PageContentSerializer.decodeOrNull(localEntity.contentJson)
-                    ?: error("Could not read page ${entry.pageIndex + 1}. Sync stopped to protect the stored copy.")
-                finalImages.addAll(localScan.imagesByPageId[entry.id].orEmpty())
-                pagesToUpload.add(entry to content)
-                mergedPageEntities.add(
-                    PageEntity(
-                        id = entry.id,
-                        notebookId = merged.id,
-                        pageIndex = entry.pageIndex,
-                        widthPt = entry.widthPt,
-                        heightPt = entry.heightPt,
-                        template = entry.template,
-                        paperColorHex = entry.paperColorHex,
-                        bookmarkLabel = entry.bookmarkLabel,
-                        bookmarkColorHex = entry.bookmarkColorHex,
-                        pdfFileName = entry.pdfFileName,
-                        pdfPageIndex = entry.pdfPageIndex,
-                        contentJson = PageContentStorage.stageBinary(content),
-                        strokeCount = content.strokes.size,
-                        updatedAt = entry.updatedAt
+            val entry = planPage.entry
+            val source = planPage.sourceEntry
+            val metadataOrIdentityChanged = entry.id != source.id ||
+                entry.pageIndex != source.pageIndex ||
+                entry.bookmarkLabel != source.bookmarkLabel ||
+                entry.bookmarkColorHex != source.bookmarkColorHex
+
+            when (planPage.origin) {
+                MergedPageOrigin.LOCAL -> {
+                    val localEntity = localScan.pagesById.getValue(source.id)
+                    finalImages.addAll(localScan.imagesByPageId[source.id].orEmpty())
+                    val normalized = if (!metadataOrIdentityChanged && source.contentHash != null) {
+                        if (source.isSparseEmpty()) source.copy(pageBlobName = null) else source
+                    } else {
+                        val content = PageContentSerializer.decodeOrNull(localEntity.contentJson)
+                            ?: error("Could not read page ${entry.pageIndex + 1}. Sync stopped to protect the stored copy.")
+                        val newHash = NotebookFingerprint.pageHash(entry, content)
+                        val newContentHash = NotebookFingerprint.pageContentHash(entry, content)
+                        val newBlob = if (content.isEmpty) null else NotebookFingerprint.pageBlobName(merged.id, entry.id, newHash)
+                        entry.copy(pageHash = newHash, contentHash = newContentHash, pageBlobName = newBlob)
+                    }
+                    if (!normalized.pageBlobName.isNullOrBlank()) {
+                        localPagesToUpload.add(normalized to localEntity)
+                    }
+                    normalizedEntries.add(normalized)
+                    preparedPages.add(
+                        normalized to if (normalized.pageBlobName.isNullOrBlank()) {
+                            PreparedPageSource.Empty
+                        } else {
+                            PreparedPageSource.LocalReuse(localEntity)
+                        }
                     )
-                )
-            } else {
-                val (content, stagedRef) = downloadAndVerifyPageBlob(merged.id, entry)
-                finalImages.addAll(content.images.map { it.fileName })
-                mergedPageEntities.add(
-                    PageEntity(
-                        id = entry.id,
-                        notebookId = merged.id,
-                        pageIndex = entry.pageIndex,
-                        widthPt = entry.widthPt,
-                        heightPt = entry.heightPt,
-                        template = entry.template,
-                        paperColorHex = entry.paperColorHex,
-                        bookmarkLabel = entry.bookmarkLabel,
-                        bookmarkColorHex = entry.bookmarkColorHex,
-                        pdfFileName = entry.pdfFileName,
-                        pdfPageIndex = entry.pdfPageIndex,
-                        contentJson = stagedRef,
-                        strokeCount = content.strokes.size,
-                        updatedAt = entry.updatedAt
-                    )
-                )
+                }
+
+                MergedPageOrigin.REMOTE -> {
+                    if (source.isSparseEmpty()) {
+                        check(source.pageHash == NotebookFingerprint.emptyPageHash(source)) {
+                            "Page hash mismatch for blank page ${entry.pageIndex + 1}. Sync stopped to protect your notes."
+                        }
+                        val normalized = entry.copy(
+                            pageHash = NotebookFingerprint.emptyPageHash(entry),
+                            contentHash = NotebookFingerprint.emptyPageContentHash(entry),
+                            pageBlobName = null
+                        )
+                        normalizedEntries.add(normalized)
+                        preparedPages.add(normalized to PreparedPageSource.Empty)
+                    } else {
+                        val matchingLocal = localEntryById[source.id]?.takeIf { localEntry ->
+                            val lContent = localEntry.effectiveContentHash()
+                            val rContent = source.effectiveContentHash()
+                            (lContent != null && rContent != null && lContent == rContent) ||
+                                localEntry.pageHash == source.pageHash
+                        }
+                        if (matchingLocal != null) {
+                            val localEntity = localScan.pagesById.getValue(matchingLocal.id)
+                            finalImages.addAll(localScan.imagesByPageId[matchingLocal.id].orEmpty())
+                            val normalized = if (!metadataOrIdentityChanged) {
+                                source.copy(contentHash = source.contentHash ?: matchingLocal.effectiveContentHash())
+                            } else {
+                                val content = PageContentSerializer.decodeOrNull(localEntity.contentJson)
+                                    ?: error("Could not read page ${entry.pageIndex + 1}. Sync stopped to protect the stored copy.")
+                                val newHash = NotebookFingerprint.pageHash(entry, content)
+                                val newContentHash = NotebookFingerprint.pageContentHash(entry, content)
+                                val newBlob = if (content.isEmpty) null else NotebookFingerprint.pageBlobName(merged.id, entry.id, newHash)
+                                entry.copy(pageHash = newHash, contentHash = newContentHash, pageBlobName = newBlob)
+                            }
+                            if (metadataOrIdentityChanged && !normalized.pageBlobName.isNullOrBlank()) {
+                                localPagesToUpload.add(normalized to localEntity)
+                            }
+                            normalizedEntries.add(normalized)
+                            preparedPages.add(
+                                normalized to if (normalized.pageBlobName.isNullOrBlank()) {
+                                    PreparedPageSource.Empty
+                                } else {
+                                    PreparedPageSource.LocalReuse(localEntity)
+                                }
+                            )
+                        } else {
+                            val staged = ensureStagedPageBlob(merged.id, source) {
+                                onStatus?.invoke("Downloading \"$label\" — page ${entry.pageIndex + 1}…")
+                            }
+                            finalImages.addAll(staged.imageNames)
+                            if (staged.isEmpty) {
+                                val normalized = entry.copy(
+                                    pageHash = NotebookFingerprint.emptyPageHash(entry),
+                                    contentHash = NotebookFingerprint.emptyPageContentHash(entry),
+                                    pageBlobName = null
+                                )
+                                normalizedEntries.add(normalized)
+                                preparedPages.add(normalized to PreparedPageSource.Empty)
+                            } else if (!metadataOrIdentityChanged) {
+                                val normalized = source.copy(contentHash = source.contentHash ?: staged.contentHash)
+                                normalizedEntries.add(normalized)
+                                preparedPages.add(normalized to PreparedPageSource.StagedBlob(staged.file, staged.strokeCount))
+                            } else {
+                                val decoded = decodeBinaryOrGzipFile(staged.file)
+                                    ?: error("Corrupted staged page blob for page ${entry.pageIndex + 1}.")
+                                val newHash = NotebookFingerprint.pageHash(entry, decoded)
+                                val newContentHash = NotebookFingerprint.pageContentHash(entry, decoded)
+                                val newBlob = NotebookFingerprint.pageBlobName(merged.id, entry.id, newHash)
+                                val normalized = entry.copy(
+                                    pageHash = newHash,
+                                    contentHash = newContentHash,
+                                    pageBlobName = newBlob
+                                )
+                                stagedPagesToUpload.add(normalized to staged.file)
+                                normalizedEntries.add(normalized)
+                                preparedPages.add(normalized to PreparedPageSource.StagedBlob(staged.file, staged.strokeCount))
+                            }
+                        }
+                    }
+                }
             }
         }
 
         // Ensure all referenced PDFs and images exist locally & remotely
-        restorePdfs(merged.id, merged.title, merged.pdfFileName, merged.pages)
-        val mainPdfId = uploadMissingPdfs(merged.id, merged.title, merged.pdfFileName, merged.pages, onStatus)
-        // Download any remote-only images needed locally before uploading local-only images
-        restoreImagesV2(merged.id, merged.title, finalImages, failIfMissingRemote = false)
+        restorePdfs(merged.id, merged.title, merged.pdfFileName, normalizedEntries, onStatus)
+        val mainPdfId = uploadMissingPdfs(merged.id, merged.title, merged.pdfFileName, normalizedEntries, onStatus)
+        // Stage any remote-only images needed locally before uploading local-only images
+        restoreImagesV2(merged.id, merged.title, finalImages, failIfMissingRemote = false, onStatus = onStatus)
         uploadMissingImages(merged.id, merged.title, finalImages, onStatus)
 
         val existingPages = remotePageBlobs.getOrPut(merged.id) { mutableMapOf() }
-        val pendingPages = pagesToUpload.filter { it.first.pageBlobName !in existingPages }
-        for ((idx, pair) in pendingPages.withIndex()) {
-            if (pendingPages.size > 1) {
-                onStatus?.invoke("Uploading \"$label\" — page ${idx + 1}/${pendingPages.size}…")
+        val pendingLocalPages = localPagesToUpload.filter { (entry, _) ->
+            val blobName = entry.pageBlobName
+            !blobName.isNullOrBlank() && blobName !in existingPages
+        }
+        val pendingStagedPages = stagedPagesToUpload.filter { (entry, _) ->
+            val blobName = entry.pageBlobName
+            !blobName.isNullOrBlank() && blobName !in existingPages
+        }
+        val totalUploads = pendingLocalPages.size + pendingStagedPages.size
+        var uploadIndex = 0
+        for ((entry, localEntity) in pendingLocalPages) {
+            checkpoint()
+            uploadIndex++
+            if (totalUploads > 1) {
+                onStatus?.invoke("Uploading \"$label\" — page $uploadIndex/$totalUploads…")
             }
-            uploadPageBlobFromContent(merged.id, pair.first, pair.second)
+            val content = PageContentSerializer.decodeOrNull(localEntity.contentJson)
+                ?: error("Could not read page ${entry.pageIndex + 1}. Sync stopped to protect the stored copy.")
+            uploadPageBlobFromContent(merged.id, entry, content)
+        }
+        for ((entry, stagedFile) in pendingStagedPages) {
+            checkpoint()
+            val blobName = entry.pageBlobName?.takeIf { it.isNotBlank() } ?: continue
+            if (blobName in existingPages) continue
+            uploadIndex++
+            if (totalUploads > 1) {
+                onStatus?.invoke("Uploading \"$label\" — page $uploadIndex/$totalUploads…")
+            }
+            if (isGzipFile(stagedFile)) {
+                val uploaded = apiClient.uploadAppDataFileFromFile(
+                    token = token,
+                    existingFileId = null,
+                    name = blobName,
+                    mimeType = "application/gzip",
+                    file = stagedFile,
+                    appProperties = mapOf(
+                        "noteit_id" to merged.id,
+                        "noteit_kind" to DriveSyncPlanner.KIND_NOTEBOOK_PAGE
+                    ),
+                    canContinue = canApply
+                )
+                existingPages[blobName] = uploaded
+            } else {
+                val decoded = decodeBinaryOrGzipFile(stagedFile)
+                    ?: error("Corrupted staged page blob for page ${entry.pageIndex + 1}.")
+                uploadPageBlobFromContent(merged.id, entry, decoded)
+            }
         }
 
-        val finalManifest = merged.copy(images = finalImages.toList())
+        val finalManifest = merged.copy(
+            pages = normalizedEntries,
+            images = finalImages.toList(),
+            hasPdfBackground = merged.pdfFileName != null || normalizedEntries.any { it.pdfFileName != null }
+        )
         val uploadedManifest = uploadManifestFile(notebook, finalManifest, remoteItem, recordPending = false)
+        materializeStagedImages(merged.id, finalImages)
+        val mergedPageEntities = materializePreparedPages(merged.id, preparedPages)
         applyManifestPages(notebook, uploadedManifest, finalManifest, mergedPageEntities, mainPdfId, conflict = false)
+        restoreStaging.clearNotebook(merged.id)
         this.uploaded.add(notebook.id)
         cleanupOrphansBestEffort(finalManifest, supersededV1)
     }
@@ -712,7 +1024,8 @@ internal class NotebookSync(
                 bookmarkColorHex = p.bookmarkColorHex,
                 updatedAt = p.updatedAt,
                 pageHash = hash,
-                pageBlobName = NotebookFingerprint.pageBlobName(bundle.id, p.id, hash)
+                pageBlobName = if (p.content.isEmpty) null else NotebookFingerprint.pageBlobName(bundle.id, p.id, hash),
+                contentHash = NotebookFingerprint.pageContentHash(p)
             )
         }
         val manifest = NotebookManifestV2(
@@ -736,9 +1049,11 @@ internal class NotebookSync(
         val mainPdfId = uploadMissingPdfs(bundle.id, bundle.title, manifest.pdfFileName, manifest.pages, onStatus)
         uploadMissingImages(bundle.id, bundle.title, allImages, onStatus)
         val pageById = bundle.pages.associateBy { it.id }
-        for ((idx, entry) in manifest.pages.withIndex()) {
-            if (manifest.pages.size > 1) {
-                onStatus?.invoke("Uploading \"$label\" — page ${idx + 1}/${manifest.pages.size}…")
+        val existingPages = remotePageBlobs.getOrPut(bundle.id) { mutableMapOf() }
+        val toUploadPages = computePagesToUpload(manifest, existingPages.keys)
+        for ((idx, entry) in toUploadPages.withIndex()) {
+            if (toUploadPages.size > 1) {
+                onStatus?.invoke("Uploading \"$label\" — page ${idx + 1}/${toUploadPages.size}…")
             }
             uploadPageBlobFromContent(bundle.id, entry, pageById.getValue(entry.id).content)
         }
@@ -777,8 +1092,13 @@ internal class NotebookSync(
         val manifest = preloadedManifest ?: readManifestV2(remoteItem)
         val label = shortTitle(manifest.title)
         check(manifest.id == (expected?.id ?: remoteItem.noteItId ?: manifest.id))
-        restorePdfs(manifest.id, manifest.title, manifest.pdfFileName, manifest.pages)
-        restoreImagesV2(manifest.id, manifest.title, manifest.images, failIfMissingRemote = true)
+        restoreStaging.pruneNotebook(
+            manifest.id,
+            manifest.pages.mapNotNull { it.pageBlobName?.takeIf(String::isNotBlank) }.toSet(),
+            manifest.images.toSet()
+        )
+        restorePdfs(manifest.id, manifest.title, manifest.pdfFileName, manifest.pages, onStatus)
+        restoreImagesV2(manifest.id, manifest.title, manifest.images, failIfMissingRemote = true, onStatus = onStatus)
 
         // Reuse unchanged local pages so pulling a 1-page edit on a 100-page notebook downloads only 1 page!
         val localReuse = mutableMapOf<String, Pair<String, PageEntity>>()
@@ -808,98 +1128,134 @@ internal class NotebookSync(
         }
 
         val sortedEntries = manifest.pages.sortedBy { it.pageIndex }
-        val toDownloadCount = sortedEntries.count { entry ->
-            localReuse[entry.id]?.takeIf { it.first == entry.pageHash } == null
+        val totalBlobsToFetch = sortedEntries.count { entry ->
+            !entry.isSparseEmpty() && localReuse[entry.id]?.takeIf { it.first == entry.pageHash } == null
         }
-        var downloadedCount = 0
-        val pageEntities = sortedEntries.map { entry ->
+        var processedBlobs = 0
+        var resumedFromCache = 0
+        val preparedPages = sortedEntries.map { entry ->
             checkpoint()
-            val reused = localReuse[entry.id]?.takeIf { it.first == entry.pageHash }?.second
-            if (reused != null) {
-                val content = PageContentSerializer.decodeOrNull(reused.contentJson)
-                    ?: error("Could not read reused local page ${entry.pageIndex + 1}.")
-                PageEntity(
-                    id = entry.id,
-                    notebookId = manifest.id,
-                    pageIndex = entry.pageIndex,
-                    widthPt = entry.widthPt,
-                    heightPt = entry.heightPt,
-                    template = entry.template,
-                    paperColorHex = entry.paperColorHex,
-                    bookmarkLabel = entry.bookmarkLabel,
-                    bookmarkColorHex = entry.bookmarkColorHex,
-                    pdfFileName = entry.pdfFileName,
-                    pdfPageIndex = entry.pdfPageIndex,
-                    contentJson = PageContentStorage.stageBinary(content),
-                    strokeCount = content.strokes.size,
-                    updatedAt = entry.updatedAt
-                )
-            } else {
-                downloadedCount++
-                if (toDownloadCount > 1) {
-                    onStatus?.invoke("Downloading \"$label\" — page $downloadedCount/$toDownloadCount…")
+            if (entry.isSparseEmpty()) {
+                check(entry.pageHash == NotebookFingerprint.emptyPageHash(entry)) {
+                    "Page hash mismatch for blank page ${entry.pageIndex + 1}. Sync stopped to protect your notes."
                 }
-                val (content, stagedRef) = downloadAndVerifyPageBlob(manifest.id, entry)
-                PageEntity(
-                    id = entry.id,
-                    notebookId = manifest.id,
-                    pageIndex = entry.pageIndex,
-                    widthPt = entry.widthPt,
-                    heightPt = entry.heightPt,
-                    template = entry.template,
-                    paperColorHex = entry.paperColorHex,
-                    bookmarkLabel = entry.bookmarkLabel,
-                    bookmarkColorHex = entry.bookmarkColorHex,
-                    pdfFileName = entry.pdfFileName,
-                    pdfPageIndex = entry.pdfPageIndex,
-                    contentJson = stagedRef,
-                    strokeCount = content.strokes.size,
-                    updatedAt = entry.updatedAt
-                )
+                entry to PreparedPageSource.Empty
+            } else {
+                val reused = localReuse[entry.id]?.takeIf { it.first == entry.pageHash }?.second
+                if (reused != null) {
+                    entry to PreparedPageSource.LocalReuse(reused)
+                } else {
+                    val nextIndex = processedBlobs + 1
+                    val staged = ensureStagedPageBlob(manifest.id, entry) {
+                        if (totalBlobsToFetch > 1) {
+                            val verb = if (resumedFromCache > 0) "Resuming" else "Downloading"
+                            onStatus?.invoke("$verb \"$label\" — page $nextIndex/$totalBlobsToFetch…")
+                        }
+                    }
+                    processedBlobs++
+                    if (staged.fromCache) resumedFromCache++
+                    entry to if (staged.isEmpty) {
+                        PreparedPageSource.Empty
+                    } else {
+                        PreparedPageSource.StagedBlob(staged.file, staged.strokeCount)
+                    }
+                }
             }
         }
 
+        materializeStagedImages(manifest.id, manifest.images)
+        val pageEntities = materializePreparedPages(manifest.id, preparedPages)
         val mainPdfId = manifest.pdfFileName?.let { sources[manifest.id to "${manifest.id}.source.pdf"]?.id }
         applyManifestPages(expected, remoteItem, manifest, pageEntities, mainPdfId, conflict)
+        restoreStaging.clearNotebook(manifest.id)
     }
 
-    private suspend fun downloadAndVerifyPageBlob(
+    private fun materializePreparedPages(
         notebookId: String,
-        entry: PageManifestEntry
-    ): Pair<PageContent, String> {
-        val remoteBlob = remotePageBlobs[notebookId]?.get(entry.pageBlobName)
-            ?: error("Missing page blob ${entry.pageBlobName}. Both versions have been kept.")
-        val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
-        val tmpFile = File(syncTmpDir, "dl_${entry.pageBlobName}.${System.nanoTime()}.tmp")
-        return try {
-            val ok = apiClient.downloadFileToFile(token, remoteBlob.id, tmpFile, canApply)
-            check(ok && tmpFile.length() > 0L) { "Could not download page ${entry.pageIndex + 1}." }
-            val decoded = decodeBinaryOrGzipFile(tmpFile)
-                ?: error("Corrupted page blob ${entry.pageBlobName}. Both versions have been kept.")
-            val computedHash = NotebookFingerprint.pageHash(
-                PageExportBundle(
-                    id = entry.id,
-                    pageIndex = entry.pageIndex,
-                    widthPt = entry.widthPt,
-                    heightPt = entry.heightPt,
-                    template = entry.template,
-                    paperColorHex = entry.paperColorHex,
-                    pdfPageIndex = entry.pdfPageIndex,
-                    pdfFileName = entry.pdfFileName,
-                    content = decoded,
-                    updatedAt = 0L,
-                    bookmarkLabel = entry.bookmarkLabel,
-                    bookmarkColorHex = entry.bookmarkColorHex
-                )
-            )
-            check(computedHash == entry.pageHash) {
-                "Page hash mismatch for ${entry.pageBlobName}. Sync stopped to protect your notes."
+        preparedPages: List<Pair<PageManifestEntry, PreparedPageSource>>
+    ): List<PageEntity> = preparedPages.map { (entry, source) ->
+        checkpoint()
+        val (contentRef, strokeCount) = when (source) {
+            PreparedPageSource.Empty -> "" to 0
+            is PreparedPageSource.LocalReuse -> {
+                val content = PageContentSerializer.decodeOrNull(source.page.contentJson)
+                    ?: error("Could not read reused local page ${entry.pageIndex + 1}.")
+                PageContentStorage.stageBinary(content) to content.strokes.size
             }
-            val stagedRef = if (decoded.isEmpty) "" else PageContentStorage.stageVerifiedBinaryFile(tmpFile)
-            decoded to stagedRef
-        } finally {
-            tmpFile.delete()
+            is PreparedPageSource.StagedBlob ->
+                PageContentStorage.stageVerifiedBinaryFile(source.file) to source.strokeCount
         }
+        PageEntity(
+            id = entry.id,
+            notebookId = notebookId,
+            pageIndex = entry.pageIndex,
+            widthPt = entry.widthPt,
+            heightPt = entry.heightPt,
+            template = entry.template,
+            paperColorHex = entry.paperColorHex,
+            bookmarkLabel = entry.bookmarkLabel,
+            bookmarkColorHex = entry.bookmarkColorHex,
+            pdfFileName = entry.pdfFileName,
+            pdfPageIndex = entry.pdfPageIndex,
+            contentJson = contentRef,
+            strokeCount = strokeCount,
+            updatedAt = entry.updatedAt
+        )
+    }
+
+    private suspend fun ensureStagedPageBlob(
+        notebookId: String,
+        entry: PageManifestEntry,
+        onBeforeDownload: () -> Unit
+    ): StagedPageResult {
+        val blobName = entry.pageBlobName?.takeIf { it.isNotBlank() }
+            ?: error("Missing page blob reference for page ${entry.pageIndex + 1}.")
+        val cachedFile = restoreStaging.pageFile(notebookId, blobName)
+        if (cachedFile.isFile && cachedFile.length() > 0L) {
+            val cachedContent = decodeBinaryOrGzipFile(cachedFile)
+            if (cachedContent != null && NotebookFingerprint.pageHash(entry, cachedContent) == entry.pageHash) {
+                return StagedPageResult(
+                    file = cachedFile,
+                    strokeCount = cachedContent.strokes.size,
+                    isEmpty = cachedContent.isEmpty,
+                    imageNames = cachedContent.images.mapTo(linkedSetOf()) { it.fileName },
+                    fromCache = true,
+                    contentHash = NotebookFingerprint.pageContentHash(entry, cachedContent)
+                )
+            }
+            cachedFile.delete()
+        }
+
+        onBeforeDownload()
+        val remoteBlob = remotePageBlobs[notebookId]?.get(blobName)
+            ?: error("Missing page blob $blobName. Both versions have been kept.")
+        val ok = apiClient.downloadFileToFile(
+            token = token,
+            fileId = remoteBlob.id,
+            destFile = cachedFile,
+            canContinue = canApply,
+            resume = true,
+            remoteVersion = remoteBlob.revision
+        )
+        check(ok && cachedFile.length() > 0L) { "Could not download page ${entry.pageIndex + 1}." }
+        val decoded = decodeBinaryOrGzipFile(cachedFile)
+        if (decoded == null) {
+            cachedFile.delete()
+            error("Corrupted page blob $blobName. Both versions have been kept.")
+        }
+        val computedHash = NotebookFingerprint.pageHash(entry, decoded)
+        if (computedHash != entry.pageHash) {
+            cachedFile.delete()
+            error("Page hash mismatch for $blobName. Sync stopped to protect your notes.")
+        }
+        return StagedPageResult(
+            file = cachedFile,
+            strokeCount = decoded.strokes.size,
+            isEmpty = decoded.isEmpty,
+            imageNames = decoded.images.mapTo(linkedSetOf()) { it.fileName },
+            fromCache = false,
+            contentHash = NotebookFingerprint.pageContentHash(entry, decoded)
+        )
     }
 
     private fun decodeBinaryOrGzipFile(file: File): PageContent? = runCatching {
@@ -922,17 +1278,37 @@ internal class NotebookSync(
         notebookId: String,
         notebookTitle: String,
         mainPdfName: String?,
-        pages: List<PageManifestEntry>
+        pages: List<PageManifestEntry>,
+        onStatus: ((String) -> Unit)? = null
     ) {
+        val label = shortTitle(notebookTitle)
         for (name in pdfNames(mainPdfName, pages)) {
             checkpoint()
             require(name.isNotBlank() && File(name).name == name)
             val file = repository.pdfFile(name)
-            if (file.length() > 0L) continue
+            if (file.isFile && file.length() > 0L) continue
             val pdf = sources[notebookId to drivePdfName(notebookId, mainPdfName, name)]
                 ?: error("Missing PDF in $notebookTitle")
+            val resuming = File(file.parentFile, "${file.name}.part").let { it.isFile && it.length() > 0L }
             pdfPageCache.evictNotebook(name)
-            check(apiClient.downloadFileToFile(token, pdf.id, file, canApply) && file.length() > 0L)
+            val verb = if (resuming) "Resuming" else "Downloading"
+            onStatus?.invoke("$verb PDF for \"$label\"…")
+            check(
+                apiClient.downloadFileToFile(
+                    token = token,
+                    fileId = pdf.id,
+                    destFile = file,
+                    canContinue = canApply,
+                    onProgressBytes = onStatus?.let { cb ->
+                        { bytes ->
+                            val mb = String.format(java.util.Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+                            cb("$verb PDF for \"$label\" ($mb MB)…")
+                        }
+                    },
+                    resume = true,
+                    remoteVersion = pdf.revision
+                ) && file.length() > 0L
+            )
         }
     }
 
@@ -940,27 +1316,55 @@ internal class NotebookSync(
         notebookId: String,
         notebookTitle: String,
         imageNames: Collection<String>,
-        failIfMissingRemote: Boolean
+        failIfMissingRemote: Boolean,
+        onStatus: ((String) -> Unit)? = null
     ) {
         val blobMap = remoteImageBlobs[notebookId].orEmpty()
-        for (name in imageNames.distinct()) {
-            checkpoint()
+        val label = shortTitle(notebookTitle)
+        val missing = imageNames.distinct().filter { name ->
             require(name.isNotBlank() && File(name).name == name)
             val out = repository.imageFile(name)
-            if (out.isFile && out.length() > 0L) continue
+            if (out.isFile && out.length() > 0L) return@filter false
+            val staged = restoreStaging.imageFile(notebookId, name)
+            !(staged.isFile && staged.length() > 0L)
+        }
+        for ((idx, name) in missing.withIndex()) {
+            checkpoint()
             val remote = blobMap[NotebookFingerprint.imageBlobName(notebookId, name)]
             if (remote == null) {
                 if (failIfMissingRemote) error("Missing image $name in $notebookTitle")
                 continue
             }
-            val tmp = File.createTempFile("image", ".part", repository.imageDir)
-            try {
-                check(apiClient.downloadFileToFile(token, remote.id, tmp, canApply) && tmp.length() > 0L)
+            if (missing.size > 1) {
+                onStatus?.invoke("Downloading photos for \"$label\" (${idx + 1}/${missing.size})…")
+            }
+            val staged = restoreStaging.imageFile(notebookId, name)
+            check(
+                apiClient.downloadFileToFile(
+                    token = token,
+                    fileId = remote.id,
+                    destFile = staged,
+                    canContinue = canApply,
+                    resume = true,
+                    remoteVersion = remote.revision
+                ) && staged.length() > 0L
+            )
+        }
+    }
+
+    private fun materializeStagedImages(
+        notebookId: String,
+        imageNames: Collection<String>
+    ) {
+        for (name in imageNames.distinct()) {
+            checkpoint()
+            val out = repository.imageFile(name)
+            if (out.isFile && out.length() > 0L) continue
+            val staged = restoreStaging.imageFile(notebookId, name)
+            if (staged.isFile && staged.length() > 0L) {
                 PageContentStorage.writeAtomically(out) { fos ->
-                    tmp.inputStream().buffered().use { it.copyTo(fos) }
+                    staged.inputStream().buffered().use { it.copyTo(fos) }
                 }
-            } finally {
-                tmp.delete()
             }
         }
     }
@@ -1009,23 +1413,26 @@ internal class NotebookSync(
         clearPendingUploads(manifest.id)
     }
 
-    /** Best-effort deletion of replaced page blobs, unused images, and superseded v1 `.noteit.gz` files. */
+    /** Best-effort deletion of replaced page blobs, unused images, orphaned PDFs, and superseded v1 `.noteit.gz` files. */
     private suspend fun cleanupOrphansBestEffort(
         manifest: NotebookManifestV2,
         supersededV1: List<RemoteDriveItem>
     ) {
         val pageMap = remotePageBlobs[manifest.id]
         val imageMap = remoteImageBlobs[manifest.id]
+        val pdfBlobs = sources.entries.filter { it.key.first == manifest.id }.map { it.value }
         val orphans = computeOrphanBlobsToDelete(
             manifest = manifest,
             remotePageBlobs = pageMap?.values?.toList().orEmpty(),
             remoteImageBlobs = imageMap?.values?.toList().orEmpty(),
-            legacyV1Items = supersededV1
+            legacyV1Items = supersededV1,
+            remotePdfBlobs = pdfBlobs
         )
         for (orphan in orphans) {
             runCatching { apiClient.deleteFilePermanently(token, orphan.id) }
             if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_PAGE) pageMap?.remove(orphan.name)
             if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_IMAGE) imageMap?.remove(orphan.name)
+            if (orphan.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF) sources.remove(manifest.id to orphan.name)
         }
     }
 
@@ -1079,7 +1486,11 @@ internal class NotebookSync(
                 manifest.id.isNotBlank() && File(manifest.id).name == manifest.id &&
                 manifest.pages.all {
                     it.id.isNotBlank() && File(it.id).name == it.id &&
-                        it.pageBlobName.isNotBlank() && File(it.pageBlobName).name == it.pageBlobName
+                        if (it.pageBlobName == null) {
+                            it.pageHash == NotebookFingerprint.emptyPageHash(it)
+                        } else {
+                            it.pageBlobName.isNotBlank() && File(it.pageBlobName).name == it.pageBlobName
+                        }
                 } &&
                 manifest.pages.map { it.id }.distinct().size == manifest.pages.size &&
                 manifest.pages.map { it.pageIndex }.sorted() == manifest.pages.indices.toList() &&
@@ -1096,7 +1507,7 @@ internal class NotebookSync(
         onStatus: ((String) -> Unit)? = null
     ): NotebookExportBundle {
         checkpoint()
-        val bundle = fetchLegacyNotebookBundle(token, item.id, label, onStatus)
+        val bundle = fetchLegacyNotebookBundle(token, item.id, label, onStatus, remoteRevision = item.revision)
             ?: error("Could not read ${item.name}. Both versions have been kept.")
         check(item.noteItId == null || item.noteItId == bundle.id)
         check(
@@ -1116,26 +1527,30 @@ internal class NotebookSync(
         token: String,
         fileId: String,
         label: String,
-        onStatus: ((String) -> Unit)?
+        onStatus: ((String) -> Unit)?,
+        remoteRevision: String? = null
     ): NotebookExportBundle? {
-        val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
-        val tmpFile = File(syncTmpDir, "dl_${fileId}_${System.nanoTime()}.noteit.gz")
-        return try {
-            val downloaded = apiClient.downloadFileToFile(
-                token = token,
-                fileId = fileId,
-                destFile = tmpFile,
-                canContinue = canApply,
-                onProgressBytes = onStatus?.let { cb ->
-                    { bytes ->
-                        val mb = String.format(java.util.Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
-                        cb("Downloading \"$label\" ($mb MB)…")
-                    }
+        val destFile = restoreStaging.legacyBundleFile(fileId)
+        val resuming = File(destFile.parentFile, "${destFile.name}.part").let { it.isFile && it.length() > 0L }
+        val verb = if (resuming) "Resuming" else "Downloading"
+        val downloaded = apiClient.downloadFileToFile(
+            token = token,
+            fileId = fileId,
+            destFile = destFile,
+            canContinue = canApply,
+            onProgressBytes = onStatus?.let { cb ->
+                { bytes ->
+                    val mb = String.format(java.util.Locale.US, "%.1f", bytes / (1024.0 * 1024.0))
+                    cb("$verb \"$label\" ($mb MB)…")
                 }
-            )
-            if (!downloaded || tmpFile.length() == 0L) return null
+            },
+            resume = true,
+            remoteVersion = remoteRevision
+        )
+        if (!downloaded || destFile.length() == 0L) return null
+        return try {
             runCatching {
-                PushbackInputStream(BufferedInputStream(FileInputStream(tmpFile)), 2).use { pbis ->
+                PushbackInputStream(BufferedInputStream(FileInputStream(destFile)), 2).use { pbis ->
                     val magic = ByteArray(2)
                     val read = pbis.read(magic)
                     if (read > 0) pbis.unread(magic, 0, read)
@@ -1150,7 +1565,7 @@ internal class NotebookSync(
                 }
             }.getOrNull()
         } finally {
-            tmpFile.delete()
+            destFile.delete()
         }
     }
 
@@ -1177,7 +1592,16 @@ internal class NotebookSync(
             val pdf = assets[bundle.id to drivePdfName(bundle.id, bundle.pdfFileName, name)]
                 ?: error("Missing PDF in ${bundle.title}")
             pdfPageCache.evictNotebook(name)
-            check(apiClient.downloadFileToFile(token, pdf.id, file, canApply) && file.length() > 0L)
+            check(
+                apiClient.downloadFileToFile(
+                    token = token,
+                    fileId = pdf.id,
+                    destFile = file,
+                    canContinue = canApply,
+                    resume = true,
+                    remoteVersion = pdf.revision
+                ) && file.length() > 0L
+            )
         }
     }
 
