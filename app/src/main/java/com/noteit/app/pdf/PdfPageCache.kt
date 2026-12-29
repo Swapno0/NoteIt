@@ -43,8 +43,38 @@ class PdfPageCache(
 
     private val rendererLock = Any()
     private var maxCacheKb = (maxCacheBytes / 1024).coerceAtLeast(16 * 1024)
+    @Volatile
     private var cache = createCache(maxCacheKb)
     private val openHandles = LinkedHashMap<String, OpenPdfHandle>(4, 0.75f, true)
+
+    internal fun cacheKey(pdfFileName: String, pageIndex: Int, targetWidthPx: Int): String =
+        "$pdfFileName:$pageIndex:$targetWidthPx"
+
+    /**
+     * Lock-free O(1) L1 memory lookup safe on the Main thread (never acquires [rendererLock]).
+     */
+    fun getMemoryCached(pdfFile: File, pageIndex: Int, targetWidthPx: Int): Bitmap? {
+        if (pageIndex < 0) return null
+        val c = cache
+        return c.get(cacheKey(pdfFile.name, pageIndex, targetWidthPx))?.takeIf { !it.isRecycled }
+    }
+
+    /**
+     * Lock-free lookup returning the preferred full-res bitmap if cached, otherwise falling back
+     * to the fast preview bitmap so flinging never blanks white when a preview is already in RAM.
+     */
+    fun getBestMemoryCached(
+        pdfFile: File,
+        pageIndex: Int,
+        preferredWidthPx: Int,
+        previewWidthPx: Int
+    ): Bitmap? {
+        getMemoryCached(pdfFile, pageIndex, preferredWidthPx)?.let { return it }
+        if (previewWidthPx > 0 && previewWidthPx != preferredWidthPx) {
+            return getMemoryCached(pdfFile, pageIndex, previewWidthPx)
+        }
+        return null
+    }
 
     private fun createCache(maxSizeKb: Int): LruCache<String, Bitmap> {
         return object : LruCache<String, Bitmap>(maxSizeKb) {
@@ -143,7 +173,7 @@ class PdfPageCache(
         targetWidthPx: Int = 1200
     ): Bitmap? = withContext(Dispatchers.IO) {
         if (!pdfFile.exists() || pageIndex < 0) return@withContext null
-        val key = "${pdfFile.name}:$pageIndex:$targetWidthPx"
+        val key = cacheKey(pdfFile.name, pageIndex, targetWidthPx)
         cache.get(key)?.let { if (!it.isRecycled) return@withContext it }
 
         synchronized(rendererLock) {

@@ -707,6 +707,10 @@ fun EditorScreen(
                                     container, state.notebook?.pdfFileName, state.pages,
                                     state.currentPageIndex, primaryBudget.pdfRenderWidthPx, 0L,
                                     prefetchRadius = primaryBudget.pdfBitmapRadius,
+                                    previewAhead = primaryBudget.pdfPreviewAhead,
+                                    previewBehind = primaryBudget.pdfPreviewBehind,
+                                    previewWidth = primaryBudget.pdfPreviewWidthPx,
+                                    scrollPageIndexFlow = viewModel.scrollDisplayPageIndex,
                                     rasterAt = viewModel::pageRasterOrSchedule,
                                     content = viewModel::pageContentOrSchedule
                                 ),

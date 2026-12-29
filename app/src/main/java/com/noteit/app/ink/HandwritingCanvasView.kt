@@ -234,7 +234,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private companion object {
         const val STYLUS_LIFT_GRACE_MS = 180L
         const val PALM_TOUCH_MAJOR_DP = 36f
-        const val RENDER_NODE_SCALE_REFRESH_RATIO = 0.35f
         const val STROKE_CHUNK_SIZE = 200
     }
 
@@ -243,7 +242,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         var recordedStrokes: List<InkStroke> = emptyList(),
         var verifiedGeneration: Long = -1L,
         var recordedDark: Boolean = false,
-        var recordedScale: Float = -1f,
         var recordedWidth: Int = -1,
         var recordedHeight: Int = -1
     )
@@ -269,7 +267,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val screenBoundsRect = RectF()
     private val sheetVisibleRect = RectF()
     private val identityMatrix = Matrix()
-    private var recordedRenderNodeScale = 1f
 
     private val wetStrokesFinishedListener = object : InProgressStrokesFinishedListener {
         override fun onStrokesFinished(strokes: Map<InProgressStrokeId, Stroke>) {
@@ -1114,6 +1111,17 @@ class HandwritingCanvasView(context: Context) : View(context) {
         )
         if (!PageJumpPolicy.shouldApplyContent(decision)) {
             lastSetPagesAccepted = false
+            val activeSheet = lookup(currentPageIndex)
+            if (activeSheet != null && activeSheet.pageId == currentPageId) {
+                val latestPdf = activeSheet.pdfBitmap?.takeIf { !it.isRecycled }
+                if ((latestPdf != null && latestPdf !== pdfBackgroundBitmap) ||
+                    (pdfBackgroundBitmap?.isRecycled == true)
+                ) {
+                    pdfBackgroundBitmap = latestPdf
+                    bgImageDirty = true
+                    cacheDirty = true
+                }
+            }
             if (lookupChanged) invalidate()
             return false
         }
@@ -1658,7 +1666,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             partitionedStrokes = allStrokes
             strokeGeneration++
         }
-        syncAndDrawStrokeChunks(canvas, highlighterChunkNodes, highlighters, isDarkPaper, totalScale, w, h, "NoteItHl")
+        syncAndDrawStrokeChunks(canvas, highlighterChunkNodes, highlighters, isDarkPaper, w, h, "NoteItHl")
 
         // 3. Shapes layer
         val shNode = shapesLayerNode ?: return
@@ -1681,7 +1689,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         canvas.drawRenderNode(shNode)
 
         // 4. Regular ink chunks (Fountain, Ballpoint, Brush, Pencil)
-        syncAndDrawStrokeChunks(canvas, inkChunkNodes, regularInk, isDarkPaper, totalScale, w, h, "NoteItInk")
+        syncAndDrawStrokeChunks(canvas, inkChunkNodes, regularInk, isDarkPaper, w, h, "NoteItInk")
 
         // 5. Text boxes layer
         val txNode = textLayerNode ?: return
@@ -1705,7 +1713,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         canvas.drawRenderNode(txNode)
 
-        recordedRenderNodeScale = totalScale
         cacheDirty = false
     }
 
@@ -1715,7 +1722,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         chunks: MutableList<StrokeChunkNode>,
         strokes: List<InkStroke>,
         isDarkPaper: Boolean,
-        totalScale: Float,
         w: Int,
         h: Int,
         labelPrefix: String
@@ -1734,10 +1740,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             } else {
                 StrokeChunkNode(RenderNode("$labelPrefix$chunkIdx")).also { chunks.add(it) }
             }
-            val scaleChanged = entry.recordedScale <= 0f ||
-                abs(totalScale / entry.recordedScale.coerceAtLeast(0.1f) - 1f) > RENDER_NODE_SCALE_REFRESH_RATIO
             val matches = entry.node.hasDisplayList() &&
-                !scaleChanged &&
                 entry.recordedDark == isDarkPaper &&
                 entry.recordedWidth == w &&
                 entry.recordedHeight == h &&
@@ -1756,7 +1759,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             canvas = c,
                             stroke = slice[k],
                             isDarkPaper = isDarkPaper,
-                            strokeToScreenMatrix = renderNodeScaleMatrix,
+                            strokeToScreenMatrix = identityMatrix,
                             viewportBounds = null,
                             useInkRenderer = true
                         )
@@ -1766,7 +1769,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
                 entry.recordedStrokes = slice
                 entry.recordedDark = isDarkPaper
-                entry.recordedScale = totalScale
                 entry.recordedWidth = w
                 entry.recordedHeight = h
             }
@@ -1948,6 +1950,19 @@ class HandwritingCanvasView(context: Context) : View(context) {
             val latestSheet = pageAt(currentPageIndex)
             if (latestSheet != null && latestSheet.pageId == currentPageId && !latestSheet.content.isEmpty) {
                 pageContent = pendingStrokeBuffer.mergeForPage(currentPageTarget().key, latestSheet.content)
+            }
+        }
+        if (currentPdfFile != null && currentPdfPageIndex != null) {
+            val latestPdfSheet = pageAt(currentPageIndex)
+            if (latestPdfSheet != null && latestPdfSheet.pageId == currentPageId) {
+                val latestPdf = latestPdfSheet.pdfBitmap?.takeIf { !it.isRecycled }
+                if ((latestPdf != null && latestPdf !== pdfBackgroundBitmap) ||
+                    (pdfBackgroundBitmap?.isRecycled == true)
+                ) {
+                    pdfBackgroundBitmap = latestPdf
+                    bgImageDirty = true
+                    cacheDirty = true
+                }
             }
         }
         // Draw committed page: use pre-rendered crisp page raster when clean & at fit zoom (or while

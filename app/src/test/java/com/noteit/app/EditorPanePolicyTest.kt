@@ -73,6 +73,24 @@ class EditorPanePolicyTest {
         assertEquals(1, splitResting.decodeBehind)
         assertEquals(1, popupResting.decodeAhead)
         assertEquals(1, popupResting.decodeBehind)
+
+        // Option A two-tier PDF budgets: ±1 full-res across all roles/priorities,
+        // shared 550px fast preview width, and 10 ahead / 6 back previews on active primary/split.
+        listOf(primaryActive, primaryResting, splitActive, splitResting, popupActive, popupResting).forEach {
+            assertEquals(1, it.pdfBitmapRadius)
+            assertEquals(EditorPanePolicy.SHARED_PDF_PREVIEW_WIDTH_PX, it.pdfPreviewWidthPx)
+        }
+        assertEquals(550, EditorPanePolicy.SHARED_PDF_PREVIEW_WIDTH_PX)
+        assertEquals(10, primaryActive.pdfPreviewAhead)
+        assertEquals(6, primaryActive.pdfPreviewBehind)
+        assertEquals(10, splitActive.pdfPreviewAhead)
+        assertEquals(6, splitActive.pdfPreviewBehind)
+        assertEquals(6, popupActive.pdfPreviewAhead)
+        assertEquals(4, popupActive.pdfPreviewBehind)
+        listOf(primaryResting, splitResting, popupResting).forEach {
+            assertEquals(2, it.pdfPreviewAhead)
+            assertEquals(1, it.pdfPreviewBehind)
+        }
     }
 
     @Test

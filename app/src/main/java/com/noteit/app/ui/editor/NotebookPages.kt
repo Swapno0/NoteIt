@@ -21,11 +21,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import com.noteit.app.AppContainer
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.data.local.effectivePdfFileName
@@ -33,6 +34,100 @@ import com.noteit.app.ink.PagePreviewData
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PaperTemplate
 import kotlin.math.abs
+
+internal data class PdfPrefetchRequest(
+    val pagePosition: Int,
+    val targetWidthPx: Int,
+    val isPreview: Boolean,
+    val distance: Int
+)
+
+/**
+ * Pure two-tier PDF prefetch planner (Option A):
+ * 1. Instant lightweight previews for center + immediate neighbors (if nothing cached yet)
+ * 2. Crisp full-res for center ± fullResRadius (favoring scroll direction)
+ * 3. Wide fast-scroll preview buffer (previewAhead in scroll direction, previewBehind opposite,
+ *    interleaved 2:1 favoring scroll direction)
+ */
+internal fun buildPdfPrefetchPlan(
+    centerIndex: Int,
+    pageCount: Int,
+    direction: Int,
+    fullResRadius: Int,
+    fullResWidthPx: Int,
+    previewAhead: Int,
+    previewBehind: Int,
+    previewWidthPx: Int,
+    isPdfAt: (Int) -> Boolean,
+    hasFullResAt: (Int) -> Boolean,
+    hasAnyCachedAt: (Int) -> Boolean
+): List<PdfPrefetchRequest> {
+    if (pageCount <= 0) return emptyList()
+    val safeCenter = centerIndex.coerceIn(0, pageCount - 1)
+    val dir = if (direction < 0) -1 else 1
+    val scheduled = HashSet<Pair<Int, Int>>()
+    val out = ArrayList<PdfPrefetchRequest>()
+
+    fun enqueue(pos: Int, widthPx: Int, isPreview: Boolean) {
+        if (pos !in 0 until pageCount || widthPx <= 0 || !isPdfAt(pos)) return
+        if (scheduled.add(pos to widthPx)) {
+            out.add(PdfPrefetchRequest(pos, widthPx, isPreview, abs(pos - safeCenter)))
+        }
+    }
+
+    // Stage 1: Instant uncached previews for current + immediate neighbors
+    if (previewWidthPx > 0 && previewWidthPx < fullResWidthPx) {
+        for (pos in listOf(safeCenter, safeCenter + dir, safeCenter - dir)) {
+            if (pos in 0 until pageCount && isPdfAt(pos) && !hasAnyCachedAt(pos)) {
+                enqueue(pos, previewWidthPx, isPreview = true)
+            }
+        }
+    }
+
+    // Stage 2: Crisp full-res for center and 1..fullResRadius
+    if (safeCenter in 0 until pageCount && isPdfAt(safeCenter) && !hasFullResAt(safeCenter)) {
+        enqueue(safeCenter, fullResWidthPx, isPreview = false)
+    }
+    val safeFullRadius = fullResRadius.coerceAtLeast(0)
+    for (d in 1..safeFullRadius) {
+        val aheadPos = safeCenter + d * dir
+        if (aheadPos in 0 until pageCount && isPdfAt(aheadPos) && !hasFullResAt(aheadPos)) {
+            enqueue(aheadPos, fullResWidthPx, isPreview = false)
+        }
+        val behindPos = safeCenter - d * dir
+        if (behindPos in 0 until pageCount && isPdfAt(behindPos) && !hasFullResAt(behindPos)) {
+            enqueue(behindPos, fullResWidthPx, isPreview = false)
+        }
+    }
+
+    // Stage 3: Wide fast-scroll preview buffer interleaved 2:1 favoring scroll direction
+    if (previewWidthPx > 0) {
+        val safeAhead = previewAhead.coerceAtLeast(0)
+        val safeBehind = previewBehind.coerceAtLeast(0)
+        var a = 1
+        var b = 1
+        while (a <= safeAhead || b <= safeBehind) {
+            repeat(2) {
+                if (a <= safeAhead) {
+                    val pos = safeCenter + a * dir
+                    if (pos in 0 until pageCount && isPdfAt(pos) && !hasAnyCachedAt(pos)) {
+                        enqueue(pos, previewWidthPx, isPreview = true)
+                    }
+                    a++
+                }
+            }
+            if (b <= safeBehind) {
+                val pos = safeCenter - b * dir
+                if (pos in 0 until pageCount && isPdfAt(pos) && !hasAnyCachedAt(pos)) {
+                    enqueue(pos, previewWidthPx, isPreview = true)
+                }
+                b++
+            }
+        }
+    }
+
+    return out
+}
 
 /** Decode neighboring sheets once per data change. Supports multiple distinct PDFs per notebook. */
 @Composable
@@ -43,64 +138,103 @@ internal fun rememberPageLookup(
     index: Int,
     targetWidth: Int,
     prefetchVersion: Long = 0L,
-    prefetchRadius: Int = 2,
+    prefetchRadius: Int = 1,
+    previewAhead: Int = 10,
+    previewBehind: Int = 6,
+    previewWidth: Int = EditorPanePolicy.SHARED_PDF_PREVIEW_WIDTH_PX,
+    scrollPageIndexFlow: StateFlow<Int>? = null,
     rasterAt: ((PageEntity) -> Bitmap?)? = null,
     content: (PageEntity) -> PageContent
 ): (Int) -> PagePreviewData? {
-    val bitmaps = remember { mutableStateMapOf<Pair<String, Int>, Bitmap>() }
     val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
-    LaunchedEffect(memoryTrimGen) {
-        if (memoryTrimGen > 0) {
-            val currentPage = pages.getOrNull(index)
-            val currentKey = currentPage?.let { p ->
-                val fn = p.effectivePdfFileName(pdfName)
-                val idx = p.pdfPageIndex
-                if (fn != null && idx != null) fn to idx else null
-            }
-            if (currentKey != null) {
-                bitmaps.keys.retainAll(setOf(currentKey))
-            } else {
-                bitmaps.clear()
-            }
-        }
-    }
-    val nearby = buildList {
-        fun addAt(pos: Int) {
-            val p = pages.getOrNull(pos) ?: return
-            val fn = p.effectivePdfFileName(pdfName) ?: return
-            val num = p.pdfPageIndex ?: return
-            add(fn to num)
-        }
-        addAt(index)
-        for (dist in 1..prefetchRadius.coerceAtLeast(0)) {
-            addAt(index - dist)
-            addAt(index + dist)
-        }
-    }
     var pdfBitmapVersion by remember(pdfName) { mutableLongStateOf(0L) }
-    LaunchedEffect(nearby, targetWidth) {
-        val nearbySet = nearby.toSet()
-        bitmaps.keys.retainAll(nearbySet)
-        for (key in nearby) {
-            if (key !in bitmaps) {
-                val file = container.noteRepository.pdfFile(key.first)
-                container.pdfPageCache.renderPage(file, key.second, targetWidth)?.let {
-                    bitmaps[key] = it
+    val lastPrefetchIndexRef = remember(pdfName) { intArrayOf(index) }
+    val flowFallbackKey = if (scrollPageIndexFlow == null) index else -1
+
+    LaunchedEffect(
+        pages,
+        pdfName,
+        targetWidth,
+        previewWidth,
+        prefetchRadius,
+        previewAhead,
+        previewBehind,
+        scrollPageIndexFlow,
+        memoryTrimGen,
+        flowFallbackKey
+    ) {
+        suspend fun runPrefetchAround(center: Int) {
+            if (pages.isEmpty()) return
+            val direction = when (PagePrefetchPlanner.computeDirection(lastPrefetchIndexRef[0], center)) {
+                ScrollDirection.BACKWARD -> -1
+                ScrollDirection.FORWARD, ScrollDirection.NONE -> 1
+            }
+            lastPrefetchIndexRef[0] = center
+            val plan = buildPdfPrefetchPlan(
+                centerIndex = center,
+                pageCount = pages.size,
+                direction = direction,
+                fullResRadius = prefetchRadius,
+                fullResWidthPx = targetWidth,
+                previewAhead = previewAhead,
+                previewBehind = previewBehind,
+                previewWidthPx = previewWidth,
+                isPdfAt = { pos ->
+                    val page = pages.getOrNull(pos) ?: return@buildPdfPrefetchPlan false
+                    page.effectivePdfFileName(pdfName) != null && page.pdfPageIndex != null
+                },
+                hasFullResAt = { pos ->
+                    val page = pages.getOrNull(pos) ?: return@buildPdfPrefetchPlan false
+                    val fn = page.effectivePdfFileName(pdfName) ?: return@buildPdfPrefetchPlan false
+                    val pdfIdx = page.pdfPageIndex ?: return@buildPdfPrefetchPlan false
+                    val file = container.noteRepository.pdfFile(fn)
+                    container.pdfPageCache.getMemoryCached(file, pdfIdx, targetWidth) != null
+                },
+                hasAnyCachedAt = { pos ->
+                    val page = pages.getOrNull(pos) ?: return@buildPdfPrefetchPlan false
+                    val fn = page.effectivePdfFileName(pdfName) ?: return@buildPdfPrefetchPlan false
+                    val pdfIdx = page.pdfPageIndex ?: return@buildPdfPrefetchPlan false
+                    val file = container.noteRepository.pdfFile(fn)
+                    container.pdfPageCache.getBestMemoryCached(file, pdfIdx, targetWidth, previewWidth) != null
+                }
+            )
+            for (req in plan) {
+                val page = pages.getOrNull(req.pagePosition) ?: continue
+                val fn = page.effectivePdfFileName(pdfName) ?: continue
+                val pdfIdx = page.pdfPageIndex ?: continue
+                val file = container.noteRepository.pdfFile(fn)
+                val rendered = container.pdfPageCache.renderPage(file, pdfIdx, req.targetWidthPx)
+                if (rendered != null && req.distance <= 2) {
                     pdfBitmapVersion++
                 }
             }
         }
+
+        if (scrollPageIndexFlow != null) {
+            scrollPageIndexFlow.collectLatest { liveIndex ->
+                runPrefetchAround(liveIndex)
+            }
+        } else {
+            runPrefetchAround(index)
+        }
     }
+
     // Keep the lookup reference stable across scroll-driven index changes so mid-fling seam
     // crossings do not wipe preview entries or trigger redundant setPages() churn.
-    return remember(pages, pdfName, content, rasterAt, pdfBitmapVersion) {
+    return remember(pages, pdfName, targetWidth, previewWidth, content, rasterAt, pdfBitmapVersion, memoryTrimGen) {
         val previews = mutableMapOf<Int, PagePreviewData>()
         fun lookup(position: Int): PagePreviewData? {
             val page = pages.getOrNull(position) ?: return null
             val latestContent = content(page)
             val resolvedPdf = page.effectivePdfFileName(pdfName)
-            val bmp = if (resolvedPdf != null && page.pdfPageIndex != null) {
-                bitmaps[resolvedPdf to page.pdfPageIndex]
+            val resolvedPdfFile = resolvedPdf?.let { container.noteRepository.pdfFile(it) }
+            val bmp = if (resolvedPdfFile != null && page.pdfPageIndex != null) {
+                container.pdfPageCache.getBestMemoryCached(
+                    pdfFile = resolvedPdfFile,
+                    pageIndex = page.pdfPageIndex,
+                    preferredWidthPx = targetWidth,
+                    previewWidthPx = previewWidth
+                )
             } else null
             val raster = if (bmp == null) rasterAt?.invoke(page) else null
             val existing = previews[position]
@@ -120,7 +254,6 @@ internal fun rememberPageLookup(
                     (widthPt * bmpRatio).coerceAtLeast(300f)
                 } else storedHeight
             } else storedHeight
-            val resolvedPdfFile = resolvedPdf?.let { container.noteRepository.pdfFile(it) }
             return PagePreviewData(
                 page.id, widthPt, heightPt,
                 PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED,

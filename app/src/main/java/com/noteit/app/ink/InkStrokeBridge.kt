@@ -1,10 +1,12 @@
 package com.noteit.app.ink
 
+import android.graphics.Path
 import android.graphics.RectF
 import android.util.Base64
 import android.util.LruCache
 import androidx.ink.brush.InputToolType
 import androidx.ink.geometry.PartitionedMesh
+import androidx.ink.geometry.outlinesToPath
 import androidx.ink.storage.decode
 import androidx.ink.storage.encode
 import androidx.ink.strokes.MutableStrokeInputBatch
@@ -20,7 +22,18 @@ import kotlin.math.abs
 data class CachedNativeStroke(
     val stroke: Stroke,
     val bounds: RectF
-)
+) {
+    @Volatile
+    private var cachedOutlinePaths: List<Path>? = null
+
+    fun getOrExtractOutlinePaths(): List<Path> {
+        cachedOutlinePaths?.let { return it }
+        return synchronized(this) {
+            cachedOutlinePaths?.let { return it }
+            InkStrokeBridge.extractOutlinePaths(stroke).also { cachedOutlinePaths = it }
+        }
+    }
+}
 
 /**
  * Bridges NoteIt's serializable vector [InkStroke] model with Jetpack Ink's native [Stroke],
@@ -90,6 +103,39 @@ object InkStrokeBridge {
         synchronized(cacheLock) {
             strokeCache.evictAll()
         }
+    }
+
+    /**
+     * Extracts filled 2D outline [Path]s from a native Jetpack Ink [Stroke] using public
+     * `PartitionedMesh.outlinesToPath` so dry rendering avoids Android 14+ `Canvas.drawMesh`
+     * bugs inside hardware [android.graphics.RenderNode]s.
+     */
+    fun extractOutlinePaths(stroke: Stroke): List<Path> {
+        val shape = stroke.shape
+        return extractOutlinePaths(
+            renderGroupCount = shape.getRenderGroupCount(),
+            outlineCountForGroup = { group -> shape.getOutlineCount(group) },
+            extractGroupPath = { group -> shape.outlinesToPath(group) }
+        )
+    }
+
+    internal fun extractOutlinePaths(
+        renderGroupCount: Int,
+        outlineCountForGroup: (Int) -> Int,
+        extractGroupPath: (Int) -> Path?,
+        isPathEmpty: (Path) -> Boolean = { it.isEmpty }
+    ): List<Path> {
+        if (renderGroupCount <= 0) return emptyList()
+        val out = ArrayList<Path>(renderGroupCount)
+        for (group in 0 until renderGroupCount) {
+            val outlineCount = runCatching { outlineCountForGroup(group) }.getOrDefault(0)
+            if (outlineCount <= 0) continue
+            val path = runCatching { extractGroupPath(group) }.getOrNull() ?: continue
+            if (!isPathEmpty(path)) {
+                out.add(path)
+            }
+        }
+        return if (out.isEmpty()) emptyList() else out
     }
 
     /**

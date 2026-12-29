@@ -74,7 +74,41 @@ object StrokeCanvasRenderer {
     private val identityMatrix = Matrix()
     private val multiplyXfermode = PorterDuffXfermode(PorterDuff.Mode.MULTIPLY)
     private val fallbackStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val nativeOutlinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+    private val offscreenOutlinePaintThreadLocal = ThreadLocal<Paint>()
     private val liveFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+
+    internal enum class DryInkRenderStrategy {
+        OUTLINE_PATH,
+        FALLBACK_GEOMETRY,
+        CANVAS_STROKE_RENDERER
+    }
+
+    internal fun resolveDryInkRenderStrategy(
+        hasOutlinePaths: Boolean,
+        hasFallbackPoints: Boolean,
+        hasCanvasStrokeRenderer: Boolean
+    ): DryInkRenderStrategy = when {
+        hasOutlinePaths -> DryInkRenderStrategy.OUTLINE_PATH
+        hasFallbackPoints -> DryInkRenderStrategy.FALLBACK_GEOMETRY
+        hasCanvasStrokeRenderer -> DryInkRenderStrategy.CANVAS_STROKE_RENDERER
+        else -> DryInkRenderStrategy.FALLBACK_GEOMETRY
+    }
+
+    private fun obtainOutlinePaint(isMainThread: Boolean): Paint {
+        val paint = if (isMainThread) {
+            nativeOutlinePaint
+        } else {
+            offscreenOutlinePaintThreadLocal.get() ?: Paint(Paint.ANTI_ALIAS_FLAG).also {
+                offscreenOutlinePaintThreadLocal.set(it)
+            }
+        }
+        paint.isAntiAlias = true
+        paint.style = Paint.Style.FILL
+        paint.xfermode = null
+        paint.shader = null
+        return paint
+    }
     private val liveStrokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
@@ -498,12 +532,7 @@ object StrokeCanvasRenderer {
         if (stroke.points.isEmpty() && stroke.inkInputBatchBase64.isNullOrBlank()) return
 
         val isMainThread = Looper.myLooper() == Looper.getMainLooper()
-        val renderer = if (useInkRenderer) {
-            if (isMainThread) inkStrokeRenderer else getOffscreenInkRenderer()
-        } else {
-            null
-        }
-        if (renderer != null) {
+        if (useInkRenderer && InkRuntime.isAvailable) {
             val cached = if (allowSyncNativeBuild) {
                 InkStrokeBridge.getOrCreateNativeStroke(stroke, isDarkPaper)
             } else {
@@ -515,24 +544,47 @@ object StrokeCanvasRenderer {
                 if (viewportBounds != null && !RectF.intersects(viewportBounds, cached.bounds)) {
                     return
                 }
-                if (isMainThread) {
-                    canvas.save()
-                    try {
-                        renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
-                    } finally {
-                        canvas.restore()
-                    }
-                    return
-                } else {
-                    val drawn = runCatching {
-                        canvas.save()
-                        try {
-                            renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
-                        } finally {
-                            canvas.restore()
+                val outlinePaths = cached.getOrExtractOutlinePaths()
+                when (
+                    resolveDryInkRenderStrategy(
+                        hasOutlinePaths = outlinePaths.isNotEmpty(),
+                        hasFallbackPoints = stroke.points.isNotEmpty(),
+                        hasCanvasStrokeRenderer = true
+                    )
+                ) {
+                    DryInkRenderStrategy.OUTLINE_PATH -> {
+                        val outlinePaint = obtainOutlinePaint(isMainThread)
+                        outlinePaint.color = cached.stroke.brush.colorIntArgb
+                        for (i in outlinePaths.indices) {
+                            canvas.drawPath(outlinePaths[i], outlinePaint)
                         }
-                    }.isSuccess
-                    if (drawn) return
+                        return
+                    }
+                    DryInkRenderStrategy.FALLBACK_GEOMETRY -> Unit
+                    DryInkRenderStrategy.CANVAS_STROKE_RENDERER -> {
+                        val renderer = if (isMainThread) inkStrokeRenderer else getOffscreenInkRenderer()
+                        if (renderer != null) {
+                            if (isMainThread) {
+                                canvas.save()
+                                try {
+                                    renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                                } finally {
+                                    canvas.restore()
+                                }
+                                return
+                            } else {
+                                val drawn = runCatching {
+                                    canvas.save()
+                                    try {
+                                        renderer.draw(canvas, cached.stroke, strokeToScreenMatrix)
+                                    } finally {
+                                        canvas.restore()
+                                    }
+                                }.isSuccess
+                                if (drawn) return
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -572,13 +624,24 @@ object StrokeCanvasRenderer {
     }
 
     /**
-     * Draws a pending native dry [Stroke] using the shared [CanvasStrokeRenderer].
+     * Draws a pending native dry [Stroke] using cached outline paths, falling back to
+     * [CanvasStrokeRenderer] only if the mesh produces no outlines.
      */
     fun drawPendingNativeStroke(
         canvas: Canvas,
         nativeStroke: Stroke,
         strokeToScreenMatrix: Matrix = identityMatrix
     ) {
+        val outlinePaths = InkStrokeBridge.extractOutlinePaths(nativeStroke)
+        if (outlinePaths.isNotEmpty()) {
+            val isMainThread = Looper.myLooper() == Looper.getMainLooper()
+            val outlinePaint = obtainOutlinePaint(isMainThread)
+            outlinePaint.color = nativeStroke.brush.colorIntArgb
+            for (i in outlinePaths.indices) {
+                canvas.drawPath(outlinePaths[i], outlinePaint)
+            }
+            return
+        }
         val renderer = inkStrokeRenderer ?: return
         canvas.save()
         try {

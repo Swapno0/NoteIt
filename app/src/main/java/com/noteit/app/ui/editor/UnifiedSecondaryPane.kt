@@ -817,6 +817,10 @@ fun UnifiedSecondaryPane(
                             targetWidth = budget.pdfRenderWidthPx,
                             prefetchVersion = 0L,
                             prefetchRadius = budget.pdfBitmapRadius,
+                            previewAhead = budget.pdfPreviewAhead,
+                            previewBehind = budget.pdfPreviewBehind,
+                            previewWidth = budget.pdfPreviewWidthPx,
+                            scrollPageIndexFlow = viewModel.scrollDisplayPageIndex,
                             rasterAt = viewModel::pageRasterOrSchedule,
                             content = viewModel::pageContentOrSchedule
                         ),
