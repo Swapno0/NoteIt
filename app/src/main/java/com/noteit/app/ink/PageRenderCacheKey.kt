@@ -1,6 +1,7 @@
 package com.noteit.app.ink
 
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlin.math.ln
 import kotlin.math.roundToInt
 
@@ -17,7 +18,8 @@ data class PageSheetRenderKey(
     val paperColorHex: String,
     val pdfBitmapIdentity: Int,
     val isDarkPaper: Boolean,
-    val scaleBucket: Int
+    val scaleBucket: Int,
+    val themeFontTag: String = ThemeTypefaces.FONT_TAG_SANS
 ) {
     companion object {
         // Bucket zoom levels logarithmically (~25% step) so gentle pinch jitter or neighbor fit

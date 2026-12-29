@@ -10,6 +10,7 @@ import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.ui.theme.ThemeTypefaces
 import java.io.File
 import java.io.FileOutputStream
 import kotlin.math.ceil
@@ -43,7 +44,8 @@ data class PageRasterKey(
     val heightInt: Int,
     val targetWidthPx: Int,
     val syncedBlocksHash: Int,
-    val digest: String
+    val digest: String,
+    val themeFontTag: String = ThemeTypefaces.FONT_TAG_SANS
 ) {
     val safePageId: String
         get() = pageId.replace(Regex("[^a-zA-Z0-9._-]"), "_")
@@ -63,7 +65,8 @@ data class PageRasterKey(
             widthPt: Float,
             heightPt: Float,
             targetWidthPx: Int,
-            syncedBlocksHash: Int = 0
+            syncedBlocksHash: Int = 0,
+            themeFontTag: String = ThemeTypefaces.FONT_TAG_SANS
         ): PageRasterKey {
             val normalizedHex = PaperColorPalette.normalizePaperColorHex(paperColorHex)
             val wInt = ceil(widthPt.coerceAtLeast(300f)).toInt()
@@ -77,7 +80,8 @@ data class PageRasterKey(
                 append(normalizedHex.uppercase()).append('|')
                 append(wInt).append('x').append(hInt).append('|')
                 append(safeTargetW).append('|')
-                append(syncedBlocksHash)
+                append(syncedBlocksHash).append('|')
+                append(themeFontTag)
             }
             val digest = fnv1a64Hex(raw)
             return PageRasterKey(
@@ -89,7 +93,8 @@ data class PageRasterKey(
                 heightInt = hInt,
                 targetWidthPx = safeTargetW,
                 syncedBlocksHash = syncedBlocksHash,
-                digest = digest
+                digest = digest,
+                themeFontTag = themeFontTag
             )
         }
 
@@ -223,7 +228,8 @@ class PageRasterCache(
             width = key.widthInt.toFloat(),
             height = key.heightInt.toFloat(),
             template = key.template,
-            paperColorHex = key.paperColorHex
+            paperColorHex = key.paperColorHex,
+            fontTag = key.themeFontTag
         )
         val isDark = PaperColorPalette.isDarkPaper(key.paperColorHex)
         StrokeCanvasRenderer.renderPageContent(
@@ -234,7 +240,8 @@ class PageRasterCache(
             strokeToScreenMatrix = scaleMatrix,
             viewportBounds = null,
             useInkRenderer = true,
-            allowSyncNativeBuild = true
+            allowSyncNativeBuild = true,
+            fontTag = key.themeFontTag
         )
         canvas.restore()
 

@@ -87,11 +87,14 @@ class PerformanceAndSafetyTest {
     }
 
     @Test
-    fun themeMode_replacesSystemWithNaruto() {
+    fun themeMode_replacesInkwellWithObsidian() {
         val names = ThemeMode.entries.map { it.name }
         assertTrue("NARUTO" in names)
+        assertTrue("OBSIDIAN" in names)
+        assertFalse("INKWELL" in names)
         assertFalse("SYSTEM" in names)
         assertEquals("Naruto", ThemeMode.NARUTO.displayName)
+        assertEquals("Obsidian", ThemeMode.OBSIDIAN.displayName)
         assertEquals(6, ThemeMode.entries.size)
     }
 

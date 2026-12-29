@@ -4,7 +4,22 @@ import kotlinx.serialization.Serializable
 import java.util.UUID
 
 @Serializable
-enum class TextBlockKind { TEXT, H1, H2, H3, BULLET, NUMBER, TODO, TOGGLE, DIVIDER, IMAGE, AUDIO, TOC, COLUMNS_2, COLUMNS_3 }
+enum class TextBlockKind {
+    TEXT, H1, H2, H3, BULLET, NUMBER, TODO, TOGGLE,
+    QUOTE, CODE, CALLOUT, TABLE, PDF,
+    DIVIDER, IMAGE, AUDIO, TOC, COLUMNS_2, COLUMNS_3
+}
+
+@Serializable
+enum class DocumentPropertyType { TEXT, NUMBER, DATE, CHECKBOX, LIST }
+
+@Serializable
+data class DocumentProperty(
+    val id: String = UUID.randomUUID().toString(),
+    val key: String = "",
+    val value: String = "",
+    val type: DocumentPropertyType = DocumentPropertyType.TEXT
+)
 
 @Serializable
 data class InlineSpan(
@@ -12,7 +27,13 @@ data class InlineSpan(
     val end: Int,
     val bold: Boolean = false,
     val italic: Boolean = false,
-    val color: String? = null
+    val color: String? = null,
+    val underline: Boolean = false,
+    val strikethrough: Boolean = false,
+    val code: Boolean = false,
+    val highlight: String? = null,
+    val linkUrl: String? = null,
+    val linkedDocId: String? = null
 )
 
 @Serializable
@@ -30,7 +51,11 @@ data class TextBlock(
     val columns: List<String> = emptyList(),
     val columnWeights: List<Float> = emptyList(),
     val spans: List<InlineSpan> = emptyList(),
-    val columnSpans: List<List<InlineSpan>> = emptyList()
+    val columnSpans: List<List<InlineSpan>> = emptyList(),
+    val alignment: String = "left",
+    val tableRows: List<List<String>> = emptyList(),
+    val pdfPageCount: Int = 0,
+    val language: String = ""
 )
 
 @Serializable
@@ -43,7 +68,10 @@ data class TextDocument(
     val deleted: Boolean = false,
     val coverColor: String = "blue",
     val background: String = "default",
-    val folderId: String? = null
+    val folderId: String? = null,
+    val favorite: Boolean = false,
+    val tags: List<String> = emptyList(),
+    val properties: List<DocumentProperty> = emptyList()
 ) {
     fun sameContentAs(other: TextDocument): Boolean =
         title == other.title &&
@@ -51,7 +79,41 @@ data class TextDocument(
             deleted == other.deleted &&
             coverColor == other.coverColor &&
             background == other.background &&
-            folderId == other.folderId
+            folderId == other.folderId &&
+            favorite == other.favorite &&
+            tags == other.tags &&
+            properties == other.properties
+}
+
+object DocumentPropertiesLogic {
+    fun extractTags(properties: List<DocumentProperty>): List<String> {
+        val result = LinkedHashSet<String>()
+        for (prop in properties) {
+            if (prop.key.trim().equals("tags", ignoreCase = true)) {
+                prop.value.split(',', '\n')
+                    .map { it.trim().removePrefix("#").trim() }
+                    .filter { it.isNotEmpty() }
+                    .forEach { result.add(it) }
+            }
+        }
+        return result.toList()
+    }
+
+    fun syncTags(doc: TextDocument): TextDocument {
+        val hasTagsProp = doc.properties.any { it.key.trim().equals("tags", ignoreCase = true) }
+        return if (hasTagsProp) {
+            doc.copy(tags = extractTags(doc.properties))
+        } else {
+            doc
+        }
+    }
+
+    fun withProperties(doc: TextDocument, newProperties: List<DocumentProperty>): TextDocument {
+        val hadTagsProp = doc.properties.any { it.key.trim().equals("tags", ignoreCase = true) }
+        val hasTagsProp = newProperties.any { it.key.trim().equals("tags", ignoreCase = true) }
+        val nextTags = if (hasTagsProp || hadTagsProp) extractTags(newProperties) else doc.tags
+        return doc.copy(properties = newProperties, tags = nextTags)
+    }
 }
 
 data class DocumentSummary(
@@ -62,7 +124,9 @@ data class DocumentSummary(
     val folderId: String? = null,
     val coverColor: String = "blue",
     val updatedAt: Long = 0L,
-    val syncedRevision: String? = null
+    val syncedRevision: String? = null,
+    val favorite: Boolean = false,
+    val tags: List<String> = emptyList()
 ) {
     val isSynced: Boolean get() = revision == syncedRevision
 }
@@ -85,9 +149,14 @@ object TextEditing {
         SlashCommand("number", "Numbered list", TextBlockKind.NUMBER, listOf("ol", "numbered")),
         SlashCommand("todo", "To-do list", TextBlockKind.TODO, listOf("check", "checkbox")),
         SlashCommand("toggle", "Toggle list", TextBlockKind.TOGGLE),
+        SlashCommand("quote", "Quote", TextBlockKind.QUOTE, listOf("blockquote")),
+        SlashCommand("code", "Code block", TextBlockKind.CODE, listOf("codeblock")),
+        SlashCommand("callout", "Callout", TextBlockKind.CALLOUT, listOf("note", "tip", "warning")),
+        SlashCommand("table", "Table", TextBlockKind.TABLE, listOf("grid")),
         SlashCommand("divider", "Divider", TextBlockKind.DIVIDER, listOf("hr", "line")),
         SlashCommand("image", "Image", TextBlockKind.IMAGE, listOf("img", "photo")),
         SlashCommand("audio", "Audio recording", TextBlockKind.AUDIO, listOf("voice", "record")),
+        SlashCommand("pdf", "PDF attachment", TextBlockKind.PDF, listOf("file")),
         SlashCommand("toc", "Table of contents", TextBlockKind.TOC, listOf("contents")),
         SlashCommand("2col", "2 columns", TextBlockKind.COLUMNS_2, listOf("2columns", "columns", "col2")),
         SlashCommand("3col", "3 columns", TextBlockKind.COLUMNS_3, listOf("3columns", "col3"))
@@ -96,10 +165,48 @@ object TextEditing {
         "text" to TextBlockKind.TEXT, "h1" to TextBlockKind.H1, "h2" to TextBlockKind.H2,
         "h3" to TextBlockKind.H3, "bullet" to TextBlockKind.BULLET, "number" to TextBlockKind.NUMBER,
         "todo" to TextBlockKind.TODO, "toggle" to TextBlockKind.TOGGLE,
+        "quote" to TextBlockKind.QUOTE, "code" to TextBlockKind.CODE,
+        "callout" to TextBlockKind.CALLOUT, "table" to TextBlockKind.TABLE,
         "divider" to TextBlockKind.DIVIDER, "image" to TextBlockKind.IMAGE,
-        "audio" to TextBlockKind.AUDIO, "toc" to TextBlockKind.TOC,
+        "audio" to TextBlockKind.AUDIO, "pdf" to TextBlockKind.PDF, "toc" to TextBlockKind.TOC,
         "2col" to TextBlockKind.COLUMNS_2, "3col" to TextBlockKind.COLUMNS_3
     )
+    fun defaultTableRows(): List<List<String>> = listOf(
+        listOf("Column 1", "Column 2"),
+        listOf("", "")
+    )
+    fun isContinuousTextKind(kind: TextBlockKind): Boolean = when (kind) {
+        TextBlockKind.TEXT,
+        TextBlockKind.H1,
+        TextBlockKind.H2,
+        TextBlockKind.H3,
+        TextBlockKind.BULLET,
+        TextBlockKind.NUMBER,
+        TextBlockKind.TODO,
+        TextBlockKind.TOGGLE,
+        TextBlockKind.QUOTE,
+        TextBlockKind.CODE,
+        TextBlockKind.CALLOUT -> true
+        TextBlockKind.TABLE,
+        TextBlockKind.PDF,
+        TextBlockKind.DIVIDER,
+        TextBlockKind.IMAGE,
+        TextBlockKind.AUDIO,
+        TextBlockKind.TOC,
+        TextBlockKind.COLUMNS_2,
+        TextBlockKind.COLUMNS_3 -> false
+    }
+    fun headingLevel(kind: TextBlockKind): Int? = when (kind) {
+        TextBlockKind.H1 -> 1
+        TextBlockKind.H2 -> 2
+        TextBlockKind.H3 -> 3
+        else -> null
+    }
+    fun shouldOpenProperties(
+        blockIndex: Int,
+        rawText: String,
+        existingProperties: List<DocumentProperty>
+    ): Boolean = blockIndex == 0 && rawText == "---" && existingProperties.isEmpty()
     fun columnCount(kind: TextBlockKind): Int = when (kind) {
         TextBlockKind.COLUMNS_2 -> 2
         TextBlockKind.COLUMNS_3 -> 3
@@ -195,8 +302,13 @@ object TextEditing {
     fun markdown(text: String): TextBlockKind? = when (text) {
         "# " -> TextBlockKind.H1; "## " -> TextBlockKind.H2; "### " -> TextBlockKind.H3
         "- ", "* ", "+ " -> TextBlockKind.BULLET; "1. " -> TextBlockKind.NUMBER
-        "[] ", "[ ] " -> TextBlockKind.TODO; "> " -> TextBlockKind.TOGGLE
-        "---" -> TextBlockKind.DIVIDER; else -> null
+        "[] ", "[ ] " -> TextBlockKind.TODO
+        "> " -> TextBlockKind.QUOTE
+        ">> " -> TextBlockKind.TOGGLE
+        "```" -> TextBlockKind.CODE
+        "!> " -> TextBlockKind.CALLOUT
+        "---" -> TextBlockKind.DIVIDER
+        else -> null
     }
     fun isTrailingBlankTextBlock(block: TextBlock): Boolean =
         block.kind == TextBlockKind.TEXT &&
@@ -209,14 +321,25 @@ object TextEditing {
         if (blocks.lastOrNull()?.let(::isTrailingBlankTextBlock) == true) blocks
         else blocks + TextBlock()
 
+    fun ensureTrailingEditableBlock(blocks: List<TextBlock>): List<TextBlock> {
+        val last = blocks.lastOrNull()
+        return if (last != null && isContinuousTextKind(last.kind)) blocks else blocks + TextBlock()
+    }
+
     fun visible(blocks: List<TextBlock>): List<TextBlock> {
-        var hiddenBelow: Int? = null
+        var hiddenToggleDepth: Int? = null
         return blocks.filter { b ->
-            if (hiddenBelow != null && b.depth > hiddenBelow!!) false
-            else {
-                hiddenBelow = if (b.kind == TextBlockKind.TOGGLE && b.collapsed) b.depth else null
-                true
+            if (hiddenToggleDepth != null) {
+                if (b.depth > hiddenToggleDepth!!) {
+                    return@filter false
+                } else {
+                    hiddenToggleDepth = null
+                }
             }
+            if (b.kind == TextBlockKind.TOGGLE && b.collapsed) {
+                hiddenToggleDepth = b.depth
+            }
+            true
         }
     }
     fun indent(blocks: List<TextBlock>, id: String, out: Boolean): List<TextBlock> {
@@ -224,11 +347,28 @@ object TextEditing {
         if (i < 0) return blocks
         val current = blocks[i]
         val target = if (out) (current.depth - 1).coerceAtLeast(0)
-            else (current.depth + 1).coerceAtMost(if (i > 0) (blocks[i - 1].depth + 1).coerceAtMost(6) else 0)
+            else (current.depth + 1).coerceAtMost(6)
         val delta = target - current.depth
+        if (delta == 0) return blocks
         var end = i + 1
         while (end < blocks.size && blocks[end].depth > current.depth) end++
         return blocks.mapIndexed { j, b -> if (j in i until end) b.copy(depth = (b.depth + delta).coerceIn(0, 6)) else b }
+    }
+    fun indentMultiple(blocks: List<TextBlock>, ids: Collection<String>, out: Boolean): List<TextBlock> {
+        if (ids.isEmpty()) return blocks
+        val idSet = ids as? Set<String> ?: ids.toHashSet()
+        val delta = if (out) -1 else 1
+        var changed = false
+        val updated = blocks.map { block ->
+            if (block.id in idSet) {
+                val nextDepth = (block.depth + delta).coerceIn(0, 6)
+                if (nextDepth != block.depth) {
+                    changed = true
+                    block.copy(depth = nextDepth)
+                } else block
+            } else block
+        }
+        return if (changed) updated else blocks
     }
     fun number(blocks: List<TextBlock>, id: String): Int {
         val i = blocks.indexOfFirst { it.id == id }

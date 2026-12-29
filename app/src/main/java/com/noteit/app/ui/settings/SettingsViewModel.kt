@@ -109,6 +109,10 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch { prefsRepo.setAutoShapeSnap(enabled) }
     }
 
+    fun setDocumentAutoCorrect(enabled: Boolean) {
+        viewModelScope.launch { prefsRepo.setDocumentAutoCorrectEnabled(enabled) }
+    }
+
     fun setShowTileGridOverlay(enabled: Boolean) {
         viewModelScope.launch { prefsRepo.setShowTileGridOverlay(enabled) }
     }

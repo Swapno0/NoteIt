@@ -15,9 +15,14 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.StaticLayout
 import android.text.TextPaint
+import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
+import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
+import android.text.style.TypefaceSpan
+import android.text.style.UnderlineSpan
 import com.noteit.app.pdf.PdfExportManager
+import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -35,11 +40,15 @@ class DocumentPdfExporter(
     private val context: Context,
     private val store: DocumentStore
 ) {
-    suspend fun exportToStream(document: TextDocument, outputStream: OutputStream): Boolean =
+    suspend fun exportToStream(
+        document: TextDocument,
+        outputStream: OutputStream,
+        fontTag: String = ThemeTypefaces.currentFontTag
+    ): Boolean =
         withContext(Dispatchers.IO) {
             val pdfDoc = PdfDocument()
             try {
-                Renderer(pdfDoc, document, store).render()
+                Renderer(pdfDoc, document, store, fontTag).render()
                 pdfDoc.writeTo(outputStream)
                 true
             } catch (_: Throwable) {
@@ -49,12 +58,15 @@ class DocumentPdfExporter(
             }
         }
 
-    suspend fun exportToCacheFile(document: TextDocument): File? = withContext(Dispatchers.IO) {
+    suspend fun exportToCacheFile(
+        document: TextDocument,
+        fontTag: String = ThemeTypefaces.currentFontTag
+    ): File? = withContext(Dispatchers.IO) {
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val fileName = PdfExportManager.suggestedPdfFileName(document.title, fallback = "document")
         val outFile = File(exportDir, fileName)
         val ok = try {
-            BufferedOutputStream(outFile.outputStream()).use { exportToStream(document, it) }
+            BufferedOutputStream(outFile.outputStream()).use { exportToStream(document, it, fontTag) }
         } catch (_: Throwable) {
             false
         }
@@ -66,13 +78,18 @@ class DocumentPdfExporter(
         }
     }
 
-    suspend fun exportToUri(document: TextDocument, uri: Uri): Boolean =
-        PdfExportManager.writeToUri(context, uri) { exportToStream(document, it) }
+    suspend fun exportToUri(
+        document: TextDocument,
+        uri: Uri,
+        fontTag: String = ThemeTypefaces.currentFontTag
+    ): Boolean =
+        PdfExportManager.writeToUri(context, uri) { exportToStream(document, it, fontTag) }
 
     private class Renderer(
         private val pdfDoc: PdfDocument,
         private val document: TextDocument,
-        private val store: DocumentStore
+        private val store: DocumentStore,
+        fontTag: String
     ) {
         private var pageNumber = 0
         private var currentPage: PdfDocument.Page? = null
@@ -82,8 +99,8 @@ class DocumentPdfExporter(
         private val pageBgColor =
             colorArgb(document.background)?.let { tintOverWhite(it, 0.10f) } ?: WHITE
         private val coverColor = colorArgb(document.coverColor) ?: DEFAULT_BLUE
-        private val sansTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
-        private val sansBoldTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+        private val sansTypeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
+        private val sansBoldTypeface = ThemeTypefaces.resolve(Typeface.BOLD, fontTag)
 
         private val rectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -157,8 +174,28 @@ class DocumentPdfExporter(
                 width = CONTENT_WIDTH,
                 blockBgColor = null,
                 leadingTopMargin = 0f,
-                trailingBottomMargin = 12f
+                trailingBottomMargin = 10f
             )
+            if (document.properties.isNotEmpty()) {
+                val propText = document.properties.filter { it.key.isNotBlank() }
+                    .joinToString("\n") { "${it.key}: ${it.value.ifBlank { "—" }}" }
+                if (propText.isNotEmpty()) {
+                    val propPaint = makeTextPaint(size = 9.5f, color = TEXT_MUTED, bold = false)
+                    val propLayout = buildStaticLayout(propText, propPaint, (CONTENT_WIDTH - 16f).toInt(), lineSpacingMult = 1.3f)
+                    drawPaginatedLayout(
+                        layout = propLayout,
+                        x = MARGIN_X + 8f,
+                        width = CONTENT_WIDTH - 16f,
+                        blockBgColor = CARD_BG,
+                        blockBorderColor = CARD_BORDER,
+                        bgLeft = MARGIN_X,
+                        bgRight = MARGIN_X + CONTENT_WIDTH,
+                        bgPadY = 6f,
+                        leadingTopMargin = 0f,
+                        trailingBottomMargin = 12f
+                    )
+                }
+            }
         }
 
         private fun renderBlock(block: TextBlock) {
@@ -220,6 +257,11 @@ class DocumentPdfExporter(
                 TextBlockKind.TOC -> renderTocBlock(block)
                 TextBlockKind.IMAGE -> renderImageBlock(block, blockBg, blockBorder)
                 TextBlockKind.AUDIO -> renderAudioBlock(block)
+                TextBlockKind.QUOTE -> renderQuoteBlock(block)
+                TextBlockKind.CALLOUT -> renderCalloutBlock(block)
+                TextBlockKind.CODE -> renderCodeBlock(block)
+                TextBlockKind.TABLE -> renderTableBlock(block)
+                TextBlockKind.PDF -> renderPdfCardBlock(block)
                 TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> renderColumnsBlock(block)
             }
         }
@@ -245,7 +287,12 @@ class DocumentPdfExporter(
             val textColor = colorArgb(block.textColor) ?: TEXT_PRIMARY
             val paint = makeTextPaint(size = fontSize, color = textColor, bold = bold)
             val spanned = buildSpannedText(block.text, block.spans)
-            val layout = buildStaticLayout(spanned, paint, textWidth.toInt(), lineSpacingMult = 1.28f)
+            val align = when (block.alignment) {
+                "center" -> Layout.Alignment.ALIGN_CENTER
+                "right" -> Layout.Alignment.ALIGN_OPPOSITE
+                else -> Layout.Alignment.ALIGN_NORMAL
+            }
+            val layout = buildStaticLayout(spanned, paint, textWidth.toInt(), alignment = align, lineSpacingMult = 1.28f)
             drawPaginatedLayout(
                 layout = layout,
                 x = MARGIN_X + indent + padX,
@@ -278,7 +325,12 @@ class DocumentPdfExporter(
                 isStrikeThruText = strikeThrough
             }
             val spanned = buildSpannedText(block.text, block.spans)
-            val layout = buildStaticLayout(spanned, paint, textWidth.toInt(), lineSpacingMult = 1.28f)
+            val align = when (block.alignment) {
+                "center" -> Layout.Alignment.ALIGN_CENTER
+                "right" -> Layout.Alignment.ALIGN_OPPOSITE
+                else -> Layout.Alignment.ALIGN_NORMAL
+            }
+            val layout = buildStaticLayout(spanned, paint, textWidth.toInt(), alignment = align, lineSpacingMult = 1.28f)
             drawPaginatedLayout(
                 layout = layout,
                 x = textX,
@@ -444,6 +496,126 @@ class DocumentPdfExporter(
                     trailingBottomMargin = 8f
                 )
             }
+        }
+
+        private fun renderQuoteBlock(block: TextBlock) {
+            val indent = computeIndent(block.depth)
+            val left = MARGIN_X + indent
+            val textWidth = (CONTENT_WIDTH - indent - 12f).coerceAtLeast(140f)
+            val paint = makeTextPaint(size = BODY_TEXT_SIZE, color = TEXT_MUTED, bold = false).apply {
+                typeface = ThemeTypefaces.resolve(Typeface.ITALIC, ThemeTypefaces.currentFontTag)
+            }
+            val layout = buildStaticLayout(buildSpannedText(block.text, block.spans), paint, textWidth.toInt(), lineSpacingMult = 1.3f)
+            val h = layout.height.toFloat()
+            ensureSpace(h + 8f)
+            rectPaint.color = DEFAULT_BLUE
+            canvas.drawRect(left, cursorY + 2f, left + 2.5f, cursorY + 2f + h, rectPaint)
+            drawPaginatedLayout(
+                layout = layout,
+                x = left + 10f,
+                width = textWidth,
+                blockBgColor = null,
+                leadingTopMargin = 2f,
+                trailingBottomMargin = 6f
+            )
+        }
+
+        private fun renderCalloutBlock(block: TextBlock) {
+            val indent = computeIndent(block.depth)
+            val cardLeft = MARGIN_X + indent
+            val cardRight = MARGIN_X + CONTENT_WIDTH
+            val innerWidth = (cardRight - cardLeft - 20f).coerceAtLeast(140f)
+            val paint = makeTextPaint(size = BODY_TEXT_SIZE, color = TEXT_PRIMARY, bold = false)
+            val layout = buildStaticLayout(buildSpannedText(block.text, block.spans), paint, innerWidth.toInt(), lineSpacingMult = 1.3f)
+            drawPaginatedLayout(
+                layout = layout,
+                x = cardLeft + 10f,
+                width = innerWidth,
+                blockBgColor = tintOverWhite(DEFAULT_BLUE, 0.08f),
+                blockBorderColor = tintOverWhite(DEFAULT_BLUE, 0.35f),
+                bgLeft = cardLeft,
+                bgRight = cardRight,
+                bgPadY = 7f,
+                leadingTopMargin = 4f,
+                trailingBottomMargin = 7f
+            )
+        }
+
+        private fun renderCodeBlock(block: TextBlock) {
+            val indent = computeIndent(block.depth)
+            val cardLeft = MARGIN_X + indent
+            val cardRight = MARGIN_X + CONTENT_WIDTH
+            val innerWidth = (cardRight - cardLeft - 18f).coerceAtLeast(140f)
+            val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
+                textSize = 9.5f
+                color = TEXT_PRIMARY
+                typeface = Typeface.MONOSPACE
+            }
+            val layout = buildStaticLayout(block.text, paint, innerWidth.toInt(), lineSpacingMult = 1.35f)
+            drawPaginatedLayout(
+                layout = layout,
+                x = cardLeft + 9f,
+                width = innerWidth,
+                blockBgColor = AUDIO_BG,
+                blockBorderColor = CARD_BORDER,
+                bgLeft = cardLeft,
+                bgRight = cardRight,
+                bgPadY = 7f,
+                leadingTopMargin = 4f,
+                trailingBottomMargin = 7f
+            )
+        }
+
+        private fun renderTableBlock(block: TextBlock) {
+            val rows = if (block.tableRows.isEmpty()) TextEditing.defaultTableRows() else block.tableRows
+            val colCount = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 2
+            val colW = (CONTENT_WIDTH / colCount).coerceAtLeast(48f)
+            cursorY += 4f
+            for ((rIdx, row) in rows.withIndex()) {
+                val cellLayouts = (0 until colCount).map { cIdx ->
+                    val cellText = row.getOrElse(cIdx) { "" }
+                    val paint = makeTextPaint(size = 9.5f, color = TEXT_PRIMARY, bold = rIdx == 0)
+                    buildStaticLayout(cellText, paint, (colW - 10f).toInt().coerceAtLeast(24), lineSpacingMult = 1.25f)
+                }
+                val rowH = (cellLayouts.maxOfOrNull { it.height.toFloat() } ?: 12f) + 10f
+                ensureSpace(rowH)
+                for (cIdx in 0 until colCount) {
+                    val left = MARGIN_X + cIdx * colW
+                    rectPaint.color = if (rIdx == 0) AUDIO_BG else WHITE
+                    canvas.drawRect(left, cursorY, left + colW, cursorY + rowH, rectPaint)
+                    strokePaint.color = CARD_BORDER
+                    strokePaint.strokeWidth = 0.6f
+                    canvas.drawRect(left, cursorY, left + colW, cursorY + rowH, strokePaint)
+                    canvas.save()
+                    canvas.translate(left + 5f, cursorY + 5f)
+                    cellLayouts[cIdx].draw(canvas)
+                    canvas.restore()
+                }
+                cursorY += rowH
+            }
+            cursorY += 6f
+        }
+
+        private fun renderPdfCardBlock(block: TextBlock) {
+            val cardLeft = MARGIN_X + computeIndent(block.depth)
+            val cardRight = MARGIN_X + CONTENT_WIDTH
+            val label = block.text.ifBlank { block.attachment ?: "PDF attachment" }
+            val pageInfo = if (block.pdfPageCount == 1) "1 page" else "${block.pdfPageCount} pages"
+            val summary = "PDF • $label ($pageInfo)"
+            val paint = makeTextPaint(size = 10.5f, color = TEXT_PRIMARY, bold = true)
+            val layout = buildStaticLayout(summary, paint, (cardRight - cardLeft - 20f).toInt().coerceAtLeast(100), lineSpacingMult = 1.25f)
+            drawPaginatedLayout(
+                layout = layout,
+                x = cardLeft + 10f,
+                width = cardRight - cardLeft - 20f,
+                blockBgColor = CARD_BG,
+                blockBorderColor = CARD_BORDER,
+                bgLeft = cardLeft,
+                bgRight = cardRight,
+                bgPadY = 8f,
+                leadingTopMargin = 4f,
+                trailingBottomMargin = 7f
+            )
         }
 
         private fun renderAudioBlock(block: TextBlock) {
@@ -696,6 +868,24 @@ class DocumentPdfExporter(
                 val fg = colorArgb(span.color)
                 if (fg != null) {
                     builder.setSpan(ForegroundColorSpan(fg), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                } else if (!span.linkUrl.isNullOrBlank()) {
+                    builder.setSpan(ForegroundColorSpan(DEFAULT_BLUE), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    builder.setSpan(UnderlineSpan(), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (span.underline) {
+                    builder.setSpan(UnderlineSpan(), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (span.strikethrough) {
+                    builder.setSpan(StrikethroughSpan(), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (span.code) {
+                    builder.setSpan(TypefaceSpan("monospace"), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (span.highlight == null) {
+                        builder.setSpan(BackgroundColorSpan(AUDIO_BG), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                }
+                colorArgb(span.highlight)?.let { hlArgb ->
+                    builder.setSpan(BackgroundColorSpan(tintOverWhite(hlArgb, 0.25f)), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
             }
             return builder

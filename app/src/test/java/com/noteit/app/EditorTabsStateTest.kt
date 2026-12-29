@@ -139,5 +139,9 @@ class EditorTabsStateTest {
         val decoded = PageContentSerializer.json.decodeFromString<EditorTabsState>(encoded)
         assertEquals(initial, decoded)
         assertEquals(EditorTabKind.DOCUMENT, decoded.tabKindFor("d1"))
+
+        val stripped = decoded.notebooksOnly()
+        assertEquals(listOf("n1"), stripped.tabs.map { it.notebookId })
+        assertEquals("n1", stripped.activeNotebookId)
     }
 }

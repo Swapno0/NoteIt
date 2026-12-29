@@ -4,8 +4,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
+import android.graphics.Typeface
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.ui.theme.ThemeTypefaces
 
 object PageTemplateRenderer {
 
@@ -31,15 +33,7 @@ object PageTemplateRenderer {
             strokeWidth = 2.8f
             style = Paint.Style.STROKE
         }
-        val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isDark) Color.argb(110, 148, 163, 184) else Color.argb(120, 100, 116, 139)
-            textSize = 24f
-        }
-        val titlePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = if (isDark) Color.argb(110, 148, 163, 184) else Color.argb(120, 100, 116, 139)
-            textSize = 36f
-            isFakeBoldText = true
-        }
+        val labelColor = if (isDark) Color.argb(110, 148, 163, 184) else Color.argb(120, 100, 116, 139)
         val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = if (isDark) Color.argb(110, 148, 163, 184) else Color.argb(135, 71, 85, 105)
             strokeWidth = 2.6f
@@ -53,6 +47,12 @@ object PageTemplateRenderer {
     // Per-thread scratch objects avoid both heap churn on the Main thread and race conditions during PDF export.
     private val scratchBgPaint = ThreadLocal.withInitial {
         Paint().apply { style = Paint.Style.FILL }
+    }
+    private val scratchLabelPaint = ThreadLocal.withInitial {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 24f }
+    }
+    private val scratchTitlePaint = ThreadLocal.withInitial {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply { textSize = 36f }
     }
     private val scratchRect = ThreadLocal.withInitial { RectF() }
 
@@ -96,7 +96,8 @@ object PageTemplateRenderer {
         width: Float,
         height: Float,
         template: PaperTemplate,
-        paperColorHex: String
+        paperColorHex: String,
+        fontTag: String = ThemeTypefaces.currentFontTag
     ) {
         val resolvedHex = PaperColorPalette.normalizePaperColorHex(paperColorHex)
         val bgColor = runCatching { Color.parseColor(resolvedHex) }.getOrDefault(Color.WHITE)
@@ -161,9 +162,13 @@ object PageTemplateRenderer {
                 }
 
                 // Subtle labels
-                canvas.drawText("TITLE / DATE", 56f, headerY - 26f, paints.labelPaint)
-                canvas.drawText("CUES", 56f, headerY + 38f, paints.labelPaint)
-                canvas.drawText("SUMMARY", 56f, summaryY + 38f, paints.labelPaint)
+                val labelPaint = scratchLabelPaint.get()!!.apply {
+                    color = paints.labelColor
+                    typeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
+                }
+                canvas.drawText("TITLE / DATE", 56f, headerY - 26f, labelPaint)
+                canvas.drawText("CUES", 56f, headerY + 38f, labelPaint)
+                canvas.drawText("SUMMARY", 56f, summaryY + 38f, labelPaint)
             }
 
             PaperTemplate.TODO_LIST -> {
@@ -172,7 +177,11 @@ object PageTemplateRenderer {
                 val boxSize = 28f
                 val boxX = 72f
 
-                canvas.drawText("TO-DO", 72f, 92f, paints.titlePaint)
+                val titlePaint = scratchTitlePaint.get()!!.apply {
+                    color = paints.labelColor
+                    typeface = ThemeTypefaces.resolve(Typeface.BOLD, fontTag)
+                }
+                canvas.drawText("TO-DO", 72f, 92f, titlePaint)
 
                 val rect = scratchRect.get()!!
                 var y = topMargin

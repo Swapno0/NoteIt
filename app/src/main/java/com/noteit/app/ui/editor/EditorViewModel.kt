@@ -39,6 +39,7 @@ import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -166,6 +167,7 @@ class EditorViewModel(
         val widthPt: Float,
         val heightPt: Float,
         val syncedBlocksHash: Int,
+        val themeFontTag: String,
         val key: PageRasterKey
     )
     private val rasterKeyCache = ConcurrentHashMap<String, CachedRasterKey>()
@@ -590,6 +592,7 @@ class EditorViewModel(
 
     private fun rasterKeyFor(page: PageEntity, contentJsonOverride: String = page.contentJson): PageRasterKey {
         val syncHash = latestSyncedBlocksHash
+        val fontTag = ThemeTypefaces.currentFontTag
         if (contentJsonOverride === page.contentJson) {
             val cached = rasterKeyCache[page.id]
             if (cached != null &&
@@ -598,7 +601,8 @@ class EditorViewModel(
                 cached.paperColorHex == page.paperColorHex &&
                 cached.widthPt == page.widthPt &&
                 cached.heightPt == page.heightPt &&
-                cached.syncedBlocksHash == syncHash
+                cached.syncedBlocksHash == syncHash &&
+                cached.themeFontTag == fontTag
             ) {
                 return cached.key
             }
@@ -612,7 +616,8 @@ class EditorViewModel(
             widthPt = page.widthPt,
             heightPt = page.heightPt,
             targetWidthPx = EditorPanePolicy.SHARED_RASTER_WIDTH_PX,
-            syncedBlocksHash = syncHash
+            syncedBlocksHash = syncHash,
+            themeFontTag = fontTag
         )
         if (contentJsonOverride === page.contentJson) {
             rasterKeyCache[page.id] = CachedRasterKey(
@@ -622,6 +627,7 @@ class EditorViewModel(
                 widthPt = page.widthPt,
                 heightPt = page.heightPt,
                 syncedBlocksHash = syncHash,
+                themeFontTag = fontTag,
                 key = key
             )
         }

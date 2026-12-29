@@ -36,6 +36,7 @@ import com.noteit.app.model.NotionColor
 import com.noteit.app.model.PageContent
 import com.noteit.app.model.ShapeType
 import com.noteit.app.model.ToolType
+import com.noteit.app.ui.theme.ThemeTypefaces
 import java.io.File
 import kotlin.math.PI
 import kotlin.math.atan2
@@ -258,7 +259,8 @@ object StrokeCanvasRenderer {
         viewportBounds: RectF? = null,
         useInkRenderer: Boolean = true,
         allowSyncNativeBuild: Boolean = true,
-        onNativeCacheMiss: (() -> Unit)? = null
+        onNativeCacheMiss: (() -> Unit)? = null,
+        fontTag: String = ThemeTypefaces.currentFontTag
     ) {
         // Draw images first (behind blocks, ink & annotations)
         if (imageDir != null) {
@@ -269,7 +271,7 @@ object StrokeCanvasRenderer {
 
         // Draw Notion-style structured blocks (headers, tabs, callouts, quotes, columns, toggles, color boxes)
         content.blocks.forEach { block ->
-            drawBlock(canvas, block, isDarkPaper)
+            drawBlock(canvas, block, isDarkPaper, fontTag = fontTag)
         }
 
         // Draw highlighters beneath regular ink so black ink stays crisp over yellow highlighter
@@ -311,7 +313,7 @@ object StrokeCanvasRenderer {
 
         // Draw text boxes on top
         content.textBoxes.forEach { textBox ->
-            drawTextBox(canvas, textBox)
+            drawTextBox(canvas, textBox, fontTag = fontTag)
         }
     }
 
@@ -684,18 +686,16 @@ object StrokeCanvasRenderer {
         }
     }
 
-    fun drawTextBox(canvas: Canvas, textBox: CanvasTextBox) {
+    fun drawTextBox(
+        canvas: Canvas,
+        textBox: CanvasTextBox,
+        fontTag: String = ThemeTypefaces.currentFontTag
+    ) {
         if (textBox.text.isBlank()) return
-        val styleFlags = when {
-            textBox.isBold && textBox.isItalic -> Typeface.BOLD_ITALIC
-            textBox.isBold -> Typeface.BOLD
-            textBox.isItalic -> Typeface.ITALIC
-            else -> Typeface.NORMAL
-        }
         val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             color = textBox.colorArgb.toInt()
             textSize = textBox.fontSizeSp
-            typeface = Typeface.create(Typeface.SANS_SERIF, styleFlags)
+            typeface = ThemeTypefaces.resolve(textBox.isBold, textBox.isItalic, fontTag)
         }
         val widthPx = textBox.width.toInt().coerceAtLeast(80)
         val layout = StaticLayout.Builder
@@ -808,7 +808,12 @@ object StrokeCanvasRenderer {
         canvas.restore()
     }
 
-    fun drawBlock(canvas: Canvas, block: CanvasBlock, isDarkPaper: Boolean) {
+    fun drawBlock(
+        canvas: Canvas,
+        block: CanvasBlock,
+        isDarkPaper: Boolean,
+        fontTag: String = ThemeTypefaces.currentFontTag
+    ) {
         val bgColor = (if (isDarkPaper) block.color.darkBgArgb else block.color.lightBgArgb).toInt()
         val accentColor = block.color.accentArgb.toInt()
         val borderColor = if (isDarkPaper) {
@@ -859,7 +864,8 @@ object StrokeCanvasRenderer {
                     textSize = titleSize,
                     color = textColor,
                     isBold = true,
-                    isItalic = false
+                    isItalic = false,
+                    fontTag = fontTag
                 )
                 if (block.body.isNotBlank()) {
                     drawWrappedText(
@@ -871,7 +877,8 @@ object StrokeCanvasRenderer {
                         textSize = 20f,
                         color = subTextColor,
                         isBold = false,
-                        isItalic = false
+                        isItalic = false,
+                        fontTag = fontTag
                     )
                 }
                 if (block.blockType == BlockType.HEADER_1 || block.blockType == BlockType.HEADER_2) {
@@ -892,6 +899,7 @@ object StrokeCanvasRenderer {
                     val iconPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                         textSize = 34f
                         color = textColor
+                        typeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
                     }
                     canvas.drawText(block.icon, contentX, block.y + 58f, iconPaint)
                     contentX += 54f
@@ -899,11 +907,11 @@ object StrokeCanvasRenderer {
                 val innerW = (block.x + block.width - 24f - contentX).coerceAtLeast(80f)
                 var textY = block.y + 26f
                 if (block.title.isNotBlank()) {
-                    val th = drawWrappedText(canvas, block.title, contentX, textY, innerW, 25f, textColor, isBold = true, isItalic = false)
+                    val th = drawWrappedText(canvas, block.title, contentX, textY, innerW, 25f, textColor, isBold = true, isItalic = false, fontTag = fontTag)
                     textY += th + 8f
                 }
                 if (block.body.isNotBlank()) {
-                    drawWrappedText(canvas, block.body, contentX, textY, innerW, 22f, subTextColor, isBold = false, isItalic = false)
+                    drawWrappedText(canvas, block.body, contentX, textY, innerW, 22f, subTextColor, isBold = false, isItalic = false, fontTag = fontTag)
                 }
             }
 
@@ -918,11 +926,11 @@ object StrokeCanvasRenderer {
                 val innerW = (block.width - 58f).coerceAtLeast(80f)
                 var textY = block.y + 24f
                 if (block.body.isNotBlank()) {
-                    val bh = drawWrappedText(canvas, block.body, innerX, textY, innerW, 26f, textColor, isBold = false, isItalic = true)
+                    val bh = drawWrappedText(canvas, block.body, innerX, textY, innerW, 26f, textColor, isBold = false, isItalic = true, fontTag = fontTag)
                     textY += bh + 10f
                 }
                 if (block.title.isNotBlank()) {
-                    drawWrappedText(canvas, block.title, innerX, textY, innerW, 20f, subTextColor, isBold = true, isItalic = false)
+                    drawWrappedText(canvas, block.title, innerX, textY, innerW, 20f, subTextColor, isBold = true, isItalic = false, fontTag = fontTag)
                 }
             }
 
@@ -957,7 +965,7 @@ object StrokeCanvasRenderer {
                         val labelPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                             color = if (isActive) textColor else subTextColor
                             textSize = 21f
-                            typeface = Typeface.create(Typeface.SANS_SERIF, if (isActive) Typeface.BOLD else Typeface.NORMAL)
+                            typeface = ThemeTypefaces.resolve(if (isActive) Typeface.BOLD else Typeface.NORMAL, fontTag)
                         }
                         val maxLabelW = (tabW - 20f).coerceAtLeast(30f)
                         val truncated = android.text.TextUtils.ellipsize(tab.title, labelPaint, maxLabelW, android.text.TextUtils.TruncateAt.END).toString()
@@ -984,7 +992,8 @@ object StrokeCanvasRenderer {
                             textSize = 22f,
                             color = subTextColor,
                             isBold = false,
-                            isItalic = false
+                            isItalic = false,
+                            fontTag = fontTag
                         )
                     }
                 }
@@ -1017,7 +1026,7 @@ object StrokeCanvasRenderer {
                         var cy = block.y + 22f
                         val innerW = (colW - 36f).coerceAtLeast(40f)
                         if (col.header.isNotBlank()) {
-                            val hh = drawWrappedText(canvas, col.header, cx + 18f, cy, innerW, 23f, textColor, isBold = true, isItalic = false)
+                            val hh = drawWrappedText(canvas, col.header, cx + 18f, cy, innerW, 23f, textColor, isBold = true, isItalic = false, fontTag = fontTag)
                             cy += hh + 8f
                             val div = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                                 color = applyOpacity(col.color.accentArgb.toInt(), 0.4f)
@@ -1027,7 +1036,7 @@ object StrokeCanvasRenderer {
                             cy += 14f
                         }
                         if (col.body.isNotBlank()) {
-                            drawWrappedText(canvas, col.body, cx + 18f, cy, innerW, 21f, subTextColor, isBold = false, isItalic = false)
+                            drawWrappedText(canvas, col.body, cx + 18f, cy, innerW, 21f, subTextColor, isBold = false, isItalic = false, fontTag = fontTag)
                         }
                     }
                 }
@@ -1062,7 +1071,8 @@ object StrokeCanvasRenderer {
                     textSize = 23f,
                     color = textColor,
                     isBold = true,
-                    isItalic = false
+                    isItalic = false,
+                    fontTag = fontTag
                 )
 
                 if (block.isExpanded) {
@@ -1081,7 +1091,8 @@ object StrokeCanvasRenderer {
                             textSize = 21f,
                             color = subTextColor,
                             isBold = false,
-                            isItalic = false
+                            isItalic = false,
+                            fontTag = fontTag
                         )
                     }
                 }
@@ -1093,7 +1104,7 @@ object StrokeCanvasRenderer {
                 var cy = block.y + 20f
                 if (block.title.isNotBlank()) {
                     cy += drawWrappedText(canvas, block.title, block.x + 22f, cy,
-                        block.width - 44f, 18f, accentColor, isBold = true, isItalic = false).coerceAtLeast(34f)
+                        block.width - 44f, 18f, accentColor, isBold = true, isItalic = false, fontTag = fontTag).coerceAtLeast(34f)
                 }
                 if (block.body.isNotBlank()) {
                     drawWrappedText(
@@ -1105,7 +1116,8 @@ object StrokeCanvasRenderer {
                         textSize = 21f,
                         color = subTextColor,
                         isBold = false,
-                        isItalic = false
+                        isItalic = false,
+                        fontTag = fontTag
                     )
                 }
             }
@@ -1127,7 +1139,7 @@ object StrokeCanvasRenderer {
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
                 textSize = 15f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = ThemeTypefaces.resolve(Typeface.BOLD, fontTag)
             }
             val label = "⇄ Synced"
             val tw = textPaint.measureText(label)
@@ -1144,7 +1156,7 @@ object StrokeCanvasRenderer {
             val textPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = 0xFFFFFFFF.toInt()
                 textSize = 15f
-                typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+                typeface = ThemeTypefaces.resolve(Typeface.BOLD, fontTag)
             }
             val srcName = (block.sourceNotebookTitle ?: "Source").take(14)
             val label = "↗ $srcName · p.${(block.sourcePageIndex ?: 0) + 1}"
@@ -1166,19 +1178,14 @@ object StrokeCanvasRenderer {
         textSize: Float,
         color: Int,
         isBold: Boolean,
-        isItalic: Boolean
+        isItalic: Boolean,
+        fontTag: String = ThemeTypefaces.currentFontTag
     ): Float {
         if (text.isBlank()) return 0f
-        val styleFlags = when {
-            isBold && isItalic -> Typeface.BOLD_ITALIC
-            isBold -> Typeface.BOLD
-            isItalic -> Typeface.ITALIC
-            else -> Typeface.NORMAL
-        }
         val paint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
             this.color = color
             this.textSize = textSize
-            typeface = Typeface.create(Typeface.SANS_SERIF, styleFlags)
+            typeface = ThemeTypefaces.resolve(isBold, isItalic, fontTag)
         }
         val styled = BlockText.styled(text)
         val layout = StaticLayout.Builder

@@ -4,6 +4,9 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -107,7 +110,9 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp as lerpDp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.core.content.FileProvider
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.local.NotebookEntity
@@ -162,7 +167,6 @@ fun LibraryScreen(
     var activeDestination by remember { mutableStateOf<WorkspaceDestination>(WorkspaceDestination.Notes) }
     var newDatabaseFolderId by remember { mutableStateOf<String?>(null) }
     var moveDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
-    var confirmDeleteForeverDocument by remember { mutableStateOf<com.noteit.app.documents.DocumentSummary?>(null) }
     var showNewDatabaseDialog by remember { mutableStateOf(false) }
     var editDatabaseTarget by remember { mutableStateOf<UserDatabaseEntity?>(null) }
 
@@ -282,7 +286,7 @@ fun LibraryScreen(
             if (isWideScreen) viewModel.toggleSidebar()
             else scope.launch { if (drawerState.isOpen) drawerState.close() else drawerState.open() }
         }
-        val sidebarContent: @Composable (Boolean) -> Unit = { collapsed ->
+        val sidebarContent: @Composable (Boolean, Float) -> Unit = { collapsed, expandFraction ->
             LibrarySidebar(
                 onOpenDocuments = {
                     if (!isWideScreen) scope.launch { drawerState.close() }
@@ -292,6 +296,7 @@ fun LibraryScreen(
                 activeDestination = activeDestination,
                 hidden = sidebar.hidden,
                 collapsed = collapsed,
+                expandFraction = expandFraction,
                 onToggleSidebar = toggleSidebar,
                 onManage = {
                     if (!isWideScreen) scope.launch { drawerState.close() }
@@ -583,7 +588,7 @@ fun LibraryScreen(
                     }
 
                     // Main shelf area
-                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty() && state.trashedDocuments.isEmpty() && state.childDatabases.isEmpty()) {
+                    if (state.childFolders.isEmpty() && state.notebooks.isEmpty() && state.childDatabases.isEmpty()) {
                         EmptyShelfState(
                             filter = state.filter,
                             hasSearch = state.searchQuery.isNotBlank(),
@@ -690,31 +695,6 @@ fun LibraryScreen(
                                         )
                                     }
                                 }
-                                if (state.filter == LibraryFilter.TRASH && state.trashedDocuments.isNotEmpty() && !selectionMode) {
-                                    item(key = "hdr-trash-documents", span = { GridItemSpan(maxLineSpan) }) {
-                                        ShelfSectionHeader(
-                                            title = "Documents",
-                                            count = state.trashedDocuments.size,
-                                            topSpacing = state.notebooks.isNotEmpty()
-                                        )
-                                    }
-                                    items(
-                                        state.trashedDocuments,
-                                        key = { "trash-doc-${it.id}" },
-                                        span = { GridItemSpan(if (gridView) 1 else maxLineSpan) }
-                                    ) { doc ->
-                                        com.noteit.app.documents.DocumentShelfItem(
-                                            grid = gridView,
-                                            document = doc,
-                                            isTrash = true,
-                                            onOpen = {},
-                                            onMove = {},
-                                            onDelete = {},
-                                            onRestore = { viewModel.restoreDocument(doc.id) },
-                                            onDeleteForever = { confirmDeleteForeverDocument = doc }
-                                        )
-                                    }
-                                }
                             }
                         }
                     }
@@ -737,17 +717,24 @@ fun LibraryScreen(
                 val safeArea = Modifier.windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start)
                 )
-                if (railOnly) {
-                    Box(safeArea.width(if (isWideScreen) 90.dp else 56.dp).fillMaxHeight()) {
-                        sidebarContent(true)
+                if (!isWideScreen) {
+                    Box(safeArea.width(56.dp).fillMaxHeight()) {
+                        sidebarContent(true, 0f)
                     }
                 } else {
+                    val expandFraction by animateFloatAsState(
+                        targetValue = if (sidebar.collapsed) 0f else 1f,
+                        animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                        label = "sidebarExpand"
+                    )
+                    val sidebarWidth = lerpDp(64.dp, 300.dp, expandFraction)
+                    val panelColor = lerpColor(Color.Transparent, panel, expandFraction)
                     Surface(
                         modifier = safeArea.padding(start = 10.dp, end = 8.dp, top = 6.dp, bottom = 8.dp)
-                            .width(300.dp).fillMaxHeight(),
+                            .width(sidebarWidth).fillMaxHeight(),
                         shape = panelShape,
-                        color = panel
-                    ) { sidebarContent(false) }
+                        color = panelColor
+                    ) { sidebarContent(sidebar.collapsed, expandFraction) }
                 }
                 Box(Modifier.weight(1f).fillMaxHeight()) { activeBody() }
             }
@@ -764,7 +751,7 @@ fun LibraryScreen(
                         drawerShape = panelShape,
                         drawerContainerColor = panel,
                         windowInsets = WindowInsets(0, 0, 0, 0)
-                    ) { sidebarContent(false) }
+                    ) { sidebarContent(false, 1f) }
                 }
             ) { workspace() }
         }
@@ -792,7 +779,8 @@ fun LibraryScreen(
             onRename = { renameFolderTarget = it },
             onMove = { moveFolderTarget = it },
             onDelete = { confirmDeleteFolder = it },
-            onReorder = viewModel::reorderFolder
+            onReorder = viewModel::reorderFolder,
+            onMoveAndReorder = viewModel::moveAndReorderFolder
         )
     }
 
@@ -885,19 +873,6 @@ fun LibraryScreen(
                 viewModel.updateNotebookAppearance(target.id, newName, color)
                 renameNotebookTarget = null
             }
-        )
-    }
-
-    confirmDeleteForeverDocument?.let { target ->
-        ConfirmDeleteDialog(
-            title = "Delete Forever?",
-            message = "Permanently delete \"${target.title.ifBlank { "Untitled document" }}\"? This cannot be undone.",
-            confirmLabel = "Delete Forever",
-            onConfirm = {
-                viewModel.deleteDocumentPermanently(target.id)
-                confirmDeleteForeverDocument = null
-            },
-            onDismiss = { confirmDeleteForeverDocument = null }
         )
     }
 

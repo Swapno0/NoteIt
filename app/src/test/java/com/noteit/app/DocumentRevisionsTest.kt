@@ -68,6 +68,8 @@ class DocumentRevisionsTest {
         assertFalse(base.sameContentAs(base.copy(deleted = true)))
         assertFalse(base.sameContentAs(base.copy(coverColor = "red")))
         assertFalse(base.sameContentAs(base.copy(background = "yellow")))
+        assertFalse(base.sameContentAs(base.copy(favorite = true)))
+        assertFalse(base.sameContentAs(base.copy(tags = listOf("study"))))
     }
     @Test fun purgeMarkerNamingParsingAndHeadsIgnorePurges() {
         val purgeName = DocumentRevisions.purgeFileName("doc-1")

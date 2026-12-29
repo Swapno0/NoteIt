@@ -332,7 +332,7 @@ enum class ThemeMode(val displayName: String) {
     DARK("Dark"),
     NARUTO("Naruto"),
     AURORA("Aurora"),
-    INKWELL("Inkwell"),
+    OBSIDIAN("Obsidian"),
     CIRCUIT("Circuit")
 }
 
@@ -639,6 +639,16 @@ data class EditorTabsState(
             add(toIndex, removeAt(fromIndex))
         }
         return copy(tabs = reordered)
+    }
+
+    fun notebooksOnly(): EditorTabsState {
+        val remaining = tabs.filter { it.kind == EditorTabKind.NOTEBOOK }
+        if (remaining.size == tabs.size && (activeNotebookId == null || remaining.any { it.notebookId == activeNotebookId })) {
+            return this
+        }
+        val nextActive = activeNotebookId?.takeIf { id -> remaining.any { it.notebookId == id } }
+            ?: remaining.lastOrNull()?.notebookId
+        return EditorTabsState(tabs = remaining, activeNotebookId = nextActive)
     }
 }
 

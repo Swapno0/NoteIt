@@ -73,7 +73,8 @@ class DriveSyncManager(
     private val apiClient: GoogleDriveApiClient,
     private val pdfPageCache: PdfPageCache,
     private val documentStore: com.noteit.app.documents.DocumentStore,
-    private val syncMeta: SyncMetadataStore
+    private val syncMeta: SyncMetadataStore,
+    private val documentFolderStore: com.noteit.app.documents.DocumentFolderStore? = null
 ) {
     private val syncMutex = Mutex()
     private val syncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -515,7 +516,7 @@ class DriveSyncManager(
         syncUserDatabases(token, appDataItems)
         syncCalendarEvents(token, appDataItems)
         checkpoint()
-        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient).sync(token, appDataItems, ::canApply)
+        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore).sync(token, appDataItems, ::canApply)
         checkpoint()
         if (canApply()) {
             runCatching { repository.cleanupOrphanedPageFiles() }

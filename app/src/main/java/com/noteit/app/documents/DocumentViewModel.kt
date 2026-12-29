@@ -25,8 +25,14 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     private var recordingStarted = 0L
     private var saveJob: Job? = null
     private var loadJob: Job? = null
+    var canUndo by mutableStateOf(false); private set
+    var canRedo by mutableStateOf(false); private set
     private val history = ArrayDeque<TextDocument>()
     private val redo = ArrayDeque<TextDocument>()
+    private fun syncUndoFlags() {
+        canUndo = history.isNotEmpty()
+        canRedo = redo.isNotEmpty()
+    }
     private var historyAt = 0L
     private var resumeId: String? = null
     private val positions = mutableMapOf<String, Pair<Int, String?>>()
@@ -36,7 +42,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         leave()
         loadJob?.cancel()
         document = null
-        history.clear(); redo.clear()
+        history.clear(); redo.clear(); syncUndoFlags()
         loadJob = viewModelScope.launch {
             try {
                 val loaded = store.scope.async { store.load(id) }.await()
@@ -46,7 +52,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
                     persistTabs()
                     return@launch
                 }
-                val normalizedBlocks = TextEditing.ensureTrailingBlankBlock(loaded.blocks)
+                val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(loaded.blocks)
                 document = if (normalizedBlocks === loaded.blocks) loaded else loaded.copy(blocks = normalizedBlocks)
                 scrollIndex = positions[id]?.first ?: store.syncPrefs.getInt("scroll-$id", 0)
                 focusId = positions[id]?.second ?: store.syncPrefs.getString("focus-$id", null)
@@ -66,7 +72,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         }
     }
     fun showLibrary() {
-        leave(); loadJob?.cancel(); document = null; history.clear(); redo.clear()
+        leave(); loadJob?.cancel(); document = null; history.clear(); redo.clear(); syncUndoFlags()
     }
     fun background() { resumeId = document?.id; showLibrary() }
     fun foreground() { resumeId?.let { resumeId = null; open(it) } }
@@ -79,7 +85,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun change(transform: (TextDocument) -> TextDocument) {
         val old = document ?: return
         val next = transform(old)
-        val normalizedBlocks = TextEditing.ensureTrailingBlankBlock(next.blocks)
+        val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(next.blocks)
         val normalized = if (normalizedBlocks === next.blocks) next else next.copy(blocks = normalizedBlocks)
         if (normalized == old) return
         val now = android.os.SystemClock.elapsedRealtime()
@@ -92,6 +98,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
             historyAt = now
         }
         redo.clear()
+        syncUndoFlags()
         document = normalized.copy(revision = UUID.randomUUID().toString(), updatedAt = System.currentTimeMillis())
         scheduleSave()
     }
@@ -102,14 +109,17 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun update(id: String, transform: (TextBlock) -> TextBlock) = change { d -> d.copy(blocks = d.blocks.map { if (it.id == id) transform(it) else it }) }
     fun add(kind: TextBlockKind = TextBlockKind.TEXT, after: String? = focusId): String {
         val colCount = TextEditing.columnCount(kind)
-        val b = if (colCount > 0) {
-            TextBlock(
+        val b = when {
+            colCount > 0 -> TextBlock(
                 kind = kind,
                 columns = List(colCount) { "" },
                 columnWeights = TextEditing.defaultColumnWeights(colCount)
             )
-        } else {
-            TextBlock(kind = kind)
+            kind == TextBlockKind.TABLE -> TextBlock(
+                kind = kind,
+                tableRows = TextEditing.defaultTableRows()
+            )
+            else -> TextBlock(kind = kind)
         }
         change { d ->
             val index = d.blocks.indexOfFirst { it.id == after }.takeIf { it >= 0 } ?: d.blocks.lastIndex
@@ -219,7 +229,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun continueWriting() {
         val doc = document ?: return
         val last = doc.blocks.lastOrNull()
-        if (last != null && TextEditing.isTrailingBlankTextBlock(last) && focusId != last.id) {
+        if (last != null && TextEditing.isContinuousTextKind(last.kind)) {
             focusId = last.id
         } else {
             add(kind = TextBlockKind.TEXT, after = last?.id)
@@ -260,18 +270,90 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         }
     }
     fun indent(id: String, out: Boolean) = change { it.copy(blocks = TextEditing.indent(it.blocks, id, out)) }
+    fun indentMultiple(ids: List<String>, out: Boolean) = change { doc ->
+        doc.copy(blocks = TextEditing.indentMultiple(doc.blocks, ids, out))
+    }
+    fun updateProperties(properties: List<DocumentProperty>) = change { doc ->
+        DocumentPropertiesLogic.withProperties(doc, properties)
+    }
+    fun replaceRun(oldRunBlocks: List<TextBlock>, newRunBlocks: List<TextBlock>) = change { doc ->
+        doc.copy(blocks = ContinuousRunCodec.replaceRunBlocks(doc.blocks, oldRunBlocks, newRunBlocks))
+    }
+    fun updateTableRows(blockId: String, rows: List<List<String>>) = update(blockId) {
+        it.copy(tableRows = rows)
+    }
+    fun replaceBlocks(blocks: List<TextBlock>) = change { doc ->
+        doc.copy(blocks = blocks)
+    }
     fun undo(forward: Boolean = false) {
         val from = if (forward) redo else history; val to = if (forward) history else redo
         if (from.isEmpty()) return
         document?.let { to.addLast(it) }
         val restored = from.removeLast()
-        val normalizedBlocks = TextEditing.ensureTrailingBlankBlock(restored.blocks)
+        val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(restored.blocks)
         document = restored.copy(
             blocks = normalizedBlocks,
             revision = UUID.randomUUID().toString(),
             updatedAt = System.currentTimeMillis()
         )
+        syncUndoFlags()
         scheduleSave()
+    }
+    fun pdf(uri: Uri, targetDocId: String, blockId: String) {
+        viewModelScope.launch {
+            loadJob?.join()
+            if (document == null && resumeId == targetDocId) {
+                open(targetDocId)
+                loadJob?.join()
+            }
+            try {
+                val displayName = store.queryDisplayName(uri).orEmpty()
+                val (name, pageCount) = store.importPdf(uri)
+                if (document?.id == targetDocId && document?.blocks?.any { it.id == blockId } == true) {
+                    update(blockId) {
+                        it.copy(
+                            kind = TextBlockKind.PDF,
+                            attachment = name,
+                            pdfPageCount = pageCount,
+                            text = it.text.ifBlank { displayName.removeSuffix(".pdf").removeSuffix(".PDF") }
+                        )
+                    }
+                } else {
+                    withContext(Dispatchers.IO) { store.attachment(name).delete() }
+                    error = "PDF insertion was canceled because the note changed."
+                }
+            } catch (e: Exception) {
+                error = "Could not insert PDF: ${e.message}"
+            }
+        }
+    }
+    fun importAudio(uri: Uri, targetDocId: String, blockId: String) {
+        viewModelScope.launch {
+            loadJob?.join()
+            if (document == null && resumeId == targetDocId) {
+                open(targetDocId)
+                loadJob?.join()
+            }
+            try {
+                val displayName = store.queryDisplayName(uri).orEmpty()
+                val (name, durationMs) = store.importAudio(uri)
+                if (document?.id == targetDocId && document?.blocks?.any { it.id == blockId } == true) {
+                    update(blockId) {
+                        it.copy(
+                            kind = TextBlockKind.AUDIO,
+                            attachment = name,
+                            durationMs = durationMs,
+                            text = it.text.ifBlank { displayName }
+                        )
+                    }
+                } else {
+                    withContext(Dispatchers.IO) { store.attachment(name).delete() }
+                    error = "Audio import was canceled because the note changed."
+                }
+            } catch (e: Exception) {
+                error = "Could not import audio: ${e.message}"
+            }
+        }
     }
     fun image(uri: Uri, targetDocId: String, blockId: String) {
         viewModelScope.launch {

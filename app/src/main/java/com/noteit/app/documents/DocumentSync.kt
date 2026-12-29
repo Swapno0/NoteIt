@@ -8,13 +8,24 @@ import java.io.File
 import java.util.UUID
 
 /** Immutable revision records avoid last-writer-wins loss. Attachments are uploaded before their manifest. */
-class DocumentSync(private val store: DocumentStore, private val api: GoogleDriveApiClient) {
+class DocumentSync(
+    private val store: DocumentStore,
+    private val api: GoogleDriveApiClient,
+    private val folderStore: DocumentFolderStore? = null
+) {
+    companion object {
+        const val FOLDERS_KIND = "document_folders"
+        const val FOLDERS_FILE_NAME = "document_folders.json"
+        const val FOLDERS_NOTEIT_ID = "document_folders_index"
+    }
+
     suspend fun sync(token: String, items: List<RemoteDriveItem>, canContinue: () -> Boolean): Int {
         fun checkActive() { check(canContinue()) { "Document sync paused while editing" } }
         store.scope.async { }.await() // Drain queued local saves before taking a snapshot.
         checkActive()
         store.refresh()
         var syncedCount = 0
+        syncedCount += syncFolders(token, items, canContinue)
         val media = items.filter { !it.trashed && it.itemKind == "document_attachment" }.associateBy { it.name }.toMutableMap()
         val mediaByDoc = items.filter { !it.trashed && it.itemKind == "document_attachment" }.groupBy { it.noteItId }
         val grouped = items.filter { !it.trashed && it.itemKind == "text_document" && it.name.split('.').size == 5 }.groupBy { it.noteItId }
@@ -85,9 +96,14 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
                     val file = store.attachment(name)
                     check(file.exists()) { "Missing attachment $name; document kept locally" }
                     val mimeType = when {
-                        name.endsWith("m4a") -> "audio/mp4"
-                        name.endsWith("png") -> "image/png"
-                        name.endsWith("webp") -> "image/webp"
+                        name.endsWith(".pdf") -> "application/pdf"
+                        name.endsWith(".m4a") -> "audio/mp4"
+                        name.endsWith(".mp3") -> "audio/mpeg"
+                        name.endsWith(".wav") -> "audio/wav"
+                        name.endsWith(".ogg") -> "audio/ogg"
+                        name.endsWith(".aac") -> "audio/aac"
+                        name.endsWith(".png") -> "image/png"
+                        name.endsWith(".webp") -> "image/webp"
                         else -> "image/jpeg"
                     }
                     media[name] = api.uploadAppDataFileFromFile(token, null, name, mimeType, file,
@@ -212,5 +228,57 @@ class DocumentSync(private val store: DocumentStore, private val api: GoogleDriv
             checkActive(); upload(store.load(summary.id), "root")
         }
         return syncedCount
+    }
+
+    private suspend fun syncFolders(
+        token: String,
+        items: List<RemoteDriveItem>,
+        canContinue: () -> Boolean
+    ): Int {
+        val folders = folderStore ?: return 0
+        fun checkActive() { check(canContinue()) { "Document sync paused while editing" } }
+        checkActive()
+        val local = folders.getSnapshot()
+        val remoteMeta = items
+            .filter { !it.trashed && (it.itemKind == FOLDERS_KIND || it.name == FOLDERS_FILE_NAME) }
+            .maxByOrNull { it.modifiedTimeMs }
+        val remote = if (remoteMeta != null) {
+            val temp = File(store.root, "download-folders-${UUID.randomUUID()}.tmp")
+            try {
+                check(api.downloadFileToFile(token, remoteMeta.id, temp, canContinue)) {
+                    "Document folders download interrupted"
+                }
+                checkActive()
+                runCatching { store.json.decodeFromString<DocumentFoldersPayload>(temp.readText()) }
+                    .getOrNull()
+            } finally {
+                temp.delete()
+            }
+        } else null
+
+        if (local.folders.isEmpty() && local.orders.isEmpty() && remote == null) return 0
+
+        val merged = if (remote != null) DocumentFolderLogic.mergePayloads(local, remote) else local
+        if (merged != local) {
+            folders.applyMergedPayload(merged, notify = false)
+        }
+        val shouldUpload = remote == null || merged != remote
+        if (shouldUpload && (merged.folders.isNotEmpty() || merged.orders.isNotEmpty())) {
+            checkActive()
+            val bytes = store.json.encodeToString(merged).toByteArray(Charsets.UTF_8)
+            api.uploadAppDataFile(
+                token = token,
+                existingFileId = remoteMeta?.id,
+                name = FOLDERS_FILE_NAME,
+                mimeType = "application/json",
+                bytes = bytes,
+                appProperties = mapOf(
+                    "noteit_kind" to FOLDERS_KIND,
+                    "noteit_id" to FOLDERS_NOTEIT_ID
+                )
+            )
+            return 1
+        }
+        return if (merged != local) 1 else 0
     }
 }

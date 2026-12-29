@@ -50,7 +50,7 @@ internal fun LibraryFolderIcon(tint: Color, modifier: Modifier, filled: Boolean 
     }
 }
 
-private const val FolderAspect = 1.5f
+private const val FolderAspect = 1.22f
 
 private val FolderLabelLineHeight = 15.sp
 private val FolderLabelPadding = 10.dp

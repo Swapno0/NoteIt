@@ -74,6 +74,7 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.pdf.PdfDarkModeFilter
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.parseHexColor
+import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
@@ -303,6 +304,7 @@ fun PageOverviewDialog(
                         val tpl = remember(page.template) {
                             PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
                         }
+                        val themeFontTag = ThemeTypefaces.currentFontTag
                         val thumbKey = remember(
                             page.id,
                             page.contentJson,
@@ -310,7 +312,8 @@ fun PageOverviewDialog(
                             page.paperColorHex,
                             page.widthPt,
                             page.heightPt,
-                            isPdfPage
+                            isPdfPage,
+                            themeFontTag
                         ) {
                             if (isPdfPage) null
                             else PageRasterKey.create(
@@ -321,7 +324,8 @@ fun PageOverviewDialog(
                                 widthPt = page.widthPt,
                                 heightPt = page.heightPt,
                                 targetWidthPx = 260,
-                                syncedBlocksHash = 0
+                                syncedBlocksHash = 0,
+                                themeFontTag = themeFontTag
                             )
                         }
 

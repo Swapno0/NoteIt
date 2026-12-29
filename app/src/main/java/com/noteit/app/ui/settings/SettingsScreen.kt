@@ -270,6 +270,12 @@ fun SettingsScreen(
                     checked = prefs.autoShapeSnapEnabled,
                     onCheckedChange = viewModel::setAutoShapeSnap
                 )
+                SwitchSettingRow(
+                    title = "Autocorrect in documents",
+                    subtitle = "Automatically correct spelling while typing in Documents",
+                    checked = prefs.documentAutoCorrectEnabled,
+                    onCheckedChange = viewModel::setDocumentAutoCorrect
+                )
             }
 
             // Defaults & Appearance

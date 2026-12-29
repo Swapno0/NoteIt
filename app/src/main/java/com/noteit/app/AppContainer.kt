@@ -52,8 +52,10 @@ class AppContainer(context: Context) {
     }
 
     val documentStore by lazy { com.noteit.app.documents.DocumentStore(appContext) }
+    val documentFolderStore by lazy { com.noteit.app.documents.DocumentFolderStore(appContext) }
     val documentPdfExporter by lazy { com.noteit.app.documents.DocumentPdfExporter(appContext, documentStore) }
     val documentMarkdownExporter by lazy { com.noteit.app.documents.DocumentMarkdownExporter(appContext) }
+    val documentMarkdownImporter by lazy { com.noteit.app.documents.DocumentMarkdownImporter(appContext) }
     val syncMetadataStore by lazy { com.noteit.app.sync.SyncMetadataStore(appContext) }
 
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
@@ -64,7 +66,8 @@ class AppContainer(context: Context) {
     }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val notebookSessionStore by lazy { com.noteit.app.ui.editor.NotebookUiSessionStore(appContext) }
-    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, documentStore, notebookSessionStore) }
+    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, notebookSessionStore) }
+    val documentTabsManager by lazy { com.noteit.app.documents.DocumentTabsManager(preferencesRepository, documentStore) }
     val pdfTextService by lazy { com.noteit.app.pdf.PdfTextService(appContext, noteRepository::pdfFile) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }
     val pageTileCache: PageTileCache by lazy {
@@ -112,10 +115,12 @@ class AppContainer(context: Context) {
             apiClient = driveApiClient,
             pdfPageCache = pdfPageCache,
             documentStore = documentStore,
-            syncMeta = syncMetadataStore
+            syncMeta = syncMetadataStore,
+            documentFolderStore = documentFolderStore
         ).also { manager ->
             documentStore.onChanged = manager::requestDebouncedSync
             documentStore.onHistoryChanged = manager::requestHistorySync
+            documentFolderStore.onChanged = manager::requestDebouncedSync
             noteRepository.onHistoryChanged = manager::requestHistorySync
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()

@@ -141,6 +141,7 @@ import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.components.parseHexColor
+import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -245,9 +246,6 @@ fun EditorScreen(
     val preferences by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
-    val allDocuments by container.documentStore.summaries.collectAsState()
-    val activeDocuments = remember(allDocuments) { allDocuments.filterNot { it.deleted } }
-    val documentsById = remember(activeDocuments) { activeDocuments.associateBy { it.id } }
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -441,7 +439,6 @@ fun EditorScreen(
                     tabs = tabsState.tabs,
                     activeNotebookId = activeTabId,
                     notebooksById = notebooksById,
-                    documentsById = documentsById,
                     onSelectTab = { id -> onSwitchTab(id, tabsState.tabKindFor(id)) },
                     onCloseTab = { closedId ->
                         if (closedId == state.notebook?.id) {
@@ -696,6 +693,7 @@ fun EditorScreen(
                                 pageTileCache = container.pageTileCache,
                                 showTileGridOverlay = preferences.showTileGridOverlay,
                                 pdfDarkMode = preferences.pdfDarkMode,
+                                themeFontTag = ThemeTypefaces.fontTagFor(preferences.themeMode),
                                 pdfTextOverlay = pdfText.overlay,
                                 onPdfPageTap = { pageId, nx, ny ->
                                     pdfText.handlePageTap(pageId, nx, ny, state.currentPageIndex)

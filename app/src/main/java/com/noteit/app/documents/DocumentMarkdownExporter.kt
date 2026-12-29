@@ -80,6 +80,26 @@ class DocumentMarkdownExporter(private val context: Context) {
                 it.kind == TextBlockKind.H1 || it.kind == TextBlockKind.H2 || it.kind == TextBlockKind.H3
             }
             val lines = mutableListOf<String>()
+            if (document.properties.isNotEmpty()) {
+                lines.add("---")
+                for (prop in document.properties) {
+                    val key = prop.key.trim()
+                    if (key.isEmpty()) continue
+                    if (prop.type == DocumentPropertyType.LIST) {
+                        val values = prop.value.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
+                        if (values.isEmpty()) {
+                            lines.add("$key: []")
+                        } else {
+                            lines.add("$key:")
+                            values.forEach { lines.add("  - $it") }
+                        }
+                    } else {
+                        lines.add("$key: ${prop.value.trim()}")
+                    }
+                }
+                lines.add("---")
+                lines.add("")
+            }
             val title = document.title.trim()
             if (title.isNotEmpty()) {
                 lines.add("# $title")
@@ -133,6 +153,50 @@ class DocumentMarkdownExporter(private val context: Context) {
                     }
                     TextBlockKind.TOGGLE -> {
                         lines.add("$indent- ${renderRichText(block.text, block.spans)}")
+                    }
+                    TextBlockKind.QUOTE -> {
+                        renderRichText(block.text, block.spans).split('\n').forEach { qLine ->
+                            lines.add("$indent> $qLine")
+                        }
+                        lines.add("")
+                    }
+                    TextBlockKind.CALLOUT -> {
+                        val typeTag = block.language.ifBlank { "note" }.uppercase()
+                        lines.add("$indent> [!$typeTag]")
+                        renderRichText(block.text, block.spans).split('\n').forEach { cLine ->
+                            lines.add("$indent> $cLine")
+                        }
+                        lines.add("")
+                    }
+                    TextBlockKind.CODE -> {
+                        lines.add("```${block.language.trim()}")
+                        lines.add(block.text)
+                        lines.add("```")
+                        lines.add("")
+                    }
+                    TextBlockKind.TABLE -> {
+                        val rows = if (block.tableRows.isEmpty()) TextEditing.defaultTableRows() else block.tableRows
+                        val colCount = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 2
+                        rows.forEachIndexed { rIdx, row ->
+                            val cells = (0 until colCount).map { cIdx ->
+                                row.getOrElse(cIdx) { "" }
+                                    .replace("|", "\\|")
+                                    .replace("\r\n", "<br>")
+                                    .replace("\n", "<br>")
+                            }
+                            lines.add("| " + cells.joinToString(" | ") + " |")
+                            if (rIdx == 0) {
+                                lines.add("| " + List(colCount) { "---" }.joinToString(" | ") + " |")
+                            }
+                        }
+                        lines.add("")
+                    }
+                    TextBlockKind.PDF -> {
+                        val target = block.attachment.orEmpty()
+                        val label = block.text.trim().ifEmpty { "PDF attachment" }
+                        val pageNote = if (block.pdfPageCount > 0) " (${block.pdfPageCount} pages)" else ""
+                        lines.add("[$label$pageNote]($target)")
+                        lines.add("")
                     }
                     TextBlockKind.DIVIDER -> {
                         if (lines.isNotEmpty() && lines.last().isNotEmpty()) lines.add("")
@@ -195,26 +259,39 @@ class DocumentMarkdownExporter(private val context: Context) {
                 if (sp.start > cursor) {
                     sb.append(text, cursor, sp.start)
                 }
-                val marker = when {
-                    sp.bold && sp.italic -> "***"
-                    sp.bold -> "**"
-                    sp.italic -> "*"
-                    else -> ""
-                }
                 val segment = text.substring(sp.start, sp.end)
-                if (marker.isEmpty()) {
-                    sb.append(segment)
+                val styled = if (sp.code) {
+                    "`$segment`"
                 } else {
-                    val leadingCount = segment.indexOfFirst { !it.isWhitespace() }
-                    if (leadingCount == -1) {
-                        sb.append(segment)
-                    } else {
-                        val trailingCount = segment.length - 1 - segment.indexOfLast { !it.isWhitespace() }
-                        val leading = segment.substring(0, leadingCount)
-                        val core = segment.substring(leadingCount, segment.length - trailingCount)
-                        val trailing = segment.substring(segment.length - trailingCount)
-                        sb.append(leading).append(marker).append(core).append(marker).append(trailing)
+                    val marker = when {
+                        sp.bold && sp.italic -> "***"
+                        sp.bold -> "**"
+                        sp.italic -> "*"
+                        else -> ""
                     }
+                    var inner = if (marker.isEmpty()) {
+                        segment
+                    } else {
+                        val leadingCount = segment.indexOfFirst { !it.isWhitespace() }
+                        if (leadingCount == -1) {
+                            segment
+                        } else {
+                            val trailingCount = segment.length - 1 - segment.indexOfLast { !it.isWhitespace() }
+                            val leading = segment.substring(0, leadingCount)
+                            val core = segment.substring(leadingCount, segment.length - trailingCount)
+                            val trailing = segment.substring(segment.length - trailingCount)
+                            "$leading$marker$core$marker$trailing"
+                        }
+                    }
+                    if (sp.strikethrough && inner.isNotBlank()) inner = "~~$inner~~"
+                    if (sp.highlight != null && inner.isNotBlank()) inner = "==$inner=="
+                    if (sp.underline && inner.isNotBlank() && sp.linkUrl.isNullOrBlank()) inner = "<u>$inner</u>"
+                    inner
+                }
+                if (!sp.linkUrl.isNullOrBlank()) {
+                    sb.append('[').append(styled).append("](").append(sp.linkUrl).append(')')
+                } else {
+                    sb.append(styled)
                 }
                 cursor = sp.end
             }

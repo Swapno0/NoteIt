@@ -13,6 +13,7 @@ import android.graphics.PorterDuff
 import android.graphics.PorterDuffXfermode
 import android.graphics.RectF
 import android.graphics.RenderNode
+import android.graphics.Typeface
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -50,6 +51,7 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ShapeType
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
+import com.noteit.app.ui.theme.ThemeTypefaces
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.Executors
@@ -562,13 +564,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var recordedBgDark = false
     private var recordedBgPdfDarkMode = false
     private var recordedBgSkipPaper = false
+    private var recordedBgFontTag = ""
     private var pdfDarkMode = false
+    private var themeFontTag: String = ThemeTypefaces.currentFontTag
     private var recordedShapesWidth = -1
     private var recordedShapesHeight = -1
     private var recordedShapesList: List<CanvasShape> = emptyList()
     private var recordedTextWidth = -1
     private var recordedTextHeight = -1
     private var recordedTextList: List<CanvasTextBox> = emptyList()
+    private var recordedTextFontTag = ""
     private val pdfBitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val pdfDisplayPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val pdfTileFallbackPaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -802,7 +807,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private val pullAddTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textSize = 13.5f * resources.displayMetrics.scaledDensity
         textAlign = Paint.Align.CENTER
-        typeface = android.graphics.Typeface.create(android.graphics.Typeface.SANS_SERIF, android.graphics.Typeface.BOLD)
+        typeface = ThemeTypefaces.resolve(Typeface.BOLD, themeFontTag)
     }
     private val pullAddPillRect = RectF()
     private val pullAddProgressRect = RectF()
@@ -916,6 +921,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pdfDisplayPaint.colorFilter = filter
         pdfTileFallbackPaint.colorFilter = filter
         pageTileCache?.evictPdfTiles()
+        pageSheetNodes.clear()
+        bgImageDirty = true
+        cacheDirty = true
+        invalidate()
+    }
+
+    fun setThemeFontTag(tag: String) {
+        if (tag == themeFontTag) return
+        themeFontTag = tag
+        pullAddTextPaint.typeface = ThemeTypefaces.resolve(Typeface.BOLD, tag)
         pageSheetNodes.clear()
         bgImageDirty = true
         cacheDirty = true
@@ -1556,7 +1571,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 canvas.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
                 canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfDisplayPaint)
             } else {
-                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
+                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex, fontTag = themeFontTag)
             }
         }
         StrokeCanvasRenderer.renderPageContent(
@@ -1565,7 +1580,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             imageDir = imageDir,
             isDarkPaper = isDarkPaper,
             strokeToScreenMatrix = strokeToScreenMatrix,
-            viewportBounds = viewportBounds
+            viewportBounds = viewportBounds,
+            fontTag = themeFontTag
         )
     }
 
@@ -1590,7 +1606,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 recordedBgPdf !== pdfBackgroundBitmap ||
                 recordedBgImages != pageContent.images || recordedBgBlocks != pageContent.blocks ||
                 recordedBgDark != isDarkPaper || recordedBgPdfDarkMode != pdfDarkMode ||
-                recordedBgSkipPaper != skipPaperBackground
+                recordedBgSkipPaper != skipPaperBackground || recordedBgFontTag != themeFontTag
             if (bgInvalid) {
                 bgNode.setPosition(0, 0, w, h)
                 bgNode.clipToBounds = true
@@ -1602,14 +1618,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             c.drawColor(if (pdfDarkMode) com.noteit.app.pdf.PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
                             c.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfDisplayPaint)
                         } else {
-                            PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex)
+                            PageTemplateRenderer.drawTemplate(c, pageWidth, pageHeight, paperTemplate, paperColorHex, fontTag = themeFontTag)
                         }
                     }
                     val dir = imageDir
                     if (dir != null) {
                         pageContent.images.forEach { img -> StrokeCanvasRenderer.drawImage(c, img, dir) }
                     }
-                    pageContent.blocks.forEach { block -> StrokeCanvasRenderer.drawBlock(c, block, isDarkPaper) }
+                    pageContent.blocks.forEach { block -> StrokeCanvasRenderer.drawBlock(c, block, isDarkPaper, fontTag = themeFontTag) }
                 } finally {
                     bgNode.endRecording()
                 }
@@ -1624,6 +1640,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 recordedBgDark = isDarkPaper
                 recordedBgPdfDarkMode = pdfDarkMode
                 recordedBgSkipPaper = skipPaperBackground
+                recordedBgFontTag = themeFontTag
             }
             canvas.drawRenderNode(bgNode)
         }
@@ -1670,19 +1687,21 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val txNode = textLayerNode ?: return
         val textInvalid = !txNode.hasDisplayList() ||
             recordedTextWidth != w || recordedTextHeight != h ||
-            recordedTextList != pageContent.textBoxes
+            recordedTextList != pageContent.textBoxes ||
+            recordedTextFontTag != themeFontTag
         if (textInvalid) {
             txNode.setPosition(0, 0, w, h)
             txNode.clipToBounds = true
             val c = txNode.beginRecording(w, h)
             try {
-                pageContent.textBoxes.forEach { tb -> StrokeCanvasRenderer.drawTextBox(c, tb) }
+                pageContent.textBoxes.forEach { tb -> StrokeCanvasRenderer.drawTextBox(c, tb, fontTag = themeFontTag) }
             } finally {
                 txNode.endRecording()
             }
             recordedTextWidth = w
             recordedTextHeight = h
             recordedTextList = pageContent.textBoxes
+            recordedTextFontTag = themeFontTag
         }
         canvas.drawRenderNode(txNode)
 
@@ -2193,7 +2212,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 imageDir = imageDir,
                 isDarkPaper = isDarkPaper,
                 strokeToScreenMatrix = renderNodeScaleMatrix,
-                viewportBounds = null
+                viewportBounds = null,
+                fontTag = themeFontTag
             )
             val rect = RectF(floatingBounds.left, floatingBounds.top, floatingBounds.right, floatingBounds.bottom)
             canvas.drawRoundRect(rect, 8f, 8f, selectionBoxPaint)
@@ -2216,7 +2236,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 imageDir = imageDir,
                 isDarkPaper = isDarkPaper,
                 strokeToScreenMatrix = renderNodeScaleMatrix,
-                viewportBounds = null
+                viewportBounds = null,
+                fontTag = themeFontTag
             )
             val rect = RectF(
                 floatingBlkBounds.left,
@@ -2241,7 +2262,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 imageDir = imageDir,
                 isDarkPaper = isDarkPaper,
                 strokeToScreenMatrix = renderNodeScaleMatrix,
-                viewportBounds = null
+                viewportBounds = null,
+                fontTag = themeFontTag
             )
             val rect = RectF(
                 floatingImgBounds.left,
@@ -2662,7 +2684,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
             paperColorHex = sheet.paperColorHex,
             pdfBitmapIdentity = pdf?.let { System.identityHashCode(it) } ?: 0,
             isDarkPaper = isDark,
-            scaleBucket = PageSheetRenderKey.computeScaleBucket(sheetScale)
+            scaleBucket = PageSheetRenderKey.computeScaleBucket(sheetScale),
+            themeFontTag = themeFontTag
         )
         val existing = pageSheetNodes.get(sheet.pageId)
         if (existing != null &&
@@ -2694,7 +2717,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 sheetPdfRect.set(0f, 0f, sheet.widthPt, sheet.heightPt)
                 c.drawBitmap(pdf, null, sheetPdfRect, pdfDisplayPaint)
             } else {
-                PageTemplateRenderer.drawTemplate(c, sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex)
+                PageTemplateRenderer.drawTemplate(c, sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, fontTag = themeFontTag)
             }
             StrokeCanvasRenderer.renderPageContent(
                 canvas = c,
@@ -2705,7 +2728,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 viewportBounds = null,
                 useInkRenderer = true,
                 allowSyncNativeBuild = false,
-                onNativeCacheMiss = onSheetNativeCacheMiss
+                onNativeCacheMiss = onSheetNativeCacheMiss,
+                fontTag = themeFontTag
             )
         } finally {
             entry.node.endRecording()
@@ -2742,7 +2766,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 sheetPdfRect.set(0f, 0f, w, h)
                 canvas.drawBitmap(pdf, null, sheetPdfRect, pdfDisplayPaint)
             } else {
-                PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex)
+                PageTemplateRenderer.drawTemplate(canvas, w, h, sheet.template, sheet.paperColorHex, fontTag = themeFontTag)
             }
             adjacentScaleMatrix.setScale(sheetScale, sheetScale)
             val visLeft = ((0f - bounds.left) / sheetScale).coerceAtLeast(0f)
@@ -2757,7 +2781,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 isDarkPaper = isDark,
                 strokeToScreenMatrix = adjacentScaleMatrix,
                 viewportBounds = sheetVisibleRect,
-                allowSyncNativeBuild = false
+                allowSyncNativeBuild = false,
+                fontTag = themeFontTag
             )
         }
         canvas.drawRect(0f, 0f, w, h, pageBorderPaint)
@@ -4687,7 +4712,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 canvas.drawColor(Color.WHITE)
                 canvas.drawBitmap(pdf, null, RectF(0f, 0f, pageWidth, pageHeight), pdfBitmapPaint)
             } else {
-                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex)
+                PageTemplateRenderer.drawTemplate(canvas, pageWidth, pageHeight, paperTemplate, paperColorHex, fontTag = themeFontTag)
             }
             val isDarkPaper = pdf == null && PaperColorPalette.isDarkPaper(paperColorHex)
             StrokeCanvasRenderer.renderPageContent(
@@ -4695,7 +4720,8 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 content = pageContent,
                 imageDir = imageDir,
                 isDarkPaper = isDarkPaper,
-                useInkRenderer = false
+                useInkRenderer = false,
+                fontTag = themeFontTag
             )
             canvas.restore()
             bitmap
@@ -5039,6 +5065,7 @@ fun HandwritingCanvas(
     pageTileCache: PageTileCache? = null,
     showTileGridOverlay: Boolean = false,
     pdfDarkMode: Boolean = false,
+    themeFontTag: String = ThemeTypefaces.currentFontTag,
     pdfTextOverlay: com.noteit.app.pdf.PdfTextOverlay? = null,
     onPdfPageTap: ((pageId: String, normX: Float, normY: Float) -> Unit)? = null,
     onPdfSelectionHandleDrag: ((isStartHandle: Boolean, normX: Float, normY: Float) -> Unit)? = null,
@@ -5076,6 +5103,7 @@ fun HandwritingCanvas(
             view.pageTileCache = pageTileCache
             view.showTileGridOverlay = showTileGridOverlay
             view.setPdfDarkMode(pdfDarkMode)
+            view.setThemeFontTag(themeFontTag)
             view.setCacheWarmVersion(cacheWarmVersion)
             view.onMemoryTrimmed(memoryTrimGeneration)
             view.setToolConfig(toolConfig)

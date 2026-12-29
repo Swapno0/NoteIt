@@ -11,7 +11,6 @@ import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.preferences.SidebarPreferences
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.data.repository.NoteRepository
-import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
@@ -66,7 +65,6 @@ data class LibraryUiState(
     val breadcrumbs: List<FolderEntity> = emptyList(),
     val databases: List<UserDatabaseEntity> = emptyList(),
     val childDatabases: List<UserDatabaseEntity> = emptyList(),
-    val trashedDocuments: List<DocumentSummary> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
     val trashCount: Int = 0,
@@ -95,9 +93,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     init {
         viewModelScope.launch {
-            container.documentStore.refresh()
-        }
-        viewModelScope.launch {
             container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
         }
     }
@@ -125,6 +120,23 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun moveAndReorderFolder(folderId: String, targetParentId: String?, insertIndex: Int?) {
+        val allFolders = uiState.value.folders
+        val folder = allFolders.firstOrNull { it.id == folderId } ?: return
+        if (!NoteRepository.canMoveFolder(folderId, targetParentId, allFolders)) return
+        val newIds = computeDroppedSiblingIds(allFolders, folderId, targetParentId, insertIndex)
+        val oldIds = allFolders.filter { it.parentFolderId == targetParentId }.map { it.id }
+        if (folder.parentFolderId == targetParentId && newIds == oldIds) return
+        viewModelScope.launch {
+            if (folder.parentFolderId != targetParentId) {
+                if (!repo.moveFolderToFolder(folderId, targetParentId)) return@launch
+            }
+            library.reorder(targetParentId, newIds)
+            syncManager.markFoldersDirty()
+            syncManager.requestDebouncedSync()
+        }
+    }
+
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(_filter, _selectedFolderId, _searchQuery, sortOptionFlow, library.gridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
@@ -134,8 +146,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         repo.observeTrash(),
         plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
-        syncManager.uiState,
-        container.documentStore.summaries
+        syncManager.uiState
     ) { arr ->
         val params = arr[0] as FilterParams
         @Suppress("UNCHECKED_CAST")
@@ -148,9 +159,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val databases = arr[4] as List<UserDatabaseEntity>
         val prefs = arr[5] as UserPreferences
         val syncState = arr[6] as SyncUiState
-        @Suppress("UNCHECKED_CAST")
-        val rawDocuments = arr[7] as List<DocumentSummary>
-        val allTrashedDocuments = rawDocuments.filter { it.deleted }
 
         val folderMap = allFolders.associateBy { it.id }
         val effectiveFolderId = params.folderId?.takeIf { it in folderMap }
@@ -206,20 +214,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                         database.name.contains(params.query.trim(), ignoreCase = true)
                 }
             } else emptyList(),
-            trashedDocuments = if (params.filter == LibraryFilter.TRASH) {
-                val q = params.query.trim()
-                val matching = if (q.isBlank()) allTrashedDocuments
-                else allTrashedDocuments.filter { it.title.contains(q, ignoreCase = true) }
-                when (params.sort) {
-                    SortOption.TITLE -> matching.sortedBy { it.title.lowercase() }
-                    else -> matching.sortedByDescending { it.updatedAt }
-                }
-            } else emptyList(),
             notebooks = sorted,
             allNotebooks = allNotebooks,
-            trashCount = trash.size + allTrashedDocuments.size,
-            hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY } ||
-                allTrashedDocuments.any { it.title.endsWith(" (Offline edits)") },
+            trashCount = trash.size,
+            hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY },
             homeCount = allNotebooks.count { effectiveFolderIdForItem(it.folderId, folderMap.keys) == null && !it.isHiddenFromHome() },
             allCount = allNotebooks.size,
             favCount = allNotebooks.count { it.isFavorite },
@@ -437,21 +435,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun restoreDocument(docId: String) {
-        viewModelScope.launch {
-            container.documentStore.restoreDocument(docId)
-            _statusMessage.value = "Document restored from Trash"
-        }
-    }
-
-    fun deleteDocumentPermanently(docId: String) {
-        viewModelScope.launch {
-            container.tabsManager.closeTab(docId)
-            container.documentStore.deleteDocumentPermanently(docId)
-            _statusMessage.value = "Document deleted permanently"
-        }
-    }
-
     fun createNotebook(
         title: String,
         coverColorHex: String,
@@ -543,7 +526,6 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun emptyTrash() {
         viewModelScope.launch {
             repo.emptyTrash()
-            container.documentStore.emptyTrash()
             _statusMessage.value = "Trash emptied"
         }
     }

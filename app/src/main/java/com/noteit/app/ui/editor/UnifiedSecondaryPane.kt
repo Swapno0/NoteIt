@@ -110,6 +110,7 @@ import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.ThemeMode
 import com.noteit.app.model.ToolType
 import com.noteit.app.ui.theme.NoteItTheme
+import com.noteit.app.ui.theme.ThemeTypefaces
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarItem
 import com.noteit.app.ui.components.ConfirmDeleteDialog
@@ -129,7 +130,7 @@ internal fun SecondaryPaneHost(
         false -> ThemeMode.LIGHT
         null -> preferences.themeMode
     }
-    key(viewModel) { NoteItTheme(theme, content) }
+    key(viewModel) { NoteItTheme(theme, fontThemeMode = preferences.themeMode, content = content) }
 }
 
 /**
@@ -832,6 +833,7 @@ fun UnifiedSecondaryPane(
                         pageTileCache = container.pageTileCache,
                         showTileGridOverlay = prefs.showTileGridOverlay,
                         pdfDarkMode = pdfDarkMode,
+                        themeFontTag = ThemeTypefaces.fontTagFor(prefs.themeMode),
                         pdfTextOverlay = pdfText.overlay,
                         onPdfPageTap = { pageId, nx, ny ->
                             pdfText.handlePageTap(pageId, nx, ny, state.currentPageIndex)

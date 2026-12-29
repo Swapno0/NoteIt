@@ -11,6 +11,7 @@ import com.noteit.app.ink.StrokeCanvasRenderer
 import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContentStorage
 import com.noteit.app.pdf.PdfPageCache
+import com.noteit.app.ui.theme.ThemeTypefaces
 import com.noteit.app.update.AppVersionComparator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -26,6 +27,7 @@ class NoteItApplication : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        ThemeTypefaces.init(this)
         val activityManager = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
         val memoryClassMb = activityManager?.let { maxOf(it.largeMemoryClass, it.memoryClass) } ?: 256
         val memInfo = ActivityManager.MemoryInfo()
@@ -64,6 +66,7 @@ class NoteItApplication : Application() {
             cleanupStaleCacheFiles()
             NoteItDatabase.seedIfNeeded(container.database)
             val prefs = container.preferencesRepository.current()
+            ThemeTypefaces.setThemeMode(prefs.themeMode)
             if (prefs.autoSyncEnabled && !prefs.googleAccountEmail.isNullOrBlank()) {
                 container.driveSyncManager.schedulePeriodicSync(true)
             }

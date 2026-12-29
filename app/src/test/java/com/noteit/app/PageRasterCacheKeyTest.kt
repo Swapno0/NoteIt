@@ -4,6 +4,7 @@ import com.noteit.app.ink.PageRasterCache
 import com.noteit.app.ink.PageRasterCacheBudgets
 import com.noteit.app.ink.PageRasterKey
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.ui.theme.ThemeTypefaces
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -61,6 +62,21 @@ class PageRasterCacheKeyTest {
             syncedBlocksHash = 0
         )
         assertNotEquals(base, changedTemplate)
+        assertNotEquals(base.diskFileName, changedTemplate.diskFileName)
+
+        val changedFont = PageRasterKey.create(
+            pageId = "p1",
+            contentStamp = "@file:p1.json.gz?v=10",
+            template = PaperTemplate.BLANK,
+            paperColorHex = "#000000",
+            widthPt = 1200f,
+            heightPt = 1697f,
+            targetWidthPx = 1200,
+            syncedBlocksHash = 0,
+            themeFontTag = ThemeTypefaces.FONT_TAG_JETBRAINS_MONO
+        )
+        assertNotEquals(base, changedFont)
+        assertNotEquals(base.diskFileName, changedFont.diskFileName)
     }
 
     @Test

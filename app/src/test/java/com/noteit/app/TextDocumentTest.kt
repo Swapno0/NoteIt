@@ -15,7 +15,31 @@ class TextDocumentTest {
         val indented = TextEditing.indent(blocks, "b", false)
         assertEquals(listOf(0, 1, 2, 0), indented.map { it.depth })
         assertEquals(blocks, TextEditing.indent(indented, "b", true))
-        assertEquals(blocks, TextEditing.indent(blocks, "a", false))
+        // Line 0 can now be freely indented via swipe-right/left (0..6).
+        val firstIndented = TextEditing.indent(blocks, "a", false)
+        assertEquals(listOf(1, 0, 1, 0), firstIndented.map { it.depth })
+        assertEquals(blocks, TextEditing.indent(firstIndented, "a", true))
+        // Clamps at maximum depth 6.
+        var deep = blocks
+        repeat(10) { deep = TextEditing.indent(deep, "a", false) }
+        assertEquals(6, deep[0].depth)
+    }
+    @Test fun indentMultipleShiftsEachSelectedLineOnceWithoutDoubleIndentingChildren() {
+        val blocks = listOf(
+            TextBlock(id = "a", kind = TextBlockKind.BULLET, depth = 0),
+            TextBlock(id = "b", kind = TextBlockKind.BULLET, depth = 1),
+            TextBlock(id = "c", kind = TextBlockKind.TEXT, depth = 0),
+            TextBlock(id = "d", kind = TextBlockKind.TEXT, depth = 2)
+        )
+        val indented = TextEditing.indentMultiple(blocks, listOf("a", "b", "c"), out = false)
+        assertEquals(listOf(1, 2, 1, 2), indented.map { it.depth })
+
+        val outdented = TextEditing.indentMultiple(indented, listOf("a", "b", "c"), out = true)
+        assertEquals(listOf(0, 1, 0, 2), outdented.map { it.depth })
+
+        // Clamps at 0 on outdent.
+        val clampedLow = TextEditing.indentMultiple(outdented, listOf("a", "b", "c"), out = true)
+        assertEquals(listOf(0, 0, 0, 2), clampedLow.map { it.depth })
     }
     @Test fun toggleHidesOnlyDescendantsAndPreservesTheirText() {
         val blocks = listOf(TextBlock(id = "a", kind = TextBlockKind.TOGGLE, collapsed = true),
@@ -42,11 +66,14 @@ class TextDocumentTest {
     }
     @Test fun markdownTriggersOnlyAtCompleteBlockPrefix() {
         assertEquals(TextBlockKind.H1, TextEditing.markdown("# "))
-        assertEquals(TextBlockKind.TOGGLE, TextEditing.markdown("> "))
+        assertEquals(TextBlockKind.QUOTE, TextEditing.markdown("> "))
+        assertEquals(TextBlockKind.TOGGLE, TextEditing.markdown(">> "))
+        assertEquals(TextBlockKind.CODE, TextEditing.markdown("```"))
+        assertEquals(TextBlockKind.CALLOUT, TextEditing.markdown("!> "))
         assertEquals(TextBlockKind.DIVIDER, TextEditing.markdown("---"))
         assertNull(TextEditing.markdown("A # "))
         assertNull(TextEditing.markdown("1. Text"))
-        assertTrue(TextEditing.commands.keys.containsAll(listOf("h1", "h2", "h3", "bullet", "number", "toggle", "divider", "image", "audio", "toc")))
+        assertTrue(TextEditing.commands.keys.containsAll(listOf("h1", "h2", "h3", "bullet", "number", "toggle", "quote", "code", "callout", "table", "divider", "image", "audio", "pdf", "toc")))
     }
     @Test fun inlineFormattingPreservesValidCursorOffsets() {
         val source = "A **bold** and *italic* word"

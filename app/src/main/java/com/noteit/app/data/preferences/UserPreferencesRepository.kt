@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.noteit.app.documents.DocumentTabsState
 import com.noteit.app.model.EditorTabsState
 import com.noteit.app.model.InkColorPalette
 import com.noteit.app.model.PageContentSerializer
@@ -16,6 +17,7 @@ import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PalmRejectionMode
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.ThemeMode
+import com.noteit.app.ui.theme.ThemeTypefaces
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import kotlinx.coroutines.flow.Flow
@@ -44,6 +46,7 @@ data class UserPreferences(
     val lastSyncMessage: String = "Not synced yet",
     val penPresetsUpdatedAtMs: Long = 0L,
     val editorTabs: EditorTabsState = EditorTabsState(),
+    val documentTabs: DocumentTabsState = DocumentTabsState(),
     val googleCalendarSyncEnabled: Boolean = false,
     val hiddenCalendarLayerIds: Set<String> = emptySet(),
     val calendarEventsLastSyncedAtMs: Long = 0L,
@@ -53,7 +56,8 @@ data class UserPreferences(
     val splitSidesSwapped: Boolean = false,
     val showTileGridOverlay: Boolean = false,
     val secondaryDarkMode: Boolean? = null,
-    val pdfDarkMode: Boolean = false
+    val pdfDarkMode: Boolean = false,
+    val documentAutoCorrectEnabled: Boolean = true
 )
 
 class UserPreferencesRepository(private val context: Context) {
@@ -80,6 +84,7 @@ class UserPreferencesRepository(private val context: Context) {
         val LAST_SYNC_MSG = stringPreferencesKey("last_sync_msg")
         val PEN_PRESETS_UPDATED_AT = longPreferencesKey("pen_presets_updated_at")
         val EDITOR_TABS_JSON = stringPreferencesKey("editor_tabs_json")
+        val DOCUMENT_TABS_JSON = stringPreferencesKey("document_tabs_json")
         val GOOGLE_CALENDAR_SYNC = booleanPreferencesKey("google_calendar_sync_enabled")
         val HIDDEN_CALENDAR_LAYER_IDS = stringSetPreferencesKey("hidden_calendar_layer_ids")
         val CALENDAR_EVENTS_LAST_SYNCED_AT = longPreferencesKey("calendar_events_last_synced_at")
@@ -89,6 +94,7 @@ class UserPreferencesRepository(private val context: Context) {
         val SHOW_TILE_GRID_OVERLAY = booleanPreferencesKey("show_tile_grid_overlay")
         val SECONDARY_DARK_MODE = booleanPreferencesKey("secondary_dark_mode")
         val PDF_DARK_MODE = booleanPreferencesKey("pdf_dark_mode")
+        val DOCUMENT_AUTO_CORRECT = booleanPreferencesKey("document_auto_correct")
     }
 
     val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
@@ -101,8 +107,12 @@ class UserPreferencesRepository(private val context: Context) {
         val editorTabs = p[Keys.EDITOR_TABS_JSON]?.let { raw ->
             runCatching { PageContentSerializer.json.decodeFromString<EditorTabsState>(raw) }.getOrNull()
         } ?: EditorTabsState()
+        val documentTabs = p[Keys.DOCUMENT_TABS_JSON]?.let { raw ->
+            runCatching { PageContentSerializer.json.decodeFromString<DocumentTabsState>(raw) }.getOrNull()
+        } ?: DocumentTabsState()
+        val rawThemeMode = p[Keys.THEME_MODE]?.let { if (it == "INKWELL") ThemeMode.OBSIDIAN.name else it }
         UserPreferences(
-            themeMode = parseEnum(p[Keys.THEME_MODE], ThemeMode.DARK),
+            themeMode = parseEnum(rawThemeMode, ThemeMode.DARK),
             palmRejectionMode = parseEnum(p[Keys.PALM_REJECTION], PalmRejectionMode.AUTO_STYLUS_PRIORITY),
             motionPredictionEnabled = p[Keys.MOTION_PREDICTION] ?: true,
             autoShapeSnapEnabled = p[Keys.AUTO_SHAPE_SNAP] ?: true,
@@ -121,6 +131,7 @@ class UserPreferencesRepository(private val context: Context) {
             lastSyncMessage = p[Keys.LAST_SYNC_MSG] ?: "Not synced yet",
             penPresetsUpdatedAtMs = p[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L,
             editorTabs = editorTabs,
+            documentTabs = documentTabs,
             googleCalendarSyncEnabled = p[Keys.GOOGLE_CALENDAR_SYNC] ?: false,
             hiddenCalendarLayerIds = p[Keys.HIDDEN_CALENDAR_LAYER_IDS].orEmpty(),
             calendarEventsLastSyncedAtMs = p[Keys.CALENDAR_EVENTS_LAST_SYNCED_AT] ?: 0L,
@@ -129,13 +140,15 @@ class UserPreferencesRepository(private val context: Context) {
             legacyDriveMigrationDone = p[Keys.LEGACY_DRIVE_MIGRATION_DONE] ?: false,
             showTileGridOverlay = p[Keys.SHOW_TILE_GRID_OVERLAY] ?: false,
             secondaryDarkMode = p[Keys.SECONDARY_DARK_MODE],
-            pdfDarkMode = p[Keys.PDF_DARK_MODE] ?: false
+            pdfDarkMode = p[Keys.PDF_DARK_MODE] ?: false,
+            documentAutoCorrectEnabled = p[Keys.DOCUMENT_AUTO_CORRECT] ?: true
         )
     }
 
     suspend fun current(): UserPreferences = preferencesFlow.first()
 
     suspend fun setThemeMode(mode: ThemeMode) {
+        ThemeTypefaces.setThemeMode(mode)
         context.dataStore.edit { it[Keys.THEME_MODE] = mode.name }
     }
 
@@ -161,6 +174,10 @@ class UserPreferencesRepository(private val context: Context) {
 
     suspend fun setPdfDarkMode(enabled: Boolean) {
         context.dataStore.edit { it[Keys.PDF_DARK_MODE] = enabled }
+    }
+
+    suspend fun setDocumentAutoCorrectEnabled(enabled: Boolean) {
+        context.dataStore.edit { it[Keys.DOCUMENT_AUTO_CORRECT] = enabled }
     }
 
     suspend fun setToolbarDockPosition(position: ToolbarDockPosition) {
@@ -192,6 +209,11 @@ class UserPreferencesRepository(private val context: Context) {
     suspend fun setEditorTabs(state: EditorTabsState) {
         val encoded = PageContentSerializer.json.encodeToString(state)
         context.dataStore.edit { it[Keys.EDITOR_TABS_JSON] = encoded }
+    }
+
+    suspend fun setDocumentTabs(state: DocumentTabsState) {
+        val encoded = PageContentSerializer.json.encodeToString(state)
+        context.dataStore.edit { it[Keys.DOCUMENT_TABS_JSON] = encoded }
     }
 
     suspend fun swapSplitSides() {
