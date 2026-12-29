@@ -51,6 +51,8 @@ fun DocumentWritingGuideDialog(onDismiss: () -> Unit) {
                     GuideRow("`text`", "Inline code")
                     GuideRow("==text==", "Highlight")
                     GuideRow("[label](https://url)", "Clickable link")
+                    GuideRow("[[note", "Link to another document (wikilink)")
+                    GuideRow("#tag  #work/project", "Inline or nested tag")
                     GuideNote("Toolbar buttons (B / I / U / S / </>) stay active across words and multiple lines until you tap them off.")
                 }
 
@@ -76,7 +78,7 @@ fun DocumentWritingGuideDialog(onDismiss: () -> Unit) {
                     GuideRow("/bullet  /number  /todo", "Lists & checklist")
                     GuideRow("/toggle  /quote  /code", "Toggle, quote & code")
                     GuideRow("/callout  /divider", "Callout & divider")
-                    GuideRow("/table  /image  /audio", "Table, image & audio")
+                    GuideRow("/image  /audio", "Image & audio")
                     GuideRow("/pdf  /toc", "PDF & table of contents")
                     GuideRow("/2col  /3col", "2- or 3-column layout")
                 }
@@ -90,6 +92,7 @@ fun DocumentWritingGuideDialog(onDismiss: () -> Unit) {
                     GuideNote("• In an empty list line: press Enter to remove the bullet/number and return to plain text.")
                     GuideNote("• Backspace at the start of a line outdents first, then clears the heading/list style.")
                     GuideNote("• Tap a divider to select and delete it, or press Backspace at the start of the line right below it.")
+                    GuideNote("• Deleting media, columns, dividers, or TOC blocks always asks for confirmation first (Undo restores them).")
                     GuideNote("• Tap a to-do checkbox to check/uncheck it, or tap ▸/▾ beside a Toggle to fold/unfold.")
                     GuideNote("• Drag column dividers to resize columns; double-tap a divider to reset widths.")
                 }
@@ -103,7 +106,8 @@ fun DocumentWritingGuideDialog(onDismiss: () -> Unit) {
                     GuideNote("• Highlight, Text color, and Block background let you pick theme/none or custom colors.")
                     GuideNote("• Link adds/edits/removes URLs on selected text (tap a link to Open or Edit).")
                     GuideNote("• Alignment cycles Left → Center → Right.")
-                    GuideNote("• Quick-insert buttons for To-do, Bullet, Quote, Code, Callout, Table, Image, Audio, PDF.")
+                    GuideNote("• Quick-insert buttons for To-do, Bullet, Quote, Code, Callout, Image, Audio, PDF.")
+                    GuideNote("• Use Split Pane to open two documents side by side; the shared tab bar opens tabs in whichever pane you tapped last.")
                 }
 
                 HorizontalDivider(color = docTheme.hairlineBorder)
@@ -112,6 +116,7 @@ fun DocumentWritingGuideDialog(onDismiss: () -> Unit) {
                     GuideRow("Ctrl/Cmd + B / I / U", "Bold / Italic / Underline")
                     GuideRow("Ctrl/Cmd + K", "Add or edit link")
                     GuideRow("Ctrl/Cmd + F", "Find & replace")
+                    GuideRow("Ctrl/Cmd + P / O", "Quick Switcher")
                     GuideRow("Ctrl/Cmd + Z", "Undo")
                     GuideRow("Ctrl/Cmd + Shift+Z / Y", "Redo")
                     GuideRow("Tab / Shift+Tab", "Indent / Outdent")

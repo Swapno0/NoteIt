@@ -332,6 +332,11 @@ object RichText {
         return transformRange(spans, start, end, textLength) { it.copy(linkUrl = clean) }
     }
 
+    fun applyWikilink(spans: List<InlineSpan>, start: Int, end: Int, linkedDocId: String?, textLength: Int): List<InlineSpan> {
+        val clean = linkedDocId.cleanMeta()
+        return transformRange(spans, start, end, textLength) { it.copy(linkedDocId = clean) }
+    }
+
     fun applyEdit(
         oldText: String,
         oldSpans: List<InlineSpan>,

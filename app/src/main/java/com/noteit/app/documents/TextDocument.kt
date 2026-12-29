@@ -53,6 +53,7 @@ data class TextBlock(
     val spans: List<InlineSpan> = emptyList(),
     val columnSpans: List<List<InlineSpan>> = emptyList(),
     val alignment: String = "left",
+    // Legacy JSON deserialization only — tables removed from Documents UI.
     val tableRows: List<List<String>> = emptyList(),
     val pdfPageCount: Int = 0,
     val language: String = ""
@@ -152,7 +153,6 @@ object TextEditing {
         SlashCommand("quote", "Quote", TextBlockKind.QUOTE, listOf("blockquote")),
         SlashCommand("code", "Code block", TextBlockKind.CODE, listOf("codeblock")),
         SlashCommand("callout", "Callout", TextBlockKind.CALLOUT, listOf("note", "tip", "warning")),
-        SlashCommand("table", "Table", TextBlockKind.TABLE, listOf("grid")),
         SlashCommand("divider", "Divider", TextBlockKind.DIVIDER, listOf("hr", "line")),
         SlashCommand("image", "Image", TextBlockKind.IMAGE, listOf("img", "photo")),
         SlashCommand("audio", "Audio recording", TextBlockKind.AUDIO, listOf("voice", "record")),
@@ -166,14 +166,10 @@ object TextEditing {
         "h3" to TextBlockKind.H3, "bullet" to TextBlockKind.BULLET, "number" to TextBlockKind.NUMBER,
         "todo" to TextBlockKind.TODO, "toggle" to TextBlockKind.TOGGLE,
         "quote" to TextBlockKind.QUOTE, "code" to TextBlockKind.CODE,
-        "callout" to TextBlockKind.CALLOUT, "table" to TextBlockKind.TABLE,
+        "callout" to TextBlockKind.CALLOUT,
         "divider" to TextBlockKind.DIVIDER, "image" to TextBlockKind.IMAGE,
         "audio" to TextBlockKind.AUDIO, "pdf" to TextBlockKind.PDF, "toc" to TextBlockKind.TOC,
         "2col" to TextBlockKind.COLUMNS_2, "3col" to TextBlockKind.COLUMNS_3
-    )
-    fun defaultTableRows(): List<List<String>> = listOf(
-        listOf("Column 1", "Column 2"),
-        listOf("", "")
     )
     fun isContinuousTextKind(kind: TextBlockKind): Boolean = when (kind) {
         TextBlockKind.TEXT,
@@ -329,6 +325,7 @@ object TextEditing {
     fun visible(blocks: List<TextBlock>): List<TextBlock> {
         var hiddenToggleDepth: Int? = null
         return blocks.filter { b ->
+            if (b.kind == TextBlockKind.TABLE) return@filter false
             if (hiddenToggleDepth != null) {
                 if (b.depth > hiddenToggleDepth!!) {
                     return@filter false

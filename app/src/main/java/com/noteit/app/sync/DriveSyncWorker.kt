@@ -16,8 +16,13 @@ class DriveSyncWorker(
         if (!prefs.autoSyncEnabled || prefs.googleAccountEmail.isNullOrBlank()) {
             return Result.success()
         }
-        val ok = app.container.driveSyncManager.syncNow()
-        return if (ok || app.container.driveSyncManager.uiState.value.needsSignIn) {
+        val syncManager = app.container.driveSyncManager
+        if (syncManager.isEditorActive) {
+            syncManager.markEditedInEditor()
+            return Result.success()
+        }
+        val ok = syncManager.syncNow()
+        return if (ok || syncManager.uiState.value.needsSignIn || syncManager.isEditorActive) {
             Result.success()
         } else {
             Result.retry()

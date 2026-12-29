@@ -8,6 +8,7 @@ import com.noteit.app.data.local.NotebookEvent
 import com.noteit.app.data.local.NotebookBase
 import com.noteit.app.sync.NotebookHistory
 import com.noteit.app.sync.NotebookState
+import com.noteit.app.sync.SyncHistoryArchivePayload
 import com.noteit.app.sync.SyncMetadataStore
 import com.noteit.app.sync.dirty
 import kotlinx.coroutines.Job
@@ -360,6 +361,40 @@ class NoteRepository(
     suspend fun notebookEvents() = notebookDao.events().toSet()
     suspend fun notebookBase(id: String) = notebookDao.base(id)
     suspend fun notebookIdsWithPages() = pageDao.notebookIdsWithPages().toSet()
+
+    internal suspend fun pruneArchivedNotebookEvents(archive: SyncHistoryArchivePayload) {
+        if (archive.purgedNotebookIds.isEmpty() && archive.resolvedNotebookRestores.isEmpty()) return
+        val localEvents = notebookDao.events()
+        if (localEvents.isEmpty()) return
+        val purgedIdsToPrune = localEvents
+            .asSequence()
+            .map { it.notebookId }
+            .filter { it != "notebook-welcome" && it in archive.purgedNotebookIds }
+            .distinct()
+            .toList()
+        val resolvedPairsToPrune = localEvents
+            .asSequence()
+            .filter { ev ->
+                ev.notebookId != "notebook-welcome" &&
+                    ev.notebookId !in archive.purgedNotebookIds &&
+                    (ev.operation == NotebookHistory.TRASH || ev.operation == NotebookHistory.RESTORE) &&
+                    ev.tag in archive.resolvedNotebookRestores[ev.notebookId].orEmpty()
+            }
+            .map { it.notebookId to it.tag }
+            .distinct()
+            .toList()
+        if (purgedIdsToPrune.isEmpty() && resolvedPairsToPrune.isEmpty()) return
+        db.withTransaction {
+            for (nbId in purgedIdsToPrune) {
+                if (notebookDao.getById(nbId) == null) {
+                    notebookDao.deleteEventsFor(nbId)
+                }
+            }
+            for ((nbId, tag) in resolvedPairsToPrune) {
+                notebookDao.deleteResolvedEventsForTag(nbId, tag)
+            }
+        }
+    }
 
     /** Persist the union before applying it. Never overwrite a restore issued during a network wait. */
     internal suspend fun applyHistory(events: Set<NotebookEvent>, canApply: () -> Boolean): Int {

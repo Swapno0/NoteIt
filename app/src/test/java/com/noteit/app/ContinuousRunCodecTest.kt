@@ -1,5 +1,6 @@
 package com.noteit.app
 
+import android.text.Spanned
 import com.noteit.app.documents.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -14,7 +15,7 @@ class ContinuousRunCodecTest {
             TextBlock(id = "q1", kind = TextBlockKind.QUOTE, text = "Quote"),
             TextBlock(id = "img", kind = TextBlockKind.IMAGE, attachment = "a.jpg"),
             TextBlock(id = "p2", kind = TextBlockKind.BULLET, text = "Item"),
-            TextBlock(id = "tbl", kind = TextBlockKind.TABLE, tableRows = TextEditing.defaultTableRows()),
+            TextBlock(id = "div", kind = TextBlockKind.DIVIDER),
             TextBlock(id = "p3", kind = TextBlockKind.CODE, text = "val x = 1")
         )
         val segments = ContinuousRunCodec.partition(blocks)
@@ -23,7 +24,7 @@ class ContinuousRunCodecTest {
         assertEquals(3, (segments[0] as EditorSegment.TextRun).blocks.size)
         assertEquals("img", (segments[1] as EditorSegment.CardBlock).block.id)
         assertEquals(1, (segments[2] as EditorSegment.TextRun).blocks.size)
-        assertEquals("tbl", (segments[3] as EditorSegment.CardBlock).block.id)
+        assertEquals("div", (segments[3] as EditorSegment.CardBlock).block.id)
         assertEquals(1, (segments[4] as EditorSegment.TextRun).blocks.size)
     }
 
@@ -193,7 +194,6 @@ class ContinuousRunCodecTest {
             emptyList(),
             listOf(TextBlock(id = "i", kind = TextBlockKind.IMAGE, attachment = "a.jpg")),
             listOf(TextBlock(id = "p", kind = TextBlockKind.PDF, attachment = "a.pdf")),
-            listOf(TextBlock(id = "t", kind = TextBlockKind.TABLE, tableRows = TextEditing.defaultTableRows())),
             listOf(TextBlock(id = "d", kind = TextBlockKind.DIVIDER))
         )
         for (blocks in nonEditableCases) {
@@ -386,5 +386,120 @@ class ContinuousRunCodecTest {
         assertEquals(1, afterSegments.size)
         val merged = afterSegments[0] as EditorSegment.TextRun
         assertEquals(listOf("a", "b"), merged.blocks.map { it.id })
+    }
+
+    @Test
+    fun paragraphSpanRangesIsolateAdjacentBlankAndEmptyBlocks() {
+        // Single empty block "" -> 0..0 INCLUSIVE_INCLUSIVE
+        assertEquals(
+            ParagraphSpanRange(0, 0, Spanned.SPAN_INCLUSIVE_INCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 0, blockCount = 1, blockRange = 0..0, textLength = 0)
+        )
+
+        // Blank line above empty list at end "\n" -> block 0 gets 0..1, block 1 gets null
+        assertEquals(
+            ParagraphSpanRange(0, 1, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 0, blockCount = 2, blockRange = 0..0, textLength = 1)
+        )
+        assertNull(
+            computeParagraphSpanRange(blockIndex = 1, blockCount = 2, blockRange = 1..1, textLength = 1)
+        )
+
+        // Blank line above empty list with blank line below "\n\n" -> 0..1, 1..2, null
+        assertEquals(
+            ParagraphSpanRange(0, 1, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 0, blockCount = 3, blockRange = 0..0, textLength = 2)
+        )
+        assertEquals(
+            ParagraphSpanRange(1, 2, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 1, blockCount = 3, blockRange = 1..1, textLength = 2)
+        )
+        assertNull(
+            computeParagraphSpanRange(blockIndex = 2, blockCount = 3, blockRange = 2..2, textLength = 2)
+        )
+
+        // Blank line above non-empty list "\nHi" -> 0..1, 1..3
+        assertEquals(
+            ParagraphSpanRange(0, 1, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 0, blockCount = 2, blockRange = 0..0, textLength = 3)
+        )
+        assertEquals(
+            ParagraphSpanRange(1, 3, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 1, blockCount = 2, blockRange = 1..3, textLength = 3)
+        )
+
+        // Non-empty list above blank line "Hi\n" -> 0..3, null
+        assertEquals(
+            ParagraphSpanRange(0, 3, Spanned.SPAN_INCLUSIVE_EXCLUSIVE),
+            computeParagraphSpanRange(blockIndex = 0, blockCount = 2, blockRange = 0..2, textLength = 3)
+        )
+        assertNull(
+            computeParagraphSpanRange(blockIndex = 1, blockCount = 2, blockRange = 3..3, textLength = 3)
+        )
+    }
+
+    @Test
+    fun lineStartShortcutsBelowBlankLineConvertOnlyTargetBlock() {
+        val shortcuts = listOf(
+            "- " to TextBlockKind.BULLET,
+            "* " to TextBlockKind.BULLET,
+            "+ " to TextBlockKind.BULLET,
+            "1. " to TextBlockKind.NUMBER,
+            "[] " to TextBlockKind.TODO,
+            "[ ] " to TextBlockKind.TODO,
+            "> " to TextBlockKind.QUOTE,
+            ">> " to TextBlockKind.TOGGLE,
+            "!> " to TextBlockKind.CALLOUT,
+            "# " to TextBlockKind.H1,
+            "## " to TextBlockKind.H2,
+            "### " to TextBlockKind.H3,
+            "```" to TextBlockKind.CODE
+        )
+        for ((trigger, expectedKind) in shortcuts) {
+            val prefix = trigger.dropLast(1)
+            // Case 1: blank line above, target line at end of document
+            val atEndBlocks = listOf(
+                TextBlock(id = "blank-above", kind = TextBlockKind.TEXT, text = ""),
+                TextBlock(id = "target", kind = TextBlockKind.TEXT, text = prefix)
+            )
+            val atEndOld = ContinuousRunCodec.join(atEndBlocks).text
+            val atEndNew = "\n$trigger"
+            val atEndRes = ContinuousRunCodec.applyTextChange(
+                oldBlocks = atEndBlocks,
+                oldText = atEndOld,
+                newText = atEndNew,
+                newCursor = atEndNew.length,
+                activeStyle = InlineStyle(),
+                isFirstBlockInDoc = false,
+                hasExistingProperties = false
+            )
+            assertEquals("trigger=$trigger (end) blank above", TextBlockKind.TEXT, atEndRes.blocks[0].kind)
+            assertEquals("trigger=$trigger (end) target kind", expectedKind, atEndRes.blocks[1].kind)
+            assertEquals("trigger=$trigger (end) target text", "", atEndRes.blocks[1].text)
+            assertEquals("trigger=$trigger (end) cursor", 1..1, atEndRes.newSelection)
+
+            // Case 2: blank line above and blank line below
+            val middleBlocks = listOf(
+                TextBlock(id = "blank-above", kind = TextBlockKind.TEXT, text = ""),
+                TextBlock(id = "target", kind = TextBlockKind.TEXT, text = prefix),
+                TextBlock(id = "blank-below", kind = TextBlockKind.TEXT, text = "")
+            )
+            val middleOld = ContinuousRunCodec.join(middleBlocks).text
+            val middleNew = "\n$trigger\n"
+            val middleRes = ContinuousRunCodec.applyTextChange(
+                oldBlocks = middleBlocks,
+                oldText = middleOld,
+                newText = middleNew,
+                newCursor = 1 + trigger.length,
+                activeStyle = InlineStyle(),
+                isFirstBlockInDoc = false,
+                hasExistingProperties = false
+            )
+            assertEquals("trigger=$trigger (middle) blank above", TextBlockKind.TEXT, middleRes.blocks[0].kind)
+            assertEquals("trigger=$trigger (middle) target kind", expectedKind, middleRes.blocks[1].kind)
+            assertEquals("trigger=$trigger (middle) target text", "", middleRes.blocks[1].text)
+            assertEquals("trigger=$trigger (middle) blank below", TextBlockKind.TEXT, middleRes.blocks[2].kind)
+            assertEquals("trigger=$trigger (middle) cursor", 1..1, middleRes.newSelection)
+        }
     }
 }

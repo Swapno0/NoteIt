@@ -89,6 +89,12 @@ interface NotebookDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun appendEvents(events: List<NotebookEvent>)
 
+    @Query("DELETE FROM notebook_events WHERE notebookId = :notebookId")
+    suspend fun deleteEventsFor(notebookId: String)
+
+    @Query("DELETE FROM notebook_events WHERE notebookId = :notebookId AND tag = :tag AND operation IN ('TRASH', 'RESTORE')")
+    suspend fun deleteResolvedEventsForTag(notebookId: String, tag: String)
+
     @Query("SELECT fingerprints FROM notebook_bases WHERE notebookId = :id")
     suspend fun base(id: String): String?
 

@@ -58,6 +58,7 @@ internal class NotebookSync(
     var recovered = 0
     var conflicts = 0
     private var states = emptyMap<String, NotebookState>()
+    private var archivedPurgedIds = emptySet<String>()
     private val sources = mutableMapOf<Pair<String?, String>, RemoteDriveItem>()
     private var remoteById = emptyMap<String, List<RemoteDriveItem>>()
     private val remotePageBlobs = mutableMapOf<String, MutableMap<String, RemoteDriveItem>>()
@@ -84,17 +85,42 @@ internal class NotebookSync(
         val contentHash: String
     )
 
-    suspend fun reconcileHistory(items: List<RemoteDriveItem>) {
+    suspend fun reconcileHistory(
+        items: List<RemoteDriveItem>,
+        archive: SyncHistoryArchivePayload = SyncHistoryArchivePayload.EMPTY
+    ) {
         checkpoint()
-        val events = NotebookHistory.reconcile(repository.notebookEvents(), items) { event ->
+        archivedPurgedIds = archive.purgedNotebookIds
+        val localEvents = repository.notebookEvents()
+        val events = NotebookHistory.reconcile(localEvents, items, archive) { event ->
             checkpoint()
             apiClient.uploadAppDataFile(
                 token, null, NotebookHistory.name(event), "application/json",
                 "{}".toByteArray(), mapOf("noteit_id" to event.notebookId, "noteit_kind" to NotebookHistory.KIND)
             )
         }
-        recovered = repository.applyHistory(events, canApply)
-        states = events.groupBy { it.notebookId }.mapValues { NotebookHistory.state(it.value) }
+        val localsBeforeApply = repository.getAllNotebooksIncludingDeleted().associateBy { it.id }
+        val eventsForApply = events.toMutableSet()
+        for (id in archive.purgedNotebookIds) {
+            if (id in localsBeforeApply || id == "notebook-welcome") {
+                eventsForApply.add(NotebookHistory.purge(id))
+            }
+        }
+        for (ev in localEvents) {
+            if (ev.operation == NotebookHistory.TRASH &&
+                ev.notebookId !in archive.purgedNotebookIds &&
+                ev.tag in archive.resolvedNotebookRestores[ev.notebookId].orEmpty()
+            ) {
+                eventsForApply.add(ev.copy(operation = NotebookHistory.RESTORE))
+            }
+        }
+        recovered = repository.applyHistory(eventsForApply, canApply)
+        val computedStates = eventsForApply.groupBy { it.notebookId }
+            .mapValuesTo(mutableMapOf()) { NotebookHistory.state(it.value) }
+        for (id in archive.purgedNotebookIds) {
+            computedStates[id] = NotebookState.PURGED
+        }
+        states = computedStates
         remoteById = DriveSyncPlanner.filterRemoteAppDataNotebooks(items).groupBy { item ->
             item.noteItId ?: item.name
                 .removeSuffix(DriveSyncPlanner.NOTEBOOK_MANIFEST_GZ_SUFFIX)
@@ -123,23 +149,29 @@ internal class NotebookSync(
         // after a legacy client re-uploads a stale copy or a previous cleanup failed.
         for ((id, state) in states) {
             if (state != NotebookState.PURGED) continue
-            checkpoint()
             val blobsToPurge = remoteById[id].orEmpty() +
                 pdfsById[id].orEmpty() +
                 remotePageBlobs[id]?.values.orEmpty() +
                 remoteImageBlobs[id]?.values.orEmpty()
+            val hasLocal = id in locals
+            if (blobsToPurge.isEmpty() && !hasLocal && id in archive.purgedNotebookIds) {
+                continue
+            }
+            checkpoint()
             blobsToPurge.forEach {
                 apiClient.deleteFilePermanently(token, it.id)
             }
             remotePageBlobs.remove(id)
             remoteImageBlobs.remove(id)
             restoreStaging.clearNotebook(id)
-            if (id in locals) repository.deletePermanently(id)
+            if (hasLocal) repository.deletePermanently(id)
             clearPendingUploads(id)
         }
     }
 
     val hasPurges get() = NotebookState.PURGED in states.values
+    val purgedNotebookIds: Set<String> get() = states.filterValues { it == NotebookState.PURGED }.keys
+    val loosePurgedNotebookIds: Set<String> get() = purgedNotebookIds - archivedPurgedIds
 
     suspend fun cleanVisibleBackups(items: List<RemoteDriveItem>) {
         items.filter {

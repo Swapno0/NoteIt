@@ -73,7 +73,8 @@ class TextDocumentTest {
         assertEquals(TextBlockKind.DIVIDER, TextEditing.markdown("---"))
         assertNull(TextEditing.markdown("A # "))
         assertNull(TextEditing.markdown("1. Text"))
-        assertTrue(TextEditing.commands.keys.containsAll(listOf("h1", "h2", "h3", "bullet", "number", "toggle", "quote", "code", "callout", "table", "divider", "image", "audio", "pdf", "toc")))
+        assertTrue(TextEditing.commands.keys.containsAll(listOf("h1", "h2", "h3", "bullet", "number", "toggle", "quote", "code", "callout", "divider", "image", "audio", "pdf", "toc")))
+        assertFalse("table" in TextEditing.commands.keys)
     }
     @Test fun inlineFormattingPreservesValidCursorOffsets() {
         val source = "A **bold** and *italic* word"

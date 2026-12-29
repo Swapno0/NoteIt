@@ -32,6 +32,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
@@ -42,6 +43,10 @@ fun DocumentReaderView(
     doc: TextDocument,
     vm: DocumentViewModel,
     onOpenPdfReader: (attachmentName: String, title: String) -> Unit,
+    backlinks: List<BacklinkEntry> = emptyList(),
+    outgoingLinks: List<OutgoingLinkEntry> = emptyList(),
+    onOpenLinkedDoc: (String) -> Unit = {},
+    onOpenLinkedDocInSplit: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
@@ -75,7 +80,12 @@ fun DocumentReaderView(
                         }
                         Text(
                             doc.title.ifBlank { "Untitled document" },
-                            style = MaterialTheme.typography.headlineLarge.copy(fontFamily = docTheme.editorFontFamily),
+                            style = MaterialTheme.typography.headlineLarge.copy(
+                                fontSize = 36.sp,
+                                lineHeight = 44.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = docTheme.editorFontFamily
+                            ),
                             color = docTheme.headingPrimaryColor
                         )
                         if (doc.properties.isNotEmpty()) {
@@ -122,7 +132,8 @@ fun DocumentReaderView(
                             spans = block.spans,
                             linkColor = docTheme.linkColor,
                             codeBg = docTheme.elevatedSurface,
-                            onLinkClick = { url -> runCatching { uriHandler.openUri(url) } }
+                            onLinkClick = { url -> runCatching { uriHandler.openUri(url) } },
+                            onWikilinkClick = onOpenLinkedDoc
                         )
                     }
                     val align = when (block.alignment) {
@@ -285,36 +296,7 @@ fun DocumentReaderView(
                                     }
                                 }
                             }
-                            TextBlockKind.TABLE -> {
-                                val rows = if (block.tableRows.isEmpty()) TextEditing.defaultTableRows() else block.tableRows
-                                Box(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                                    Column(Modifier.border(0.5.dp, docTheme.hairlineBorder)) {
-                                        rows.forEachIndexed { rIdx, row ->
-                                            Row(
-                                                Modifier.background(
-                                                    if (rIdx == 0) docTheme.elevatedSurface.copy(alpha = 0.7f)
-                                                    else Color.Transparent
-                                                )
-                                            ) {
-                                                row.forEach { cell ->
-                                                    Text(
-                                                        cell.ifBlank { " " },
-                                                        style = MaterialTheme.typography.bodySmall.copy(
-                                                            fontFamily = docTheme.editorFontFamily,
-                                                            fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal
-                                                        ),
-                                                        color = docTheme.bodyTextColor,
-                                                        modifier = Modifier
-                                                            .widthIn(min = 100.dp, max = 220.dp)
-                                                            .border(0.5.dp, docTheme.hairlineBorder)
-                                                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
+                            TextBlockKind.TABLE -> Unit
                             TextBlockKind.IMAGE -> {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.fillMaxWidth()) {
                                     if (block.attachment != null) {
@@ -404,6 +386,18 @@ fun DocumentReaderView(
                     }
                 }
 
+                if (backlinks.isNotEmpty() || outgoingLinks.isNotEmpty()) {
+                    item(key = "reader-links-footer") {
+                        DocumentLinksFooterCard(
+                            backlinks = backlinks,
+                            outgoingLinks = outgoingLinks,
+                            onOpenDoc = onOpenLinkedDoc,
+                            onOpenDocInSplit = onOpenLinkedDocInSplit,
+                            modifier = Modifier.padding(top = 16.dp)
+                        )
+                    }
+                }
+
                 item {
                     Spacer(Modifier.height(48.dp))
                 }
@@ -417,21 +411,25 @@ private fun buildReaderAnnotatedString(
     spans: List<InlineSpan>,
     linkColor: Color,
     codeBg: Color,
-    onLinkClick: (String) -> Unit
+    onLinkClick: (String) -> Unit,
+    onWikilinkClick: (String) -> Unit
 ): AnnotatedString = buildAnnotatedString {
     append(text)
     for (sp in spans) {
         val s = sp.start.coerceIn(0, text.length)
         val e = sp.end.coerceIn(s, text.length)
         if (s >= e) continue
+        val isWikilink = !sp.linkedDocId.isNullOrBlank()
         val decors = buildList {
-            if (sp.underline || !sp.linkUrl.isNullOrBlank()) add(TextDecoration.Underline)
+            if (sp.underline || !sp.linkUrl.isNullOrBlank() || isWikilink) add(TextDecoration.Underline)
             if (sp.strikethrough) add(TextDecoration.LineThrough)
         }
         val decoration = if (decors.isEmpty()) null else TextDecoration.combine(decors)
-        val fg = sp.color?.let { documentColors[it] } ?: if (!sp.linkUrl.isNullOrBlank()) linkColor else Color.Unspecified
+        val fg = sp.color?.let { documentColors[it] } ?: if (!sp.linkUrl.isNullOrBlank() || isWikilink) linkColor else Color.Unspecified
         val bg = sp.highlight?.let { documentColors[it]?.copy(alpha = 0.34f) }
-            ?: if (sp.code) codeBg.copy(alpha = 0.75f) else Color.Unspecified
+            ?: if (sp.code) codeBg.copy(alpha = 0.75f)
+            else if (isWikilink) linkColor.copy(alpha = 0.12f)
+            else Color.Unspecified
         addStyle(
             SpanStyle(
                 fontWeight = if (sp.bold) FontWeight.Bold else null,
@@ -444,7 +442,17 @@ private fun buildReaderAnnotatedString(
             s,
             e
         )
-        if (!sp.linkUrl.isNullOrBlank()) {
+        if (isWikilink) {
+            val targetId = sp.linkedDocId!!
+            addLink(
+                LinkAnnotation.Clickable(
+                    tag = "wikilink:$targetId",
+                    linkInteractionListener = { onWikilinkClick(targetId) }
+                ),
+                s,
+                e
+            )
+        } else if (!sp.linkUrl.isNullOrBlank()) {
             addLink(
                 LinkAnnotation.Url(
                     url = sp.linkUrl,

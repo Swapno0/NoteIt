@@ -260,7 +260,7 @@ class DocumentPdfExporter(
                 TextBlockKind.QUOTE -> renderQuoteBlock(block)
                 TextBlockKind.CALLOUT -> renderCalloutBlock(block)
                 TextBlockKind.CODE -> renderCodeBlock(block)
-                TextBlockKind.TABLE -> renderTableBlock(block)
+                TextBlockKind.TABLE -> Unit
                 TextBlockKind.PDF -> renderPdfCardBlock(block)
                 TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> renderColumnsBlock(block)
             }
@@ -564,36 +564,6 @@ class DocumentPdfExporter(
                 leadingTopMargin = 4f,
                 trailingBottomMargin = 7f
             )
-        }
-
-        private fun renderTableBlock(block: TextBlock) {
-            val rows = if (block.tableRows.isEmpty()) TextEditing.defaultTableRows() else block.tableRows
-            val colCount = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 2
-            val colW = (CONTENT_WIDTH / colCount).coerceAtLeast(48f)
-            cursorY += 4f
-            for ((rIdx, row) in rows.withIndex()) {
-                val cellLayouts = (0 until colCount).map { cIdx ->
-                    val cellText = row.getOrElse(cIdx) { "" }
-                    val paint = makeTextPaint(size = 9.5f, color = TEXT_PRIMARY, bold = rIdx == 0)
-                    buildStaticLayout(cellText, paint, (colW - 10f).toInt().coerceAtLeast(24), lineSpacingMult = 1.25f)
-                }
-                val rowH = (cellLayouts.maxOfOrNull { it.height.toFloat() } ?: 12f) + 10f
-                ensureSpace(rowH)
-                for (cIdx in 0 until colCount) {
-                    val left = MARGIN_X + cIdx * colW
-                    rectPaint.color = if (rIdx == 0) AUDIO_BG else WHITE
-                    canvas.drawRect(left, cursorY, left + colW, cursorY + rowH, rectPaint)
-                    strokePaint.color = CARD_BORDER
-                    strokePaint.strokeWidth = 0.6f
-                    canvas.drawRect(left, cursorY, left + colW, cursorY + rowH, strokePaint)
-                    canvas.save()
-                    canvas.translate(left + 5f, cursorY + 5f)
-                    cellLayouts[cIdx].draw(canvas)
-                    canvas.restore()
-                }
-                cursorY += rowH
-            }
-            cursorY += 6f
         }
 
         private fun renderPdfCardBlock(block: TextBlock) {

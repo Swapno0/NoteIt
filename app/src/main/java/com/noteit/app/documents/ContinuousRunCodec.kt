@@ -54,6 +54,13 @@ data class RunEditResult(
     val resetTypingStyle: Boolean = false
 )
 
+data class WikilinkTrigger(
+    val blockId: String,
+    val globalStart: Int,
+    val globalEnd: Int,
+    val query: String
+)
+
 enum class RunFormatOp {
     BOLD, ITALIC, UNDERLINE, STRIKETHROUGH, CODE,
     COLOR, HIGHLIGHT, LINK,
@@ -501,6 +508,85 @@ object ContinuousRunCodec {
             ?: return null
         val url = match.linkUrl ?: return null
         return (r.first + match.start)..(r.first + match.end) to url
+    }
+
+    fun wikilinkAtOffset(blocks: List<TextBlock>, offset: Int): Pair<IntRange, String>? {
+        if (blocks.isEmpty()) return null
+        val joined = join(blocks)
+        val idx = joined.blockIndexForOffset(offset)
+        val block = blocks[idx]
+        val r = joined.ranges[idx]
+        val local = (offset - r.first).coerceIn(0, block.text.length)
+        val probe = if (local > 0 && block.spans.none { !it.linkedDocId.isNullOrBlank() && local in it.start until it.end }) local - 1 else local
+        val match = block.spans.firstOrNull { !it.linkedDocId.isNullOrBlank() && probe in it.start until it.end }
+            ?: return null
+        val docId = match.linkedDocId ?: return null
+        return (r.first + match.start)..(r.first + match.end) to docId
+    }
+
+    fun detectWikilinkQuery(blocks: List<TextBlock>, cursor: Int): WikilinkTrigger? {
+        if (blocks.isEmpty()) return null
+        val joined = join(blocks)
+        val safeCursor = cursor.coerceIn(0, joined.text.length)
+        val idx = joined.blockIndexForOffset(safeCursor)
+        val block = blocks[idx]
+        if (block.kind == TextBlockKind.CODE) return null
+        val r = joined.ranges[idx]
+        val localCursor = (safeCursor - r.first).coerceIn(0, block.text.length)
+        if (localCursor < 2) return null
+        val prefix = block.text.substring(0, localCursor)
+        val openIdx = prefix.lastIndexOf("[[")
+        if (openIdx < 0) return null
+        val query = prefix.substring(openIdx + 2)
+        if (query.length > 60 || query.contains('\n') || query.contains(']') || query.contains('[')) return null
+        return WikilinkTrigger(
+            blockId = block.id,
+            globalStart = r.first + openIdx,
+            globalEnd = r.first + localCursor,
+            query = query
+        )
+    }
+
+    fun insertWikilink(
+        blocks: List<TextBlock>,
+        globalStart: Int,
+        globalEnd: Int,
+        targetDocId: String,
+        targetTitle: String
+    ): RunEditResult {
+        if (blocks.isEmpty()) return RunEditResult(blocks)
+        val joined = join(blocks)
+        val safeStart = globalStart.coerceIn(0, joined.text.length)
+        val safeEnd = globalEnd.coerceIn(safeStart, joined.text.length)
+        val idx = joined.blockIndexForOffset(safeStart)
+        if (idx != joined.blockIndexForOffset(safeEnd)) return RunEditResult(blocks)
+        val block = blocks[idx]
+        val r = joined.ranges[idx]
+        val ls = (safeStart - r.first).coerceIn(0, block.text.length)
+        val le = (safeEnd - r.first).coerceIn(ls, block.text.length)
+        val display = targetTitle.ifBlank { "Untitled document" }
+        val newText = block.text.substring(0, ls) + display + block.text.substring(le)
+        val shiftedSpans = ArrayList<InlineSpan>(block.spans.size + 1)
+        val delta = display.length - (le - ls)
+        for (sp in block.spans) {
+            when {
+                sp.end <= ls -> shiftedSpans.add(sp)
+                sp.start >= le -> shiftedSpans.add(sp.copy(start = sp.start + delta, end = sp.end + delta))
+                else -> {
+                    if (sp.start < ls) shiftedSpans.add(sp.copy(start = sp.start, end = ls))
+                    if (sp.end > le) shiftedSpans.add(sp.copy(start = ls + display.length, end = sp.end + delta))
+                }
+            }
+        }
+        shiftedSpans.add(InlineSpan(start = ls, end = ls + display.length, linkedDocId = targetDocId))
+        val normalized = RichText.normalize(shiftedSpans, newText.length)
+        val updated = blocks.toMutableList().apply { set(idx, block.copy(text = newText, spans = normalized)) }
+        val nextCursor = r.first + ls + display.length
+        return RunEditResult(
+            blocks = updated,
+            newSelection = nextCursor..nextCursor,
+            resetTypingStyle = true
+        )
     }
 
     fun applyFormatToRange(

@@ -89,6 +89,8 @@ class DriveSyncManager(
     @Volatile private var sessionGeneration = 0L
     private var passGeneration = 0L
 
+    val isEditorActive: Boolean get() = editorActive
+
     private fun canApply() = !editorActive && passGeneration == sessionGeneration
     private fun checkpoint() = check(canApply()) { "Sync paused while writing." }
 
@@ -119,6 +121,14 @@ class DriveSyncManager(
 
     @Volatile private var plannerActive = false
     @Volatile private var pendingSyncAfterEdit = false
+    private val historyArchiveStore by lazy { SyncHistoryArchiveStore(context.filesDir) }
+
+    private data class LoadedHistoryArchive(
+        val payload: SyncHistoryArchivePayload,
+        val primaryItem: RemoteDriveItem?,
+        val duplicateItems: List<RemoteDriveItem>,
+        val effectiveRevision: String?
+    )
 
     private val _uiState = MutableStateFlow(SyncUiState())
     val uiState: StateFlow<SyncUiState> = _uiState.asStateFlow()
@@ -235,6 +245,7 @@ class DriveSyncManager(
             debouncedSyncJob?.isActive == true ||
             activeSyncJob?.isActive == true ||
             syncMeta.isFoldersDirty() ||
+            syncMeta.isDocumentFoldersDirty() ||
             syncMeta.isCalendarDirty() ||
             syncMeta.isSyncedBlocksDirty() ||
             syncMeta.getPurgedDatabaseIds().isNotEmpty()
@@ -476,8 +487,9 @@ class DriveSyncManager(
         _uiState.value = _uiState.value.copy(progressMessage = "Scanning hidden cloud storage…")
         repository.awaitPendingSaves()
         val appDataItems = apiClient.listAppDataFiles(token)
+        val loadedArchive = loadHistoryArchive(token, appDataItems)
         val notebooks = NotebookSync(context, repository, apiClient, pdfPageCache, token, ::canApply)
-        notebooks.reconcileHistory(appDataItems)
+        notebooks.reconcileHistory(appDataItems, loadedArchive.payload)
 
         // Migrate older visible files once. Never export flattened PDFs during sync.
         if (!prefsRepo.current().legacyDriveMigrationDone) {
@@ -495,11 +507,23 @@ class DriveSyncManager(
             }
             if (visibleItems != null) {
                 notebooks.cleanVisibleBackups(visibleItems)
+                syncMeta.markVisibleBackupPurgeIdsCleaned(notebooks.loosePurgedNotebookIds)
+                loadedArchive.effectiveRevision?.let { syncMeta.setCleanedVisibleBackupArchiveRev(it) }
                 notebooks.importLegacy(visibleItems)
                 prefsRepo.setLegacyDriveMigrationDone(true)
             }
-        } else if (notebooks.hasPurges) {
-            notebooks.cleanVisibleBackups(apiClient.listPdfBackups(token))
+        } else {
+            val hasUncleanedLoosePurges =
+                (notebooks.loosePurgedNotebookIds - syncMeta.getCleanedVisibleBackupPurgeIds()).isNotEmpty()
+            val hasUncleanedArchivedPurges =
+                loadedArchive.payload.purgedNotebookIds.isNotEmpty() &&
+                    (loadedArchive.effectiveRevision == null ||
+                        syncMeta.getCleanedVisibleBackupArchiveRev() != loadedArchive.effectiveRevision)
+            if (hasUncleanedLoosePurges || hasUncleanedArchivedPurges) {
+                notebooks.cleanVisibleBackups(apiClient.listPdfBackups(token))
+                syncMeta.markVisibleBackupPurgeIdsCleaned(notebooks.loosePurgedNotebookIds)
+                loadedArchive.effectiveRevision?.let { syncMeta.setCleanedVisibleBackupArchiveRev(it) }
+            }
         }
 
         checkpoint()
@@ -513,11 +537,13 @@ class DriveSyncManager(
         syncAccountSyncedBlocks(token, appDataItems)
         syncAccountPenPresets(token, appDataItems)
         checkpoint()
-        syncUserDatabases(token, appDataItems)
+        syncUserDatabases(token, appDataItems, loadedArchive.payload.purgedDatabaseIds)
         syncCalendarEvents(token, appDataItems)
         checkpoint()
-        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore).sync(token, appDataItems, ::canApply)
+        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore, syncMeta)
+            .sync(token, appDataItems, ::canApply, loadedArchive.payload.purgedDocumentIds)
         checkpoint()
+        compactHistoryArchiveIfNeeded(token, appDataItems, loadedArchive)
         if (canApply()) {
             runCatching { repository.cleanupOrphanedPageFiles() }
         }
@@ -786,7 +812,137 @@ class DriveSyncManager(
         }
     }
 
-    private suspend fun syncUserDatabases(token: String, appDataItems: List<RemoteDriveItem>) {
+    private suspend fun downloadHistoryArchivePayload(
+        token: String,
+        item: RemoteDriveItem
+    ): SyncHistoryArchivePayload {
+        val syncTmpDir = java.io.File(context.cacheDir, "sync_tmp").apply { mkdirs() }
+        val tempFile = java.io.File(syncTmpDir, "archive-${java.util.UUID.randomUUID()}.tmp")
+        return try {
+            check(apiClient.downloadFileToFile(token, item.id, tempFile, canContinue = ::canApply)) {
+                "Sync history archive download interrupted."
+            }
+            SyncHistoryArchive.decodeGzip(tempFile.readBytes())
+        } finally {
+            runCatching { tempFile.delete() }
+        }
+    }
+
+    private suspend fun loadHistoryArchive(
+        token: String,
+        appDataItems: List<RemoteDriveItem>
+    ): LoadedHistoryArchive {
+        val remoteArchives = appDataItems.filter(SyncHistoryArchive::isArchiveItem)
+        if (remoteArchives.isEmpty()) {
+            if (syncMeta.getHistoryArchiveRevision() != null || historyArchiveStore.file.exists()) {
+                historyArchiveStore.delete()
+                syncMeta.setHistoryArchiveRevision(null)
+            }
+            return LoadedHistoryArchive(SyncHistoryArchivePayload.EMPTY, null, emptyList(), null)
+        }
+        if (remoteArchives.size == 1) {
+            val remote = remoteArchives.single()
+            if (syncMeta.getHistoryArchiveRevision() == remote.revision) {
+                historyArchiveStore.readOrNull()?.let { cached ->
+                    return LoadedHistoryArchive(cached, remote, emptyList(), remote.revision)
+                }
+            }
+            val decoded = downloadHistoryArchivePayload(token, remote)
+            historyArchiveStore.write(decoded)
+            syncMeta.setHistoryArchiveRevision(remote.revision)
+            return LoadedHistoryArchive(decoded, remote, emptyList(), remote.revision)
+        }
+        val sorted = remoteArchives.sortedWith(
+            compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id }
+        )
+        val winner = sorted.first()
+        val duplicates = sorted.drop(1)
+        var merged = SyncHistoryArchivePayload.EMPTY
+        for (item in sorted) {
+            checkpoint()
+            val decoded = downloadHistoryArchivePayload(token, item)
+            merged = SyncHistoryArchive.merge(merged, decoded)
+        }
+        return LoadedHistoryArchive(merged, winner, duplicates, effectiveRevision = null)
+    }
+
+    private suspend fun compactHistoryArchiveIfNeeded(
+        token: String,
+        appDataItems: List<RemoteDriveItem>,
+        loaded: LoadedHistoryArchive
+    ) {
+        val plan = SyncHistoryArchive.planCompaction(
+            currentArchive = loaded.payload,
+            appDataItems = appDataItems,
+            hasDuplicateRemoteArchives = loaded.duplicateItems.isNotEmpty()
+        )
+        var effectiveArchive = loaded.payload
+        try {
+            if (plan.shouldUploadArchive && plan.mergedArchive != null) {
+                checkpoint()
+                val syncTmpDir = java.io.File(context.cacheDir, "sync_tmp").apply { mkdirs() }
+                val tmpGz = java.io.File(syncTmpDir, "sync_history_archive.${System.nanoTime()}.gz")
+                val uploaded = try {
+                    val encoded = SyncHistoryArchive.encodeGzip(plan.mergedArchive)
+                    com.noteit.app.model.PageContentStorage.writeAtomically(tmpGz) { out ->
+                        out.write(encoded)
+                    }
+                    checkpoint()
+                    apiClient.uploadAppDataFileFromFile(
+                        token = token,
+                        existingFileId = loaded.primaryItem?.id,
+                        expectedRevision = loaded.primaryItem?.revision,
+                        canContinue = ::canApply,
+                        name = DriveSyncPlanner.SYNC_HISTORY_ARCHIVE_GZ_FILE,
+                        mimeType = MIME_GZIP,
+                        file = tmpGz,
+                        appProperties = mapOf(
+                            "noteit_id" to DriveSyncPlanner.SYNC_HISTORY_ARCHIVE_NOTEIT_ID,
+                            "noteit_kind" to DriveSyncPlanner.KIND_SYNC_HISTORY_ARCHIVE
+                        )
+                    )
+                } finally {
+                    runCatching { tmpGz.delete() }
+                }
+                historyArchiveStore.write(plan.mergedArchive)
+                syncMeta.setHistoryArchiveRevision(uploaded.revision)
+                val newlyArchivedPurges = plan.mergedArchive.purgedNotebookIds - loaded.payload.purgedNotebookIds
+                val cleanedLocalPurges = syncMeta.getCleanedVisibleBackupPurgeIds()
+                val priorArchiveCleaned = loaded.payload.purgedNotebookIds.isEmpty() ||
+                    (loaded.effectiveRevision != null &&
+                        syncMeta.getCleanedVisibleBackupArchiveRev() == loaded.effectiveRevision)
+                if (priorArchiveCleaned && (newlyArchivedPurges - cleanedLocalPurges).isEmpty()) {
+                    syncMeta.setCleanedVisibleBackupArchiveRev(uploaded.revision)
+                }
+                effectiveArchive = plan.mergedArchive
+                for (dup in loaded.duplicateItems) {
+                    checkpoint()
+                    apiClient.deleteFilePermanently(token, dup.id)
+                }
+            }
+            for (item in plan.looseItemsToDelete) {
+                if (!canApply()) break
+                apiClient.deleteFilePermanently(token, item.id)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            // Compaction is best-effort; never fail a completed sync pass or delete loose tombstones after upload failure.
+        } finally {
+            if (canApply() && !effectiveArchive.isEmpty) {
+                runCatching { repository.pruneArchivedNotebookEvents(effectiveArchive) }
+                runCatching { documentStore.prunePurgedIds(effectiveArchive.purgedDocumentIds) }
+                runCatching { syncMeta.removePurgedDatabaseIds(effectiveArchive.purgedDatabaseIds) }
+                runCatching { syncMeta.removeCleanedVisibleBackupPurgeIds(effectiveArchive.purgedNotebookIds) }
+            }
+        }
+    }
+
+    private suspend fun syncUserDatabases(
+        token: String,
+        appDataItems: List<RemoteDriveItem>,
+        archivedPurgedDatabaseIds: Set<String> = emptySet()
+    ) {
         val localDatabases = plannerRepository.getAllDatabasesIncludingDeleted()
         val localById = localDatabases.associateBy { it.id }
         val remoteDatabases = appDataItems.filter { item ->
@@ -795,9 +951,11 @@ class DriveSyncManager(
                     item.name.startsWith(DriveSyncPlanner.DATABASE_GZ_PREFIX)
                 )
         }
-        val remotePurged = appDataItems.mapNotNull { DriveSyncPlanner.parseDatabasePurgeId(it) }.toSet()
+        val remoteLoosePurged = appDataItems.mapNotNull { DriveSyncPlanner.parseDatabasePurgeId(it) }.toSet()
+        val remotePurged = remoteLoosePurged + archivedPurgedDatabaseIds
         val localDeletedIds = localDatabases.filter { it.isDeleted }.mapTo(mutableSetOf()) { it.id }
-        val localPurged = syncMeta.getPurgedDatabaseIds() + localDeletedIds
+        val existingMetaPurged = syncMeta.getPurgedDatabaseIds()
+        val localPurged = existingMetaPurged + localDeletedIds
 
         // 1. Publish missing database purge tombstones before removing remote/local data.
         for (id in localPurged - remotePurged) {
@@ -815,12 +973,37 @@ class DriveSyncManager(
             syncMeta.markDatabasePurged(id)
         }
 
+        val remoteDatabasesByDbId = HashMap<String, MutableList<RemoteDriveItem>>()
+        for (item in remoteDatabases) {
+            val inferredId = item.noteItId?.takeIf { it.isNotBlank() }
+                ?: item.name
+                    .removePrefix(DriveSyncPlanner.DATABASE_GZ_PREFIX)
+                    .removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
+            remoteDatabasesByDbId.getOrPut(inferredId) { mutableListOf() }.add(item)
+            if (item.name.startsWith(DriveSyncPlanner.DATABASE_GZ_PREFIX) &&
+                item.name.endsWith(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
+            ) {
+                val fileId = item.name
+                    .removePrefix(DriveSyncPlanner.DATABASE_GZ_PREFIX)
+                    .removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
+                if (fileId != inferredId) {
+                    remoteDatabasesByDbId.getOrPut(fileId) { mutableListOf() }.add(item)
+                }
+            }
+        }
+
         val allPurged = localPurged + remotePurged
-        for (id in allPurged) {
-            syncMeta.markDatabasePurged(id)
-            val expectedName = "${DriveSyncPlanner.DATABASE_GZ_PREFIX}$id${DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX}"
-            remoteDatabases
-                .filter { it.noteItId == id || it.name == expectedName }
+        val activeDbPurgeTargets = allPurged.filter { id ->
+            id in localById ||
+                id in remoteDatabasesByDbId ||
+                (id !in archivedPurgedDatabaseIds && id !in existingMetaPurged)
+        }
+        for (id in activeDbPurgeTargets) {
+            if (id !in archivedPurgedDatabaseIds && id !in existingMetaPurged) {
+                syncMeta.markDatabasePurged(id)
+            }
+            remoteDatabasesByDbId[id].orEmpty()
+                .distinctBy { it.id }
                 .forEach { apiClient.deleteFilePermanently(token, it.id) }
             if (id in localById) {
                 plannerRepository.hardDeleteDatabaseAndRows(id)

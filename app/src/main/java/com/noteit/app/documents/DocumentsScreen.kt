@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -58,7 +59,6 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
-import com.noteit.app.ui.components.dismissKeyboardOnOutsideTouch
 import com.noteit.app.ui.theme.LocalDocumentTheme
 import java.io.File
 
@@ -137,8 +137,8 @@ private fun spansVisualTransformation(
 /**
  * Theme-driven document editor body hosted inside DocumentsWorkspaceScreen.
  * Uses native Android EditText for continuous text runs (cross-paragraph selection, 60/120fps typing,
- * swipe-to-indent on any line, heading folding) and inline Compose cards for images, audio, PDFs,
- * tables, dividers, TOC, and columns.
+ * swipe-to-indent on any line, wikilinks) and inline Compose cards for images, audio, PDFs,
+ * dividers, TOC, and columns.
  */
 @Composable
 fun DocumentEditorBody(
@@ -153,6 +153,16 @@ fun DocumentEditorBody(
     onCloseFindBar: () -> Unit = {},
     propertiesRequest: Int = 0,
     onPropertiesRequestHandled: () -> Unit = {},
+    jumpToHeadingBlockId: String? = null,
+    onJumpToHeadingHandled: () -> Unit = {},
+    documentsById: Map<String, DocumentSummary> = emptyMap(),
+    backlinks: List<BacklinkEntry> = emptyList(),
+    outgoingLinks: List<OutgoingLinkEntry> = emptyList(),
+    onOpenLinkedDoc: (String) -> Unit = {},
+    onOpenLinkedDocInSplit: (String) -> Unit = {},
+    onCreateLinkedDoc: (title: String, onCreated: (String) -> Unit) -> Unit = { _, _ -> },
+    onOpenQuickSwitcher: () -> Unit = {},
+    onPaneFocused: () -> Unit = {},
     autoCorrectEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -171,6 +181,9 @@ fun DocumentEditorBody(
     var activeColumnSelection by remember { mutableStateOf(TextRange.Zero) }
     var activeColumnStyle by remember { mutableStateOf(InlineStyle()) }
     var slashState by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var wikilinkTriggerState by remember(doc?.id) { mutableStateOf<Pair<String, WikilinkTrigger>?>(null) }
+    var wikilinkInsertReq by remember(doc?.id) { mutableStateOf(WikilinkInsertRequest("", 0, 0, "", "", seq = 0)) }
+    var pendingDeleteBlock by remember(doc?.id) { mutableStateOf<TextBlock?>(null) }
 
     var runFormatReq by remember { mutableStateOf(ContinuousFormatRequest("", RunFormatOp.BOLD, seq = 0)) }
     var colFormatReq by remember { mutableStateOf(ColumnFormatCommand("", RunFormatOp.BOLD, seq = 0)) }
@@ -179,7 +192,7 @@ fun DocumentEditorBody(
     var linkDialogSnapshot by remember { mutableStateOf<Triple<String, IntRange, String>?>(null) }
     var showLinkDialog by remember { mutableStateOf(false) }
 
-    var propertiesExpanded by remember(doc?.id) { mutableStateOf(false) }
+    var propertiesExpanded by remember(doc?.id) { mutableStateOf(doc?.properties?.isNotEmpty() == true) }
     var openPdfReader by remember { mutableStateOf<Pair<File, String>?>(null) }
 
     var findQuery by remember(doc?.id) { mutableStateOf("") }
@@ -218,6 +231,12 @@ fun DocumentEditorBody(
         if (target != null && target != activeRunSelection?.focusedBlockId) {
             focusRequestBlockId = target
         }
+    }
+    LaunchedEffect(jumpToHeadingBlockId) {
+        val target = jumpToHeadingBlockId ?: return@LaunchedEffect
+        vm.focusId = target
+        focusRequestBlockId = target
+        onJumpToHeadingHandled()
     }
 
     val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -273,10 +292,18 @@ fun DocumentEditorBody(
         }
     }
 
+    fun requestRemoveBlock(block: TextBlock) {
+        if (!TextEditing.isContinuousTextKind(block.kind)) {
+            pendingDeleteBlock = block
+        } else {
+            vm.remove(block.id)
+        }
+    }
+
     fun openPropertiesCard() {
         propertiesExpanded = true
         if (doc != null && doc.properties.isEmpty()) {
-            vm.updateProperties(listOf(DocumentProperty(key = "tags", value = "", type = DocumentPropertyType.LIST)))
+            vm.addProperty(DocumentProperty(key = "tags", value = "", type = DocumentPropertyType.LIST))
         }
     }
 
@@ -286,23 +313,14 @@ fun DocumentEditorBody(
         if (existing != null) {
             val colCount = TextEditing.columnCount(kind)
             vm.update(id) {
-                when {
-                    colCount > 0 -> it.copy(
-                        kind = kind,
-                        text = "",
-                        spans = emptyList(),
-                        columns = List(colCount) { "" },
-                        columnSpans = List(colCount) { emptyList() },
-                        columnWeights = TextEditing.defaultColumnWeights(colCount)
-                    )
-                    kind == TextBlockKind.TABLE -> it.copy(
-                        kind = kind,
-                        text = "",
-                        spans = emptyList(),
-                        tableRows = it.tableRows.ifEmpty { TextEditing.defaultTableRows() }
-                    )
-                    else -> it.copy(kind = kind, text = "", spans = emptyList())
-                }
+                if (colCount > 0) it.copy(
+                    kind = kind,
+                    text = "",
+                    spans = emptyList(),
+                    columns = List(colCount) { "" },
+                    columnSpans = List(colCount) { emptyList() },
+                    columnWeights = TextEditing.defaultColumnWeights(colCount)
+                ) else it.copy(kind = kind, text = "", spans = emptyList())
             }
         }
         slashState = null
@@ -310,7 +328,7 @@ fun DocumentEditorBody(
             TextBlockKind.IMAGE -> { imageTarget = docId to id; imagePicker.launch("image/*") }
             TextBlockKind.PDF -> { pdfTarget = docId to id; pdfPicker.launch("application/pdf") }
             TextBlockKind.AUDIO -> { audioRecordTarget = docId to id; audioPermission.launch(Manifest.permission.RECORD_AUDIO) }
-            TextBlockKind.DIVIDER, TextBlockKind.TOC, TextBlockKind.TABLE, TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> {
+            TextBlockKind.DIVIDER, TextBlockKind.TOC, TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> {
                 if (kind == TextBlockKind.DIVIDER || kind == TextBlockKind.TOC) {
                     vm.ensureEditableAfter(id)
                 }
@@ -349,9 +367,13 @@ fun DocumentEditorBody(
 
     Column(
         modifier = modifier
-            .dismissKeyboardOnOutsideTouch()
             .background(pageBackground)
             .imePadding()
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onPaneFocused
+            )
     ) {
         if (vm.recordingId != null) {
             Row(
@@ -417,6 +439,10 @@ fun DocumentEditorBody(
                     val file = runCatching { vm.store.attachment(name) }.getOrNull()
                     if (file != null && file.exists()) openPdfReader = file to title
                 },
+                backlinks = backlinks,
+                outgoingLinks = outgoingLinks,
+                onOpenLinkedDoc = onOpenLinkedDoc,
+                onOpenLinkedDocInSplit = onOpenLinkedDocInSplit,
                 modifier = Modifier.weight(1f).fillMaxWidth()
             )
         } else key(doc.id) {
@@ -484,8 +510,14 @@ fun DocumentEditorBody(
                                         vm.change { it.copy(title = raw) }
                                     }
                                 },
-                                modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .onFocusChanged { if (it.isFocused) onPaneFocused() },
                                 textStyle = MaterialTheme.typography.headlineLarge.copy(
+                                    fontSize = 36.sp,
+                                    lineHeight = 44.sp,
+                                    fontWeight = FontWeight.Bold,
                                     fontFamily = docTheme.editorFontFamily,
                                     color = docTheme.headingPrimaryColor
                                 ),
@@ -497,7 +529,12 @@ fun DocumentEditorBody(
                                         if (doc.title.isEmpty()) {
                                             Text(
                                                 "Untitled document",
-                                                style = MaterialTheme.typography.headlineLarge.copy(fontFamily = docTheme.editorFontFamily),
+                                                style = MaterialTheme.typography.headlineLarge.copy(
+                                                    fontSize = 36.sp,
+                                                    lineHeight = 44.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    fontFamily = docTheme.editorFontFamily
+                                                ),
                                                 color = docTheme.mutedTextColor.copy(alpha = 0.55f)
                                             )
                                         }
@@ -518,7 +555,9 @@ fun DocumentEditorBody(
                                 properties = doc.properties,
                                 expanded = propertiesExpanded,
                                 onExpandedChange = { propertiesExpanded = it },
-                                onPropertiesChanged = { vm.updateProperties(it) }
+                                onAddProperty = vm::addProperty,
+                                onUpdateProperty = vm::updateProperty,
+                                onRemoveProperty = vm::removeProperty
                             )
                         }
                     }
@@ -574,10 +613,23 @@ fun DocumentEditorBody(
                                             RunKeyAction.Underline -> dispatchFormat(RunFormatOp.UNDERLINE, forceColumn = false)
                                             RunKeyAction.Link -> openLinkEditor()
                                             RunKeyAction.Find -> onToggleFindBar()
+                                            RunKeyAction.QuickSwitcher -> onOpenQuickSwitcher()
                                             is RunKeyAction.SetKind -> vm.update(keyAction.blockId) { it.copy(kind = keyAction.kind) }
                                         }
                                     },
-                                    onDeleteBlock = { blockId -> vm.remove(blockId) },
+                                    onDeleteBlock = { blockId ->
+                                        val target = doc.blocks.firstOrNull { it.id == blockId }
+                                        if (target != null) requestRemoveBlock(target)
+                                    },
+                                    wikilinkInsertRequest = wikilinkInsertReq,
+                                    onWikilinkQueryChanged = { rk, trigger ->
+                                        if (trigger != null) {
+                                            wikilinkTriggerState = rk to trigger
+                                        } else if (wikilinkTriggerState?.first == rk) {
+                                            wikilinkTriggerState = null
+                                        }
+                                    },
+                                    onFocused = onPaneFocused,
                                     autoCorrectEnabled = autoCorrectEnabled,
                                     modifier = Modifier.fillMaxWidth()
                                 )
@@ -594,6 +646,7 @@ fun DocumentEditorBody(
                                                 .fillMaxWidth()
                                                 .clip(BlockShape)
                                                 .clickable {
+                                                    onPaneFocused()
                                                     activeColumnKey = null
                                                     activeRunSelection = null
                                                     vm.focusId = block.id
@@ -608,11 +661,7 @@ fun DocumentEditorBody(
                                             if (isSelected) {
                                                 Spacer(Modifier.width(6.dp))
                                                 IconButton(
-                                                    onClick = {
-                                                        activeColumnKey = null
-                                                        activeRunSelection = null
-                                                        vm.remove(block.id)
-                                                    },
+                                                    onClick = { requestRemoveBlock(block) },
                                                     modifier = Modifier.size(28.dp)
                                                 ) {
                                                     Icon(
@@ -625,23 +674,18 @@ fun DocumentEditorBody(
                                             }
                                         }
                                     }
-                                    TextBlockKind.TABLE -> DocumentTableCard(
-                                        block = block,
-                                        isFocused = vm.focusId == block.id && activeColumnKey == null,
-                                        onFocused = { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
-                                        onRowsChanged = { rows -> vm.updateTableRows(block.id, rows) },
-                                        onDelete = { vm.remove(block.id) }
-                                    )
+                                    TextBlockKind.TABLE -> Unit
                                     TextBlockKind.PDF -> DocumentPdfCard(
                                         block = block,
                                         store = vm.store,
-                                        onFocused = { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
+                                        onFocused = { onPaneFocused(); activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
                                         onPickPdf = { pdfTarget = doc.id to block.id; pdfPicker.launch("application/pdf") },
                                         onCaptionChange = { caption -> vm.update(block.id) { it.copy(text = caption) } },
                                         onOpenReader = { name, title ->
                                             val file = runCatching { vm.store.attachment(name) }.getOrNull()
                                             if (file != null && file.exists()) openPdfReader = file to title
-                                        }
+                                        },
+                                        onDelete = { requestRemoveBlock(block) }
                                     )
                                     TextBlockKind.IMAGE -> {
                                         Column(
@@ -654,6 +698,28 @@ fun DocumentEditorBody(
                                                 .border(1.dp, docTheme.hairlineBorder, CardShape)
                                                 .padding(8.dp)
                                         ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.fillMaxWidth().padding(bottom = 4.dp)
+                                            ) {
+                                                Text(
+                                                    "Image",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily),
+                                                    color = docTheme.mutedTextColor,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                IconButton(
+                                                    onClick = { requestRemoveBlock(block) },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.DeleteOutline,
+                                                        contentDescription = "Remove image",
+                                                        tint = docTheme.dangerColor,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
                                             if (block.attachment != null) {
                                                 AsyncImage(
                                                     model = ImageRequest.Builder(LocalContext.current)
@@ -668,7 +734,7 @@ fun DocumentEditorBody(
                                                         .fillMaxWidth()
                                                         .heightIn(max = 320.dp)
                                                         .clip(ImageShape)
-                                                        .clickable { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id }
+                                                        .clickable { onPaneFocused(); activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id }
                                                 )
                                             } else {
                                                 FilledTonalButton(
@@ -686,7 +752,7 @@ fun DocumentEditorBody(
                                                 text = block.text,
                                                 centerText = true,
                                                 autoCorrectEnabled = autoCorrectEnabled,
-                                                onFocused = { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
+                                                onFocused = { onPaneFocused(); activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
                                                 onChange = { next -> vm.update(block.id) { it.copy(text = next) } }
                                             )
                                         }
@@ -703,9 +769,11 @@ fun DocumentEditorBody(
                                         ) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                modifier = Modifier.fillMaxWidth()
                                             ) {
                                                 TextButton(onClick = {
+                                                    onPaneFocused()
                                                     activeColumnKey = null
                                                     activeRunSelection = null
                                                     vm.focusId = block.id
@@ -725,6 +793,7 @@ fun DocumentEditorBody(
                                                 }
                                                 if (block.attachment == null && vm.recordingId != block.id) {
                                                     TextButton(onClick = {
+                                                        onPaneFocused()
                                                         activeColumnKey = null
                                                         activeRunSelection = null
                                                         vm.focusId = block.id
@@ -741,12 +810,24 @@ fun DocumentEditorBody(
                                                         color = docTheme.mutedTextColor
                                                     )
                                                 }
+                                                Spacer(Modifier.weight(1f))
+                                                IconButton(
+                                                    onClick = { requestRemoveBlock(block) },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.DeleteOutline,
+                                                        contentDescription = "Remove audio",
+                                                        tint = docTheme.dangerColor,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
                                             }
                                             CaptionField(
                                                 text = block.text,
                                                 centerText = false,
                                                 autoCorrectEnabled = autoCorrectEnabled,
-                                                onFocused = { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
+                                                onFocused = { onPaneFocused(); activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id },
                                                 onChange = { next -> vm.update(block.id) { it.copy(text = next) } }
                                             )
                                         }
@@ -761,15 +842,32 @@ fun DocumentEditorBody(
                                                 .border(1.dp, docTheme.hairlineBorder, CardShape)
                                                 .padding(10.dp)
                                         ) {
-                                            Text(
-                                                "Table of contents",
-                                                style = MaterialTheme.typography.labelLarge.copy(fontFamily = docTheme.chromeFontFamily),
-                                                color = docTheme.bodyTextColor,
-                                                fontWeight = FontWeight.SemiBold,
-                                                modifier = Modifier
-                                                    .padding(4.dp)
-                                                    .clickable { activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id }
-                                            )
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                modifier = Modifier.fillMaxWidth()
+                                            ) {
+                                                Text(
+                                                    "Table of contents",
+                                                    style = MaterialTheme.typography.labelLarge.copy(fontFamily = docTheme.chromeFontFamily),
+                                                    color = docTheme.bodyTextColor,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .padding(4.dp)
+                                                        .clickable { onPaneFocused(); activeColumnKey = null; activeRunSelection = null; vm.focusId = block.id }
+                                                )
+                                                IconButton(
+                                                    onClick = { requestRemoveBlock(block) },
+                                                    modifier = Modifier.size(28.dp)
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.DeleteOutline,
+                                                        contentDescription = "Remove table of contents",
+                                                        tint = docTheme.dangerColor,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                }
+                                            }
                                             if (headings.isEmpty()) {
                                                 Text(
                                                     "Headings will appear here.",
@@ -810,13 +908,15 @@ fun DocumentEditorBody(
                                             formatCommand = colFormatReq,
                                             autoCorrectEnabled = autoCorrectEnabled,
                                             onColumnFocused = { cellKey ->
+                                                onPaneFocused()
                                                 activeColumnKey = cellKey
                                                 vm.focusId = block.id
                                             },
                                             onSelectionAndStyle = { sel, style ->
                                                 activeColumnSelection = sel
                                                 activeColumnStyle = style
-                                            }
+                                            },
+                                            onDelete = { requestRemoveBlock(block) }
                                         )
                                     }
                                     else -> Unit
@@ -842,6 +942,15 @@ fun DocumentEditorBody(
                                     )
                                 }
                             }
+                            if (backlinks.isNotEmpty() || outgoingLinks.isNotEmpty()) {
+                                DocumentLinksFooterCard(
+                                    backlinks = backlinks,
+                                    outgoingLinks = outgoingLinks,
+                                    onOpenDoc = onOpenLinkedDoc,
+                                    onOpenDocInSplit = onOpenLinkedDocInSplit,
+                                    modifier = Modifier.padding(top = 12.dp)
+                                )
+                            }
                             val bottomTapInteraction = remember { MutableInteractionSource() }
                             Box(
                                 modifier = Modifier
@@ -851,6 +960,7 @@ fun DocumentEditorBody(
                                         interactionSource = bottomTapInteraction,
                                         indication = null
                                     ) {
+                                        onPaneFocused()
                                         activeColumnKey = null
                                         vm.continueWriting()
                                         focusRequestBlockId = vm.focusId
@@ -888,6 +998,134 @@ fun DocumentEditorBody(
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                 )
                             }
+                        }
+                    }
+                }
+            }
+
+            // Wikilink autocomplete bar (appears above toolbar when typing [[query).
+            wikilinkTriggerState?.let { (rk, trigger) ->
+                val q = trigger.query.trim().lowercase()
+                val matches = documentsById.values
+                    .filter { !it.deleted && it.id != doc.id && (q.isEmpty() || it.title.lowercase().contains(q)) }
+                    .sortedByDescending { it.updatedAt }
+                    .take(8)
+                val exactMatch = q.isNotEmpty() && documentsById.values.any { !it.deleted && it.title.equals(trigger.query.trim(), ignoreCase = true) }
+                HorizontalDivider(color = docTheme.hairlineBorder)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(docTheme.elevatedSurface)
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "[[",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.editorFontFamily, fontWeight = FontWeight.Bold),
+                        color = docTheme.mutedTextColor
+                    )
+                    if (trigger.query.trim().isNotEmpty() && !exactMatch) {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = docTheme.activePillBackground,
+                            modifier = Modifier.clickable {
+                                val newTitle = trigger.query.trim()
+                                wikilinkTriggerState = null
+                                onCreateLinkedDoc(newTitle) { createdId ->
+                                    wikilinkInsertReq = WikilinkInsertRequest(
+                                        runKey = rk,
+                                        globalStart = trigger.globalStart,
+                                        globalEnd = trigger.globalEnd,
+                                        targetDocId = createdId,
+                                        targetTitle = newTitle,
+                                        seq = wikilinkInsertReq.seq + 1
+                                    )
+                                }
+                            }
+                        ) {
+                            Text(
+                                "+ Create \"${trigger.query.trim()}\"",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily),
+                                color = docTheme.activePillContent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    matches.forEach { target ->
+                        val title = target.title.ifBlank { "Untitled document" }
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = docTheme.editorCanvas,
+                            border = BorderStroke(1.dp, docTheme.hairlineBorder),
+                            modifier = Modifier.clickable {
+                                wikilinkTriggerState = null
+                                wikilinkInsertReq = WikilinkInsertRequest(
+                                    runKey = rk,
+                                    globalStart = trigger.globalStart,
+                                    globalEnd = trigger.globalEnd,
+                                    targetDocId = target.id,
+                                    targetTitle = title,
+                                    seq = wikilinkInsertReq.seq + 1
+                                )
+                            }
+                        ) {
+                            Text(
+                                title,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.editorFontFamily),
+                                color = docTheme.linkColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    if (matches.isEmpty() && trigger.query.trim().isEmpty()) {
+                        Text(
+                            "Type a document title…",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily),
+                            color = docTheme.mutedTextColor
+                        )
+                    }
+                }
+            }
+
+            // Contextual wikilink bar when cursor rests on an internal [[wikilink]].
+            activeRunSelection?.wikilinkAtCursor?.let { (_, linkedId) ->
+                if (activeColumnKey == null) {
+                    val target = documentsById[linkedId]?.takeIf { !it.deleted }
+                    HorizontalDivider(color = docTheme.hairlineBorder)
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(docTheme.elevatedSurface.copy(alpha = 0.85f))
+                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Link, null, tint = docTheme.linkColor, modifier = Modifier.size(14.dp))
+                        Text(
+                            target?.title?.ifBlank { "Untitled document" } ?: "Missing / trashed document",
+                            style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.editorFontFamily),
+                            color = if (target != null) docTheme.linkColor else docTheme.mutedTextColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f).clickable(enabled = target != null) { onOpenLinkedDoc(linkedId) }
+                        )
+                        if (target != null) {
+                            Text(
+                                "Open",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily, fontWeight = FontWeight.SemiBold),
+                                color = docTheme.linkColor,
+                                modifier = Modifier.clickable { onOpenLinkedDoc(linkedId) }
+                            )
+                            Text(
+                                "Split",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily, fontWeight = FontWeight.SemiBold),
+                                color = docTheme.mutedTextColor,
+                                modifier = Modifier.clickable { onOpenLinkedDocInSplit(linkedId) }
+                            )
                         }
                     }
                 }
@@ -1077,9 +1315,6 @@ fun DocumentEditorBody(
                 IconButton(onClick = { insert(TextBlockKind.CALLOUT) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Info, "Callout", tint = docTheme.mutedTextColor, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = { insert(TextBlockKind.TABLE) }, modifier = Modifier.size(34.dp)) {
-                    Icon(Icons.Default.TableChart, "Table", tint = docTheme.mutedTextColor, modifier = Modifier.size(18.dp))
-                }
                 IconButton(onClick = { insert(TextBlockKind.IMAGE) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.Image, "Image", tint = docTheme.mutedTextColor, modifier = Modifier.size(18.dp))
                 }
@@ -1092,12 +1327,9 @@ fun DocumentEditorBody(
                 VerticalDivider(modifier = Modifier.height(18.dp).padding(horizontal = 3.dp), color = docTheme.hairlineBorder)
                 IconButton(
                     onClick = {
-                        val targetId = focusedBlockId
-                        activeColumnKey = null
-                        if (activeRunSelection?.focusedBlockId != targetId) {
-                            activeRunSelection = null
-                        }
-                        targetId?.let(vm::remove)
+                        val targetId = focusedBlockId ?: return@IconButton
+                        val targetBlock = doc.blocks.firstOrNull { it.id == targetId } ?: return@IconButton
+                        requestRemoveBlock(targetBlock)
                     },
                     modifier = Modifier.size(34.dp)
                 ) {
@@ -1242,6 +1474,52 @@ fun DocumentEditorBody(
         )
     }
 
+    pendingDeleteBlock?.let { target ->
+        val label = when (target.kind) {
+            TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> "these columns"
+            TextBlockKind.IMAGE -> "this image"
+            TextBlockKind.AUDIO -> "this audio block"
+            TextBlockKind.PDF -> "this PDF card"
+            TextBlockKind.TOC -> "this table of contents"
+            TextBlockKind.DIVIDER -> "this divider"
+            else -> "this block"
+        }
+        AlertDialog(
+            onDismissRequest = { pendingDeleteBlock = null },
+            containerColor = docTheme.editorCanvas,
+            title = {
+                Text(
+                    "Remove $label?",
+                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = docTheme.chromeFontFamily)
+                )
+            },
+            text = {
+                Text(
+                    "You can restore it right away with Undo.",
+                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = docTheme.chromeFontFamily),
+                    color = docTheme.mutedTextColor
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    pendingDeleteBlock = null
+                    activeColumnKey = null
+                    if (activeRunSelection?.focusedBlockId != target.id) {
+                        activeRunSelection = null
+                    }
+                    vm.remove(target.id)
+                }) {
+                    Text("Remove", color = docTheme.dangerColor)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDeleteBlock = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+
     if (showHelp) {
         DocumentWritingGuideDialog(onDismiss = { showHelp = false })
     }
@@ -1329,13 +1607,162 @@ private fun ToolbarToggleButton(
 }
 
 @Composable
+internal fun DocumentLinksFooterCard(
+    backlinks: List<BacklinkEntry>,
+    outgoingLinks: List<OutgoingLinkEntry>,
+    onOpenDoc: (String) -> Unit,
+    onOpenDocInSplit: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val docTheme = LocalDocumentTheme.current
+    var expanded by remember { mutableStateOf(false) }
+    val totalCount = backlinks.size + outgoingLinks.size
+
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = docTheme.elevatedSurface.copy(alpha = 0.5f),
+        border = BorderStroke(1.dp, docTheme.hairlineBorder),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 2.dp)
+            ) {
+                Icon(
+                    if (expanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                    contentDescription = "Toggle links",
+                    tint = docTheme.mutedTextColor,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Linked mentions & outgoing links",
+                    style = MaterialTheme.typography.labelMedium.copy(
+                        fontFamily = docTheme.chromeFontFamily,
+                        fontWeight = FontWeight.SemiBold
+                    ),
+                    color = docTheme.mutedTextColor,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "$totalCount",
+                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.editorFontFamily),
+                    color = docTheme.mutedTextColor
+                )
+            }
+            if (expanded) {
+                if (backlinks.isNotEmpty()) {
+                    Text(
+                        "Backlinks (${backlinks.size})",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = docTheme.chromeFontFamily,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = docTheme.headingTertiaryColor,
+                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                    )
+                    backlinks.forEach { entry ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onOpenDoc(entry.sourceDocId) }
+                                .padding(horizontal = 6.dp, vertical = 5.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    entry.sourceTitle,
+                                    style = MaterialTheme.typography.labelMedium.copy(fontFamily = docTheme.editorFontFamily),
+                                    color = docTheme.linkColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (entry.snippet.isNotBlank()) {
+                                    Text(
+                                        entry.snippet,
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily, fontSize = 10.sp),
+                                        color = docTheme.mutedTextColor,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            IconButton(
+                                onClick = { onOpenDocInSplit(entry.sourceDocId) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    Icons.Outlined.VerticalSplit,
+                                    contentDescription = "Open in Split Pane",
+                                    tint = docTheme.mutedTextColor,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+                if (outgoingLinks.isNotEmpty()) {
+                    Text(
+                        "Outgoing links (${outgoingLinks.size})",
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontFamily = docTheme.chromeFontFamily,
+                            fontWeight = FontWeight.SemiBold
+                        ),
+                        color = docTheme.headingTertiaryColor,
+                        modifier = Modifier.padding(top = 8.dp, bottom = 2.dp)
+                    )
+                    outgoingLinks.forEach { entry ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(enabled = entry.exists) { onOpenDoc(entry.targetDocId) }
+                                .padding(horizontal = 6.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                entry.displayLabel + if (!entry.exists) " (missing)" else "",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFamily = docTheme.editorFontFamily),
+                                color = if (entry.exists) docTheme.linkColor else docTheme.mutedTextColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (entry.exists) {
+                                IconButton(
+                                    onClick = { onOpenDocInSplit(entry.targetDocId) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Outlined.VerticalSplit,
+                                        contentDescription = "Open in Split Pane",
+                                        tint = docTheme.mutedTextColor,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ColumnsBlockRow(
     block: TextBlock,
     vm: DocumentViewModel,
     formatCommand: ColumnFormatCommand,
     autoCorrectEnabled: Boolean = true,
     onColumnFocused: (String) -> Unit,
-    onSelectionAndStyle: (TextRange, InlineStyle) -> Unit
+    onSelectionAndStyle: (TextRange, InlineStyle) -> Unit,
+    onDelete: () -> Unit
 ) {
     val docTheme = LocalDocumentTheme.current
     val count = TextEditing.columnCount(block.kind)
@@ -1346,7 +1773,30 @@ private fun ColumnsBlockRow(
     }
     val density = LocalDensity.current
     val dividerWidth = 14.dp
-    BoxWithConstraints(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth().padding(bottom = 2.dp)
+        ) {
+            Text(
+                "$count Columns",
+                style = MaterialTheme.typography.labelSmall.copy(fontFamily = docTheme.chromeFontFamily),
+                color = docTheme.mutedTextColor,
+                modifier = Modifier.weight(1f)
+            )
+            IconButton(
+                onClick = onDelete,
+                modifier = Modifier.size(26.dp)
+            ) {
+                Icon(
+                    Icons.Default.DeleteOutline,
+                    contentDescription = "Remove columns",
+                    tint = docTheme.dangerColor,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+        }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
         val totalDividerPx = with(density) { (dividerWidth * (count - 1)).toPx() }
         val availableWidthPx = (constraints.maxWidth.toFloat() - totalDividerPx).coerceAtLeast(1f)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
@@ -1418,6 +1868,7 @@ private fun ColumnsBlockRow(
                 }
             }
         }
+    }
     }
 }
 

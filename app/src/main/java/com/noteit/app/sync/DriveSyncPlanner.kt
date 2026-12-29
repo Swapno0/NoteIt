@@ -125,6 +125,7 @@ object DriveSyncPlanner {
     const val KIND_NOTEBOOK_MANIFEST = "notebook_manifest"
     const val KIND_NOTEBOOK_PAGE = "notebook_page"
     const val KIND_NOTEBOOK_IMAGE = "notebook_image"
+    const val KIND_SYNC_HISTORY_ARCHIVE = "sync_history_archive"
     const val PEN_PRESETS_FILE = "pen_presets.noteit.json"
     const val SYNCED_BLOCKS_FILE = "synced_blocks.noteit.json"
     const val NOTEBOOK_GZ_SUFFIX = ".noteit.gz"
@@ -136,6 +137,8 @@ object DriveSyncPlanner {
     const val PEN_PRESETS_GZ_FILE = "pen_presets.noteit.gz"
     const val SYNCED_BLOCKS_GZ_FILE = "synced_blocks.noteit.gz"
     const val CALENDAR_EVENTS_GZ_FILE = "calendar_events.noteit.gz"
+    const val SYNC_HISTORY_ARCHIVE_GZ_FILE = "sync_history_archive.noteit.gz"
+    const val SYNC_HISTORY_ARCHIVE_NOTEIT_ID = "account-sync-history-archive"
 
     fun databasePurgeFileName(databaseId: String): String =
         "$DATABASE_PURGE_PREFIX$databaseId$DATABASE_PURGE_SUFFIX"
@@ -163,7 +166,8 @@ object DriveSyncPlanner {
         KIND_DATABASE_PURGE,
         KIND_CALENDAR_EVENTS,
         KIND_NOTEBOOK_PAGE,
-        KIND_NOTEBOOK_IMAGE
+        KIND_NOTEBOOK_IMAGE,
+        KIND_SYNC_HISTORY_ARCHIVE
     )
     private val SPECIAL_FILES = setOf(
         PEN_PRESETS_FILE,
@@ -171,7 +175,8 @@ object DriveSyncPlanner {
         FOLDERS_INDEX_GZ_FILE,
         PEN_PRESETS_GZ_FILE,
         SYNCED_BLOCKS_GZ_FILE,
-        CALENDAR_EVENTS_GZ_FILE
+        CALENDAR_EVENTS_GZ_FILE,
+        SYNC_HISTORY_ARCHIVE_GZ_FILE
     )
 
     /**

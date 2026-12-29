@@ -7,7 +7,7 @@ import org.junit.Test
 class DocumentFindReplaceAndPropertiesTest {
 
     @Test
-    fun findAndReplaceWorksAcrossTextColumnsAndTablesAndPreservesSpans() {
+    fun findAndReplaceWorksAcrossTextAndColumnsAndPreservesSpans() {
         val blocks = listOf(
             TextBlock(
                 id = "b1",
@@ -25,15 +25,15 @@ class DocumentFindReplaceAndPropertiesTest {
                 tableRows = listOf(listOf("Header", "alpha"), listOf("a", "b"))
             )
         )
+        // Legacy TABLE blocks are ignored by find/replace.
         val matches = DocumentFindReplace.findMatches(blocks, "alpha", ignoreCase = true)
-        assertEquals(4, matches.size)
+        assertEquals(3, matches.size)
 
         val (replaced, count) = DocumentFindReplace.replaceAll(blocks, "alpha", "beta", ignoreCase = true)
-        assertEquals(4, count)
+        assertEquals(3, count)
         assertEquals("Hello beta and beta!", replaced[0].text)
         assertEquals(listOf(InlineSpan(6, 10, bold = true)), replaced[0].spans)
         assertEquals("beta col", replaced[1].columns[0])
-        assertEquals("beta", replaced[2].tableRows[0][1])
     }
 
     @Test
@@ -48,7 +48,7 @@ class DocumentFindReplaceAndPropertiesTest {
                 title = "Note Title",
                 blocks = listOf(
                     TextBlock(text = "One two three"),
-                    TextBlock(kind = TextBlockKind.TABLE, tableRows = listOf(listOf("Four", "Five")))
+                    TextBlock(kind = TextBlockKind.COLUMNS_2, columns = listOf("Four", "Five"))
                 )
             ),
             props
@@ -61,7 +61,7 @@ class DocumentFindReplaceAndPropertiesTest {
     }
 
     @Test
-    fun markdownRoundTripPreservesFrontmatterQuoteCodeCalloutTableAndInlineSpans() {
+    fun markdownRoundTripPreservesFrontmatterQuoteCodeCalloutWikilinksAndInlineSpans() {
         val original = TextDocument(
             title = "Spec",
             properties = listOf(
@@ -73,15 +73,15 @@ class DocumentFindReplaceAndPropertiesTest {
                 TextBlock(kind = TextBlockKind.QUOTE, text = "Quoted wisdom"),
                 TextBlock(kind = TextBlockKind.CALLOUT, text = "Important tip", language = "tip"),
                 TextBlock(kind = TextBlockKind.CODE, text = "fun main() = Unit", language = "kotlin"),
-                TextBlock(kind = TextBlockKind.TABLE, tableRows = listOf(listOf("A", "B"), listOf("1", "2"))),
                 TextBlock(
                     kind = TextBlockKind.TEXT,
-                    text = "strike code highlight link",
+                    text = "strike code highlight link target",
                     spans = listOf(
                         InlineSpan(0, 6, strikethrough = true),
                         InlineSpan(7, 11, code = true),
                         InlineSpan(12, 21, highlight = "yellow"),
-                        InlineSpan(22, 26, linkUrl = "https://example.com")
+                        InlineSpan(22, 26, linkUrl = "https://example.com"),
+                        InlineSpan(27, 33, linkedDocId = "doc-target-1")
                     )
                 )
             )
@@ -93,24 +93,27 @@ class DocumentFindReplaceAndPropertiesTest {
         assertTrue(md.contains("> Quoted wisdom"))
         assertTrue(md.contains("> [!TIP]"))
         assertTrue(md.contains("```kotlin"))
-        assertTrue(md.contains("| A | B |"))
         assertTrue(md.contains("~~strike~~"))
         assertTrue(md.contains("`code`"))
         assertTrue(md.contains("==highlight=="))
         assertTrue(md.contains("[link](https://example.com)"))
+        assertTrue(md.contains("[[target]]"))
 
-        val reimported = DocumentMarkdownImporter.parseMarkdown(md)
+        val reimported = DocumentMarkdownImporter.parseMarkdown(
+            md,
+            titleToDocId = mapOf("target" to "doc-target-1")
+        )
         assertEquals("Spec", reimported.title)
         assertEquals(listOf("work", "notes"), reimported.tags)
         assertTrue(reimported.properties.any { it.key == "done" && it.value == "true" && it.type == DocumentPropertyType.CHECKBOX })
         assertTrue(reimported.blocks.any { it.kind == TextBlockKind.QUOTE && it.text == "Quoted wisdom" })
         assertTrue(reimported.blocks.any { it.kind == TextBlockKind.CALLOUT && it.text == "Important tip" && it.language == "tip" })
         assertTrue(reimported.blocks.any { it.kind == TextBlockKind.CODE && it.text == "fun main() = Unit" && it.language == "kotlin" })
-        assertTrue(reimported.blocks.any { it.kind == TextBlockKind.TABLE && it.tableRows == listOf(listOf("A", "B"), listOf("1", "2")) })
         val rich = reimported.blocks.first { it.kind == TextBlockKind.TEXT && it.text.contains("strike") }
         assertTrue(rich.spans.any { it.strikethrough })
         assertTrue(rich.spans.any { it.code })
         assertTrue(rich.spans.any { it.highlight == "yellow" })
         assertTrue(rich.spans.any { it.linkUrl == "https://example.com" })
+        assertTrue(rich.spans.any { it.linkedDocId == "doc-target-1" })
     }
 }

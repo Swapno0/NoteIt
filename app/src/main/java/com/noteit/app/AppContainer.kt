@@ -27,7 +27,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import java.time.LocalDate
 
 class AppContainer(context: Context) {
-    private val appContext = context.applicationContext
+    val appContext: Context = context.applicationContext
 
     @Volatile var memoryClassMb: Int = 256
     @Volatile var memoryProfile: DeviceMemoryProfile = DeviceMemoryProfile(
@@ -120,7 +120,10 @@ class AppContainer(context: Context) {
         ).also { manager ->
             documentStore.onChanged = manager::requestDebouncedSync
             documentStore.onHistoryChanged = manager::requestHistorySync
-            documentFolderStore.onChanged = manager::requestDebouncedSync
+            documentFolderStore.onChanged = {
+                syncMetadataStore.markDocumentFoldersDirty()
+                manager.requestDebouncedSync()
+            }
             noteRepository.onHistoryChanged = manager::requestHistorySync
             noteRepository.onLocalDataChanged = {
                 manager.requestDebouncedSync()

@@ -73,6 +73,7 @@ fun DocumentTabBar(
     onCloseTab: (String) -> Unit,
     onOpenTabPicker: () -> Unit,
     onReorderTab: (fromIndex: Int, toIndex: Int) -> Unit,
+    secondaryOpenDocId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
@@ -230,6 +231,7 @@ fun DocumentTabBar(
                 items(localTabs, key = { it.docId }) { tab ->
                     val doc = documentsById[tab.docId]
                     val isActive = tab.docId == activeDocId
+                    val isSecondaryOpen = !isActive && tab.docId == secondaryOpenDocId
                     val isDragging = tab.docId == draggingDocId
                     val title = doc?.title?.ifBlank { "Untitled document" } ?: "Document"
 
@@ -267,6 +269,14 @@ fun DocumentTabBar(
                                         .height(2.dp)
                                         .background(docTheme.linkColor)
                                 )
+                            } else if (isSecondaryOpen) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .fillMaxWidth()
+                                        .height(2.dp)
+                                        .background(docTheme.linkColor.copy(alpha = 0.45f))
+                                )
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -278,7 +288,7 @@ fun DocumentTabBar(
                                 Icon(
                                     imageVector = Icons.Outlined.Article,
                                     contentDescription = null,
-                                    tint = if (isActive || isDragging) docTheme.linkColor else docTheme.mutedTextColor,
+                                    tint = if (isActive || isDragging || isSecondaryOpen) docTheme.linkColor else docTheme.mutedTextColor,
                                     modifier = Modifier.size(14.dp)
                                 )
                                 Spacer(Modifier.width(6.dp))

@@ -3,14 +3,21 @@ package com.noteit.app.documents
 import android.content.Context
 import android.net.Uri
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.noteit.app.AppContainer
+import com.noteit.app.pdf.BatchExportDestination
+import com.noteit.app.pdf.BatchExportNaming
+import com.noteit.app.pdf.BatchExportProgress
+import com.noteit.app.pdf.BatchFileExporter
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
@@ -20,6 +27,7 @@ import kotlinx.coroutines.launch
 enum class DocumentSidebarMode(val label: String) {
     FILES("Files"),
     FAVORITES("Favorites"),
+    TAGS("Tags"),
     TRASH("Trash")
 }
 
@@ -28,9 +36,15 @@ enum class DocumentSortOption(val label: String) {
     TITLE("Title")
 }
 
+enum class DocumentPaneSlot {
+    PRIMARY,
+    SECONDARY
+}
+
 /**
  * Dedicated workspace ViewModel for the isolated Documents section.
- * Disposed when leaving Documents so no document body remains loaded and normal Drive sync resumes.
+ * Supports side-by-side split panes with a single shared tab bar following the active pane,
+ * undo/redo-safe focused Drive sync while editing, and full cleanup on exit.
  */
 class DocumentsWorkspaceViewModel(
     appContext: Context,
@@ -40,6 +54,7 @@ class DocumentsWorkspaceViewModel(
     val folderStore: DocumentFolderStore = container.documentFolderStore
     val tabsManager: DocumentTabsManager = container.documentTabsManager
     val documentVm: DocumentViewModel = DocumentViewModel(appContext, store)
+    val secondaryDocumentVm: DocumentViewModel = DocumentViewModel(appContext, store)
 
     val documentAutoCorrectEnabled: StateFlow<Boolean> =
         container.preferencesRepository.preferencesFlow
@@ -54,14 +69,97 @@ class DocumentsWorkspaceViewModel(
     }
 
     var sidebarMode by mutableStateOf(DocumentSidebarMode.FILES)
+    var selectedSidebarTag by mutableStateOf<String?>(null)
     var searchQuery by mutableStateOf("")
     var sortOption by mutableStateOf(DocumentSortOption.MODIFIED)
     var expandedFolderIds by mutableStateOf<Set<String>>(emptySet())
     var sidebarVisible by mutableStateOf(true)
+
     var activeDocId by mutableStateOf<String?>(null)
         private set
+    var secondaryDocId by mutableStateOf<String?>(null)
+        private set
+    var activePane by mutableStateOf(DocumentPaneSlot.PRIMARY)
+        private set
+    var panesSwapped by mutableStateOf(false)
+        private set
+    var splitRatio by mutableFloatStateOf(
+        store.syncPrefs.getFloat("split_ratio", 0.5f).coerceIn(0.28f, 0.72f)
+    )
+        private set
+
+    val isSplitOpen: Boolean
+        get() = activeDocId != null && secondaryDocId != null
+
+    val focusedDocId: String?
+        get() = when {
+            activePane == DocumentPaneSlot.SECONDARY && secondaryDocId != null -> secondaryDocId
+            else -> activeDocId
+        }
+
+    val secondaryVisibleDocId: String?
+        get() = when {
+            !isSplitOpen -> null
+            activePane == DocumentPaneSlot.SECONDARY -> activeDocId
+            else -> secondaryDocId
+        }
+
+    val openDocIds: Set<String>
+        get() = buildSet {
+            activeDocId?.let(::add)
+            secondaryDocId?.let(::add)
+        }
+
     var toastMessage by mutableStateOf<String?>(null)
         private set
+
+    var selectionMode by mutableStateOf(false)
+    var selectedDocIds by mutableStateOf<Set<String>>(emptySet())
+    var batchExportProgress by mutableStateOf<BatchExportProgress?>(null)
+        private set
+    private var batchExportJob: Job? = null
+
+    fun enterSelectionMode(initialDocId: String? = null) {
+        selectionMode = true
+        if (initialDocId != null) {
+            selectedDocIds = selectedDocIds + initialDocId
+        }
+    }
+
+    fun exitSelectionMode() {
+        selectionMode = false
+        selectedDocIds = emptySet()
+    }
+
+    fun toggleDocSelection(docId: String) {
+        selectedDocIds = if (docId in selectedDocIds) selectedDocIds - docId else selectedDocIds + docId
+    }
+
+    fun selectDocs(docIds: Set<String>) {
+        selectedDocIds = docIds
+    }
+
+    fun toggleFolderDocsSelection(docIds: Collection<String>) {
+        if (docIds.isEmpty()) return
+        val idSet = docIds.toSet()
+        selectedDocIds = if (idSet.all { it in selectedDocIds }) {
+            selectedDocIds - idSet
+        } else {
+            selectedDocIds + idSet
+        }
+    }
+
+    fun pruneSelection(validActiveIds: Set<String>) {
+        if (selectedDocIds.isEmpty()) return
+        val pruned = selectedDocIds.intersect(validActiveIds)
+        if (pruned.size != selectedDocIds.size) {
+            selectedDocIds = pruned
+        }
+    }
+
+    fun cancelBatchExport() {
+        batchExportJob?.cancel()
+    }
 
     private val backStack = mutableListOf<String>()
     private val forwardStack = mutableListOf<String>()
@@ -71,11 +169,71 @@ class DocumentsWorkspaceViewModel(
         private set
 
     private var toastJob: Job? = null
+    private var editorGateHeld = false
 
     init {
+        // Enforce single active audio recording/playback across both split panes.
+        documentVm.onAudioWillStart = {
+            secondaryDocumentVm.stopRecording()
+            secondaryDocumentVm.stopPlayback()
+        }
+        secondaryDocumentVm.onAudioWillStart = {
+            documentVm.stopRecording()
+            documentVm.stopPlayback()
+        }
+        // Mark pending sync immediately on local edit/undo/redo (same protocol as Notebooks).
+        documentVm.onLocalEdit = {
+            container.driveSyncManager.markEditedInEditor()
+        }
+        secondaryDocumentVm.onLocalEdit = {
+            container.driveSyncManager.markEditedInEditor()
+        }
+
         viewModelScope.launch {
             store.refresh()
             folderStore.refresh()
+        }
+    }
+
+    fun vmFor(slot: DocumentPaneSlot): DocumentViewModel =
+        if (slot == DocumentPaneSlot.SECONDARY) secondaryDocumentVm else documentVm
+
+    fun docIdFor(slot: DocumentPaneSlot): String? =
+        if (slot == DocumentPaneSlot.SECONDARY) secondaryDocId else activeDocId
+
+    private fun updateEditorSyncGate() {
+        val shouldHold = openDocIds.isNotEmpty()
+        if (shouldHold && !editorGateHeld) {
+            editorGateHeld = true
+            container.driveSyncManager.setEditorActive(true)
+        } else if (!shouldHold && editorGateHeld) {
+            editorGateHeld = false
+            container.driveSyncManager.requestSyncAfterEditorExit()
+        }
+    }
+
+    fun onForeground() {
+        updateEditorSyncGate()
+        if (openDocIds.isNotEmpty()) {
+            viewModelScope.launch {
+                val primaryId = activeDocId
+                if (primaryId != null && !documentVm.reloadFromDiskIfUpdated() && activeDocId == primaryId) {
+                    closeTab(primaryId)
+                }
+                val secondaryId = secondaryDocId
+                if (secondaryId != null && !secondaryDocumentVm.reloadFromDiskIfUpdated() && secondaryDocId == secondaryId) {
+                    closeTab(secondaryId)
+                }
+            }
+        }
+    }
+
+    fun onBackground() {
+        documentVm.leave()
+        secondaryDocumentVm.leave()
+        if (editorGateHeld) {
+            editorGateHeld = false
+            container.driveSyncManager.requestSyncAfterEditorExit()
         }
     }
 
@@ -88,52 +246,189 @@ class DocumentsWorkspaceViewModel(
         }
     }
 
-    fun openDocument(id: String, recordHistory: Boolean = true) {
-        if (id == activeDocId && documentVm.document?.id == id) return
-        val previous = activeDocId
-        if (recordHistory && previous != null && previous != id) {
-            backStack.add(previous)
+    fun focusPane(slot: DocumentPaneSlot) {
+        val targetId = docIdFor(slot) ?: return
+        activePane = slot
+        tabsManager.selectTab(targetId)
+    }
+
+    fun updateSplitRatio(ratio: Float) {
+        val clamped = ratio.coerceIn(0.28f, 0.72f)
+        splitRatio = clamped
+        store.syncPrefs.edit().putFloat("split_ratio", clamped).apply()
+    }
+
+    fun swapSplitPanes() {
+        if (!isSplitOpen) return
+        panesSwapped = !panesSwapped
+    }
+
+    fun openDocument(
+        id: String,
+        recordHistory: Boolean = true,
+        targetPane: DocumentPaneSlot? = null
+    ) {
+        val summary = store.summaries.value.firstOrNull { it.id == id }
+        if (summary?.deleted == true) {
+            showToast("That document is in Trash. Restore it to open.")
+            return
+        }
+        val effectiveSlot = targetPane ?: if (isSplitOpen) activePane else DocumentPaneSlot.PRIMARY
+
+        // If the tapped doc is already visible in the opposite split pane, just focus that pane.
+        val otherSlot = if (effectiveSlot == DocumentPaneSlot.PRIMARY) DocumentPaneSlot.SECONDARY else DocumentPaneSlot.PRIMARY
+        if (isSplitOpen && docIdFor(otherSlot) == id) {
+            focusPane(otherSlot)
+            return
+        }
+
+        val currentInSlot = docIdFor(effectiveSlot)
+        val slotVm = vmFor(effectiveSlot)
+        if (currentInSlot == id && slotVm.document?.id == id) {
+            activePane = effectiveSlot
+            tabsManager.selectTab(id)
+            return
+        }
+
+        if (recordHistory && currentInSlot != null && currentInSlot != id) {
+            backStack.add(currentInSlot)
             if (backStack.size > 30) backStack.removeAt(0)
             forwardStack.clear()
             syncHistoryFlags()
         }
-        activeDocId = id
+
+        if (effectiveSlot == DocumentPaneSlot.SECONDARY) {
+            secondaryDocId = id
+        } else {
+            activeDocId = id
+        }
+        activePane = effectiveSlot
         tabsManager.openTab(id)
-        container.driveSyncManager.setEditorActive(true)
-        documentVm.open(id)
+        slotVm.open(id)
+        updateEditorSyncGate()
+    }
+
+    fun openInSplitPane(id: String) {
+        val summary = store.summaries.value.firstOrNull { it.id == id }
+        if (summary?.deleted == true) {
+            showToast("That document is in Trash. Restore it to open.")
+            return
+        }
+        if (activeDocId == null) {
+            openDocument(id, targetPane = DocumentPaneSlot.PRIMARY)
+            return
+        }
+        if (id == activeDocId && !isSplitOpen) {
+            showToast("Already open in active pane")
+            return
+        }
+        if (isSplitOpen && id == activeDocId) {
+            focusPane(DocumentPaneSlot.PRIMARY)
+            return
+        }
+        if (isSplitOpen && id == secondaryDocId) {
+            focusPane(DocumentPaneSlot.SECONDARY)
+            return
+        }
+        secondaryDocId = id
+        activePane = DocumentPaneSlot.SECONDARY
+        tabsManager.openTab(id)
+        secondaryDocumentVm.open(id)
+        updateEditorSyncGate()
+    }
+
+    fun toggleSplitPane() {
+        if (isSplitOpen) {
+            closeSplitPane(if (activePane == DocumentPaneSlot.SECONDARY) DocumentPaneSlot.SECONDARY else DocumentPaneSlot.SECONDARY)
+            return
+        }
+        val currentId = activeDocId ?: return
+        val tabs = tabsManager.state.value.tabs
+        val candidate = tabs.firstOrNull { it.docId != currentId }?.docId
+            ?: store.summaries.value.firstOrNull { !it.deleted && it.id != currentId }?.id
+        if (candidate != null) {
+            openInSplitPane(candidate)
+        } else {
+            showToast("Create or open another document to split")
+        }
+    }
+
+    fun closeSplitPane(slot: DocumentPaneSlot) {
+        if (!isSplitOpen) {
+            closeDocumentView()
+            return
+        }
+        if (slot == DocumentPaneSlot.SECONDARY) {
+            secondaryDocumentVm.leave()
+            secondaryDocumentVm.showLibrary()
+            secondaryDocId = null
+            activePane = DocumentPaneSlot.PRIMARY
+            panesSwapped = false
+            activeDocId?.let { tabsManager.selectTab(it) }
+        } else {
+            // Closing primary promotes secondary seamlessly into primary.
+            val promotedId = secondaryDocId
+            documentVm.leave()
+            documentVm.showLibrary()
+            secondaryDocumentVm.leave()
+            secondaryDocumentVm.showLibrary()
+            secondaryDocId = null
+            activeDocId = promotedId
+            activePane = DocumentPaneSlot.PRIMARY
+            panesSwapped = false
+            if (promotedId != null) {
+                tabsManager.selectTab(promotedId)
+                documentVm.open(promotedId)
+            }
+        }
+        updateEditorSyncGate()
     }
 
     fun resumeOpenTabs() {
         val id = tabsManager.resumeDocId() ?: return
-        openDocument(id)
+        openDocument(id, targetPane = DocumentPaneSlot.PRIMARY)
     }
 
     fun closeDocumentView() {
         documentVm.leave()
         documentVm.showLibrary()
+        secondaryDocumentVm.leave()
+        secondaryDocumentVm.showLibrary()
         activeDocId = null
-        container.driveSyncManager.requestSyncAfterEditorExit()
+        secondaryDocId = null
+        activePane = DocumentPaneSlot.PRIMARY
+        panesSwapped = false
+        updateEditorSyncGate()
     }
 
     fun closeTab(docId: String) {
-        if (docId == activeDocId) {
-            documentVm.leave()
-        }
+        val wasPrimary = docId == activeDocId
+        val wasSecondary = docId == secondaryDocId
         val nextId = tabsManager.closeTab(docId)
-        if (docId == activeDocId) {
-            if (nextId == null) {
-                documentVm.showLibrary()
-                activeDocId = null
-                container.driveSyncManager.requestSyncAfterEditorExit()
-            } else {
-                openDocument(nextId, recordHistory = false)
+
+        when {
+            wasSecondary && isSplitOpen -> {
+                closeSplitPane(DocumentPaneSlot.SECONDARY)
+            }
+            wasPrimary && isSplitOpen -> {
+                closeSplitPane(DocumentPaneSlot.PRIMARY)
+            }
+            wasPrimary -> {
+                documentVm.leave()
+                if (nextId == null) {
+                    documentVm.showLibrary()
+                    activeDocId = null
+                    updateEditorSyncGate()
+                } else {
+                    openDocument(nextId, recordHistory = false, targetPane = DocumentPaneSlot.PRIMARY)
+                }
             }
         }
     }
 
     fun goBack() {
         if (backStack.isEmpty()) return
-        val current = activeDocId
+        val current = focusedDocId
         val target = backStack.removeAt(backStack.lastIndex)
         if (current != null) forwardStack.add(current)
         syncHistoryFlags()
@@ -142,7 +437,7 @@ class DocumentsWorkspaceViewModel(
 
     fun goForward() {
         if (forwardStack.isEmpty()) return
-        val current = activeDocId
+        val current = focusedDocId
         val target = forwardStack.removeAt(forwardStack.lastIndex)
         if (current != null) backStack.add(current)
         syncHistoryFlags()
@@ -178,15 +473,18 @@ class DocumentsWorkspaceViewModel(
         }
     }
 
-    fun createDocument(folderId: String? = null) {
+    fun createDocument(folderId: String? = null, title: String = "Untitled document", openAfter: Boolean = true, onCreated: ((String) -> Unit)? = null) {
         viewModelScope.launch {
             runCatching {
                 val safeFolder = folderId?.takeIf { id -> folderStore.folders.value.any { it.id == id } }
                 if (safeFolder != null) expandedFolderIds = expandedFolderIds + safeFolder
-                store.createDocument(folderId = safeFolder)
+                store.createDocument(folderId = safeFolder, title = title)
             }.onSuccess { doc ->
-                sidebarMode = DocumentSidebarMode.FILES
-                openDocument(doc.id)
+                if (openAfter) {
+                    sidebarMode = DocumentSidebarMode.FILES
+                    openDocument(doc.id)
+                }
+                onCreated?.invoke(doc.id)
             }.onFailure {
                 showToast("Could not create document")
             }
@@ -195,9 +493,14 @@ class DocumentsWorkspaceViewModel(
 
     fun toggleFavorite(docId: String) {
         viewModelScope.launch {
-            if (documentVm.document?.id == docId) {
-                val next = !(documentVm.document?.favorite ?: false)
-                documentVm.change { it.copy(favorite = next) }
+            val matchingVm = when (docId) {
+                documentVm.document?.id -> documentVm
+                secondaryDocumentVm.document?.id -> secondaryDocumentVm
+                else -> null
+            }
+            if (matchingVm != null) {
+                val next = !(matchingVm.document?.favorite ?: false)
+                matchingVm.change { it.copy(favorite = next) }
                 showToast(if (next) "Added to favorites" else "Removed from favorites")
             } else {
                 runCatching { store.toggleFavorite(docId) }
@@ -212,6 +515,9 @@ class DocumentsWorkspaceViewModel(
             if (documentVm.document?.id == docId) {
                 documentVm.change { it.copy(folderId = folderId) }
             }
+            if (secondaryDocumentVm.document?.id == docId) {
+                secondaryDocumentVm.change { it.copy(folderId = folderId) }
+            }
             runCatching { store.moveDocument(docId, folderId) }
                 .onSuccess {
                     if (folderId != null) expandedFolderIds = expandedFolderIds + folderId
@@ -221,10 +527,50 @@ class DocumentsWorkspaceViewModel(
         }
     }
 
+    fun moveDocuments(docIds: Set<String>, folderId: String?) {
+        if (docIds.isEmpty()) return
+        val targetIds = docIds.toSet()
+        exitSelectionMode()
+        viewModelScope.launch {
+            val openMovedIds = HashSet<String>()
+            val primaryDocId = documentVm.document?.id
+            if (primaryDocId != null && primaryDocId in targetIds) {
+                documentVm.change { it.copy(folderId = folderId) }
+                val snap = documentVm.document
+                if (snap != null) {
+                    runCatching { store.save(snap, notify = false) }
+                    openMovedIds.add(primaryDocId)
+                }
+            }
+            val secondaryDocIdOpen = secondaryDocumentVm.document?.id
+            if (secondaryDocIdOpen != null && secondaryDocIdOpen in targetIds && secondaryDocIdOpen !in openMovedIds) {
+                secondaryDocumentVm.change { it.copy(folderId = folderId) }
+                val snap = secondaryDocumentVm.document
+                if (snap != null) {
+                    runCatching { store.save(snap, notify = false) }
+                    openMovedIds.add(secondaryDocIdOpen)
+                }
+            }
+            val remaining = targetIds - openMovedIds
+            val movedRemaining = if (remaining.isNotEmpty()) {
+                runCatching { store.moveDocuments(remaining, folderId) }.getOrDefault(0)
+            } else 0
+            if (openMovedIds.isNotEmpty() && movedRemaining == 0) {
+                store.onChanged()
+            }
+            if (folderId != null) expandedFolderIds = expandedFolderIds + folderId
+            val count = targetIds.size
+            showToast("Moved $count document${if (count == 1) "" else "s"}")
+        }
+    }
+
     fun duplicateDocument(docId: String) {
         viewModelScope.launch {
             if (documentVm.document?.id == docId) {
                 documentVm.leave()
+                store.scope.async { }.await()
+            } else if (secondaryDocumentVm.document?.id == docId) {
+                secondaryDocumentVm.leave()
                 store.scope.async { }.await()
             }
             runCatching { store.duplicateDocument(docId) }
@@ -238,12 +584,15 @@ class DocumentsWorkspaceViewModel(
 
     fun trashDocument(docId: String, title: String) {
         viewModelScope.launch {
-            val isOpen = docId == activeDocId
-            if (isOpen) {
+            if (docId == secondaryDocId && isSplitOpen) {
+                closeSplitPane(DocumentPaneSlot.SECONDARY)
+            } else if (docId == activeDocId && isSplitOpen) {
+                closeSplitPane(DocumentPaneSlot.PRIMARY)
+            } else if (docId == activeDocId) {
                 documentVm.leave()
                 documentVm.showLibrary()
                 activeDocId = null
-                container.driveSyncManager.requestSyncAfterEditorExit()
+                updateEditorSyncGate()
             }
             tabsManager.closeTab(docId)
             backStack.removeAll { it == docId }
@@ -255,6 +604,39 @@ class DocumentsWorkspaceViewModel(
                     showToast("Moved \"$label\" to trash")
                 }
                 .onFailure { showToast("Could not move to trash") }
+        }
+    }
+
+    fun trashDocuments(docIds: Set<String>) {
+        if (docIds.isEmpty()) return
+        val targetIds = docIds.toSet()
+        exitSelectionMode()
+        viewModelScope.launch {
+            val primaryOpen = activeDocId != null && activeDocId in targetIds
+            val secondaryOpen = secondaryDocId != null && secondaryDocId in targetIds
+            when {
+                primaryOpen && secondaryOpen -> closeDocumentView()
+                secondaryOpen && isSplitOpen -> closeSplitPane(DocumentPaneSlot.SECONDARY)
+                primaryOpen && isSplitOpen -> closeSplitPane(DocumentPaneSlot.PRIMARY)
+                primaryOpen -> {
+                    documentVm.leave()
+                    documentVm.showLibrary()
+                    activeDocId = null
+                    updateEditorSyncGate()
+                }
+            }
+            for (id in targetIds) {
+                tabsManager.closeTab(id)
+            }
+            backStack.removeAll { it in targetIds }
+            forwardStack.removeAll { it in targetIds }
+            syncHistoryFlags()
+            val count = targetIds.size
+            runCatching { store.deleteDocuments(targetIds) }
+                .onSuccess {
+                    showToast("Moved $count document${if (count == 1) "" else "s"} to trash")
+                }
+                .onFailure { showToast("Could not move documents to trash") }
         }
     }
 
@@ -335,7 +717,10 @@ class DocumentsWorkspaceViewModel(
 
     fun importMarkdown(uri: Uri, targetFolderId: String? = null) {
         viewModelScope.launch {
-            val imported = container.documentMarkdownImporter.importFromUri(uri, targetFolderId)
+            val titleToId = store.summaries.value
+                .filterNot { it.deleted }
+                .associate { it.title.trim().lowercase() to it.id }
+            val imported = container.documentMarkdownImporter.importFromUri(uri, targetFolderId, titleToId)
             if (imported == null) {
                 showToast("Could not import Markdown file")
                 return@launch
@@ -352,8 +737,7 @@ class DocumentsWorkspaceViewModel(
 
     fun saveDocumentAsMarkdown(docId: String, uri: Uri) {
         viewModelScope.launch {
-            val targetDoc = documentVm.document?.takeIf { it.id == docId }
-                ?: runCatching { store.scope.async { store.load(docId) }.await() }.getOrNull()
+            val targetDoc = loadDocumentForExport(docId)
             val ok = targetDoc != null && container.documentMarkdownExporter.exportToUri(targetDoc, uri)
             showToast(if (ok) "Saved as Markdown" else "Could not save Markdown")
         }
@@ -361,19 +745,116 @@ class DocumentsWorkspaceViewModel(
 
     fun saveDocumentAsPdf(docId: String, uri: Uri) {
         viewModelScope.launch {
-            val targetDoc = documentVm.document?.takeIf { it.id == docId }
-                ?: runCatching { store.scope.async { store.load(docId) }.await() }.getOrNull()
+            val targetDoc = loadDocumentForExport(docId)
             val ok = targetDoc != null && container.documentPdfExporter.exportToUri(targetDoc, uri)
             showToast(if (ok) "Saved as PDF" else "Could not save PDF")
         }
     }
 
+    fun downloadDocumentsAsPdfToDownloads(docIds: List<String>) {
+        startBatchDocumentExport(docIds, asPdf = true, destination = BatchExportDestination.DOWNLOADS, treeUri = null)
+    }
+
+    fun downloadDocumentsAsPdfToTree(docIds: List<String>, treeUri: Uri) {
+        startBatchDocumentExport(docIds, asPdf = true, destination = BatchExportDestination.FOLDER, treeUri = treeUri)
+    }
+
+    fun downloadDocumentsAsMarkdownToDownloads(docIds: List<String>) {
+        startBatchDocumentExport(docIds, asPdf = false, destination = BatchExportDestination.DOWNLOADS, treeUri = null)
+    }
+
+    fun downloadDocumentsAsMarkdownToTree(docIds: List<String>, treeUri: Uri) {
+        startBatchDocumentExport(docIds, asPdf = false, destination = BatchExportDestination.FOLDER, treeUri = treeUri)
+    }
+
+    private fun startBatchDocumentExport(
+        docIds: List<String>,
+        asPdf: Boolean,
+        destination: BatchExportDestination,
+        treeUri: Uri?
+    ) {
+        if (docIds.isEmpty()) return
+        if (batchExportJob?.isActive == true) {
+            showToast("Export already in progress")
+            return
+        }
+        val orderedIds = docIds.distinct()
+        val formatLabel = if (asPdf) "PDF" else "Markdown"
+        val mimeType = if (asPdf) "application/pdf" else "text/markdown"
+        batchExportJob = viewModelScope.launch {
+            val usedNames = HashSet<String>()
+            var succeeded = 0
+            var cancelled = false
+            try {
+                for ((index, id) in orderedIds.withIndex()) {
+                    ensureActive()
+                    val doc = loadDocumentForExport(id) ?: continue
+                    val displayTitle = doc.title.ifBlank { "Untitled document" }
+                    batchExportProgress = BatchExportProgress(
+                        completed = index,
+                        total = orderedIds.size,
+                        currentTitle = displayTitle,
+                        formatLabel = formatLabel
+                    )
+                    val suggested = if (asPdf) {
+                        com.noteit.app.pdf.PdfExportManager.suggestedPdfFileName(doc.title, fallback = "document")
+                    } else {
+                        DocumentMarkdownExporter.suggestedMarkdownFileName(doc.title, fallback = "document")
+                    }
+                    val fileName = BatchExportNaming.uniqueFileName(suggested, usedNames)
+                    val ok = when (destination) {
+                        BatchExportDestination.DOWNLOADS ->
+                            BatchFileExporter.writeToDownloadsSubfolder(
+                                context = container.appContext,
+                                fileName = fileName,
+                                mimeType = mimeType
+                            ) { out ->
+                                if (asPdf) container.documentPdfExporter.exportToStream(doc, out)
+                                else container.documentMarkdownExporter.exportToStream(doc, out)
+                            }
+                        BatchExportDestination.FOLDER -> {
+                            val targetTree = treeUri ?: continue
+                            BatchFileExporter.writeToTreeUri(
+                                context = container.appContext,
+                                treeUri = targetTree,
+                                fileName = fileName,
+                                mimeType = mimeType
+                            ) { out ->
+                                if (asPdf) container.documentPdfExporter.exportToStream(doc, out)
+                                else container.documentMarkdownExporter.exportToStream(doc, out)
+                            }
+                        }
+                    }
+                    if (ok) succeeded++
+                }
+            } catch (_: CancellationException) {
+                cancelled = true
+            } finally {
+                batchExportProgress = null
+                showToast(
+                    BatchExportNaming.formatSummary(
+                        succeeded = succeeded,
+                        total = orderedIds.size,
+                        formatLabel = formatLabel,
+                        destination = destination,
+                        cancelled = cancelled
+                    )
+                )
+            }
+        }
+    }
+
     suspend fun loadDocumentForExport(docId: String): TextDocument? =
         documentVm.document?.takeIf { it.id == docId }
+            ?: secondaryDocumentVm.document?.takeIf { it.id == docId }
             ?: runCatching { store.scope.async { store.load(docId) }.await() }.getOrNull()
 
     override fun onCleared() {
         documentVm.leave()
-        container.driveSyncManager.requestSyncAfterEditorExit()
+        secondaryDocumentVm.leave()
+        if (editorGateHeld) {
+            editorGateHeld = false
+            container.driveSyncManager.requestSyncAfterEditorExit()
+        }
     }
 }

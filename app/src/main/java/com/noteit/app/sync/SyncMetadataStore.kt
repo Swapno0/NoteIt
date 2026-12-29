@@ -85,6 +85,66 @@ class SyncMetadataStore(context: Context) {
         val updated = appendId(prefs.getString(KEY_PURGED_DB_IDS, null), dbId)
         prefs.edit().putString(KEY_PURGED_DB_IDS, updated).commit()
     }
+    fun removePurgedDatabaseIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val (updated, changed) = removeIds(prefs.getString(KEY_PURGED_DB_IDS, null), ids)
+        if (!changed) return
+        prefs.edit().apply {
+            if (updated.isEmpty()) remove(KEY_PURGED_DB_IDS) else putString(KEY_PURGED_DB_IDS, updated)
+        }.commit()
+    }
+
+    fun getHistoryArchiveRevision(): String? = prefs.getString(KEY_HISTORY_ARCHIVE_REV, null)
+    fun setHistoryArchiveRevision(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) remove(KEY_HISTORY_ARCHIVE_REV) else putString(KEY_HISTORY_ARCHIVE_REV, rev)
+        }.commit()
+    }
+
+    fun getCleanedVisibleBackupArchiveRev(): String? =
+        prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV, null)
+    fun setCleanedVisibleBackupArchiveRev(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) {
+                remove(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV)
+            } else {
+                putString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV, rev)
+            }
+        }.commit()
+    }
+
+    fun getDocumentFoldersRevision(): String? = prefs.getString(KEY_DOC_FOLDERS_REV, null)
+    fun setDocumentFoldersRevision(rev: String?) {
+        prefs.edit().apply {
+            if (rev == null) remove(KEY_DOC_FOLDERS_REV) else putString(KEY_DOC_FOLDERS_REV, rev)
+        }.commit()
+    }
+    fun isDocumentFoldersDirty(): Boolean = prefs.getBoolean(KEY_DOC_FOLDERS_DIRTY, false)
+    fun markDocumentFoldersDirty() { prefs.edit().putBoolean(KEY_DOC_FOLDERS_DIRTY, true).commit() }
+    fun clearDocumentFoldersDirty() { prefs.edit().putBoolean(KEY_DOC_FOLDERS_DIRTY, false).commit() }
+
+    fun getCleanedVisibleBackupPurgeIds(): Set<String> =
+        parseIdSet(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null))
+
+    fun markVisibleBackupPurgeIdsCleaned(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val (updated, changed) = appendIds(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null), ids)
+        if (!changed) return
+        prefs.edit().putString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated).commit()
+    }
+
+    fun removeCleanedVisibleBackupPurgeIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val (updated, changed) = removeIds(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null), ids)
+        if (!changed) return
+        prefs.edit().apply {
+            if (updated.isEmpty()) {
+                remove(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS)
+            } else {
+                putString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated)
+            }
+        }.commit()
+    }
 
     companion object {
         private const val PREFS_NAME = "noteit_sync_meta"
@@ -96,6 +156,11 @@ class SyncMetadataStore(context: Context) {
         private const val KEY_SYNCED_BLOCKS_REV = "synced_blocks_rev"
         private const val KEY_SYNCED_BLOCKS_DIRTY = "synced_blocks_dirty"
         private const val KEY_PURGED_DB_IDS = "purged_db_ids"
+        private const val KEY_HISTORY_ARCHIVE_REV = "history_archive_rev"
+        private const val KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV = "cleaned_visible_backup_archive_rev"
+        private const val KEY_DOC_FOLDERS_REV = "doc_folders_rev"
+        private const val KEY_DOC_FOLDERS_DIRTY = "doc_folders_dirty"
+        private const val KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS = "cleaned_visible_backup_purge_ids"
         private const val PREFIX_DB_REV = "db_rev_"
         private const val PREFIX_DB_META_TS = "db_meta_ts_"
 
@@ -109,6 +174,26 @@ class SyncMetadataStore(context: Context) {
                 entries.add(trimmed)
             }
             return entries.joinToString("\n")
+        }
+
+        fun appendIds(existing: String?, ids: Set<String>): Pair<String, Boolean> {
+            val ordered = LinkedHashSet<String>()
+            existing.orEmpty().lineSequence().map { it.trim() }.filter { it.isNotBlank() }.forEach { ordered.add(it) }
+            val initialSize = ordered.size
+            for (id in ids) {
+                val trimmed = id.trim()
+                if (trimmed.isNotBlank()) ordered.add(trimmed)
+            }
+            return ordered.joinToString("\n") to (ordered.size != initialSize)
+        }
+
+        fun removeIds(existing: String?, toRemove: Set<String>): Pair<String, Boolean> {
+            if (existing.isNullOrBlank() || toRemove.isEmpty()) return existing.orEmpty() to false
+            val ordered = LinkedHashSet<String>()
+            existing.lineSequence().map { it.trim() }.filter { it.isNotBlank() }.forEach { ordered.add(it) }
+            val initialSize = ordered.size
+            ordered.removeAll(toRemove)
+            return ordered.joinToString("\n") to (ordered.size != initialSize)
         }
 
         fun hasRemoteRevisionChanged(

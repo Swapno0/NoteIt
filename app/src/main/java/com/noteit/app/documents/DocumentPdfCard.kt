@@ -20,6 +20,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
@@ -56,6 +57,7 @@ fun DocumentPdfCard(
     onPickPdf: () -> Unit,
     onCaptionChange: (String) -> Unit,
     onOpenReader: (attachmentName: String, title: String) -> Unit,
+    onDelete: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
@@ -74,15 +76,24 @@ fun DocumentPdfCard(
         modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)
     ) {
         if (block.attachment == null) {
-            Box(Modifier.padding(10.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth().padding(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 FilledTonalButton(
                     onClick = onPickPdf,
                     shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.weight(1f)
                 ) {
                     Icon(Icons.Default.PictureAsPdf, null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Text("Choose PDF")
+                }
+                if (onDelete != null) {
+                    IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                        Icon(Icons.Default.DeleteOutline, "Remove PDF", tint = docTheme.dangerColor, modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         } else {
@@ -188,6 +199,11 @@ fun DocumentPdfCard(
                         modifier = Modifier.size(32.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Filled.OpenInNew, "Open externally", tint = docTheme.mutedTextColor, modifier = Modifier.size(17.dp))
+                    }
+                    if (onDelete != null) {
+                        IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.DeleteOutline, "Remove PDF", tint = docTheme.dangerColor, modifier = Modifier.size(17.dp))
+                        }
                     }
                 }
             }

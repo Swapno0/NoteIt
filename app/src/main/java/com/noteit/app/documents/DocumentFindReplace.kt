@@ -26,9 +26,7 @@ data class FindMatch(
     val blockId: String,
     val start: Int,
     val end: Int,
-    val columnIndex: Int? = null,
-    val tableRow: Int? = null,
-    val tableCol: Int? = null
+    val columnIndex: Int? = null
 )
 
 object DocumentFindReplace {
@@ -36,19 +34,13 @@ object DocumentFindReplace {
         if (query.isEmpty()) return emptyList()
         val matches = ArrayList<FindMatch>()
         for (block in blocks) {
+            if (block.kind == TextBlockKind.TABLE) continue
             scanText(block.text, query, ignoreCase) { s, e ->
                 matches.add(FindMatch(block.id, s, e))
             }
             block.columns.forEachIndexed { colIdx, colText ->
                 scanText(colText, query, ignoreCase) { s, e ->
                     matches.add(FindMatch(block.id, s, e, columnIndex = colIdx))
-                }
-            }
-            block.tableRows.forEachIndexed { rIdx, row ->
-                row.forEachIndexed { cIdx, cell ->
-                    scanText(cell, query, ignoreCase) { s, e ->
-                        matches.add(FindMatch(block.id, s, e, tableRow = rIdx, tableCol = cIdx))
-                    }
                 }
             }
         }
@@ -88,18 +80,6 @@ object DocumentFindReplace {
                         if (e > s) RichText.styleAt(colSpans[colIdx], s + 1) else RichText.styleAt(colSpans[colIdx], s)
                     )
                     block.copy(columns = cols, columnSpans = colSpans)
-                }
-                match.tableRow != null && match.tableCol != null -> {
-                    val rIdx = match.tableRow
-                    val cIdx = match.tableCol
-                    if (rIdx !in block.tableRows.indices) return@map block
-                    val rows = block.tableRows.map { it.toMutableList() }.toMutableList()
-                    if (cIdx !in rows[rIdx].indices) return@map block
-                    val oldCell = rows[rIdx][cIdx]
-                    val s = match.start.coerceIn(0, oldCell.length)
-                    val e = match.end.coerceIn(s, oldCell.length)
-                    rows[rIdx][cIdx] = oldCell.substring(0, s) + replacement + oldCell.substring(e)
-                    block.copy(tableRows = rows)
                 }
                 else -> {
                     val oldText = block.text
@@ -157,11 +137,9 @@ object DocumentStats {
         }
         tally(doc.title)
         for (block in doc.blocks) {
+            if (block.kind == TextBlockKind.TABLE) continue
             tally(block.text)
             for (col in block.columns) tally(col)
-            for (row in block.tableRows) {
-                for (cell in row) tally(cell)
-            }
         }
         val reading = if (words == 0) 0 else ceil(words / 220.0).toInt().coerceAtLeast(1)
         return DocumentWordStats(words = words, chars = chars, readingMinutes = reading)

@@ -21,12 +21,19 @@ class DocumentStore(context: Context) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
     private val mutex = Mutex()
     val summaries = MutableStateFlow<List<DocumentSummary>>(emptyList())
+    val index = MutableStateFlow(DocumentIndexSnapshot.EMPTY)
     val loaded = MutableStateFlow(false)
     val error = MutableStateFlow<String?>(null)
+    private val indexBuilder = DocumentIndexBuilder()
     var onChanged: () -> Unit = {}
     var onHistoryChanged: () -> Unit = {}
     val syncPrefs = context.getSharedPreferences("document_sync", Context.MODE_PRIVATE)
-    fun file(id: String): File { require(id.matches(Regex("[a-zA-Z0-9-]+"))); return File(root, "$id.json") }
+    companion object {
+        private val DOC_ID_REGEX = Regex("[a-zA-Z0-9-]+")
+        fun isDocumentJsonFile(f: File): Boolean =
+            f.isFile && f.extension == "json" && f.name != "folders.json" && f.nameWithoutExtension.matches(DOC_ID_REGEX)
+    }
+    fun file(id: String): File { require(id.matches(DOC_ID_REGEX)); return File(root, "$id.json") }
     fun attachment(name: String): File {
         require(name.matches(Regex("[a-zA-Z0-9-]+\\.(m4a|mp3|wav|ogg|aac|jpg|png|webp|pdf)")))
         return File(attachments, name)
@@ -68,11 +75,31 @@ class DocumentStore(context: Context) {
     }
     fun knownRevisions(docId: String): Set<String> =
         DocumentRevisions.parseHistory(syncPrefs.getString("history-$docId", null))
+    fun existingDocumentIds(): Set<String> =
+        root.listFiles { f -> isDocumentJsonFile(f) }
+            ?.mapTo(HashSet()) { it.nameWithoutExtension }
+            .orEmpty()
     fun purgedIds(): Set<String> =
         DocumentRevisions.parsePurgedIds(syncPrefs.getString("purged_doc_ids", null))
     fun markPurged(id: String) {
         val updated = DocumentRevisions.appendPurgedId(syncPrefs.getString("purged_doc_ids", null), id)
         syncPrefs.edit().putString("purged_doc_ids", updated).commit()
+    }
+    suspend fun prunePurgedIds(archivedIds: Set<String>) = withContext(Dispatchers.IO) {
+        if (archivedIds.isEmpty()) return@withContext
+        mutex.withLock {
+            val existing = purgedIds()
+            val remaining = existing - archivedIds
+            if (remaining.size != existing.size) {
+                syncPrefs.edit().apply {
+                    if (remaining.isEmpty()) {
+                        remove("purged_doc_ids")
+                    } else {
+                        putString("purged_doc_ids", remaining.joinToString("\n"))
+                    }
+                }.commit()
+            }
+        }
     }
     suspend fun save(doc: TextDocument, notify: Boolean = true) = withContext(Dispatchers.IO) {
         mutex.withLock {
@@ -83,6 +110,7 @@ class DocumentStore(context: Context) {
             recordKnownRevision(doc.id, doc.revision)
             val summary = doc.toSummary()
             summaries.value = (summaries.value.filterNot { it.id == doc.id } + summary).sortedBy { it.title.lowercase() }
+            index.value = indexBuilder.put(doc)
         }
         if (notify) onChanged()
     }
@@ -101,6 +129,26 @@ class DocumentStore(context: Context) {
             )
         )
     }
+    suspend fun moveDocuments(ids: Collection<String>, folderId: String?): Int {
+        var moved = 0
+        for (id in ids.distinct()) {
+            val f = runCatching { file(id) }.getOrNull() ?: continue
+            if (!f.exists()) continue
+            val existing = runCatching { load(id) }.getOrNull() ?: continue
+            if (existing.deleted || existing.folderId == folderId) continue
+            save(
+                existing.copy(
+                    folderId = folderId,
+                    revision = UUID.randomUUID().toString(),
+                    updatedAt = System.currentTimeMillis()
+                ),
+                notify = false
+            )
+            moved++
+        }
+        if (moved > 0) onChanged()
+        return moved
+    }
     suspend fun deleteDocument(id: String) {
         val existing = load(id)
         save(
@@ -112,6 +160,26 @@ class DocumentStore(context: Context) {
             notify = false
         )
         onHistoryChanged()
+    }
+    suspend fun deleteDocuments(ids: Collection<String>): Int {
+        var trashed = 0
+        for (id in ids.distinct()) {
+            val f = runCatching { file(id) }.getOrNull() ?: continue
+            if (!f.exists()) continue
+            val existing = runCatching { load(id) }.getOrNull() ?: continue
+            if (existing.deleted) continue
+            save(
+                existing.copy(
+                    deleted = true,
+                    revision = UUID.randomUUID().toString(),
+                    updatedAt = System.currentTimeMillis()
+                ),
+                notify = false
+            )
+            trashed++
+        }
+        if (trashed > 0) onHistoryChanged()
+        return trashed
     }
     suspend fun toggleFavorite(id: String): Boolean {
         val existing = load(id)
@@ -178,11 +246,12 @@ class DocumentStore(context: Context) {
     suspend fun referencedAttachmentsExcluding(excludedDocIds: Set<String>): Set<String>? = withContext(Dispatchers.IO) {
         mutex.withLock {
             val referenced = HashSet<String>()
-            for (f in root.listFiles { f -> f.extension == "json" && f.nameWithoutExtension !in excludedDocIds }.orEmpty()) {
+            for (f in root.listFiles { f -> isDocumentJsonFile(f) && f.nameWithoutExtension !in excludedDocIds }.orEmpty()) {
                 try {
                     val doc = json.decodeFromString<TextDocument>(
                         AtomicFile(f).openRead().bufferedReader().use { it.readText() }
                     )
+                    if (doc.id != f.nameWithoutExtension) continue
                     doc.blocks.mapNotNullTo(referenced) { it.attachment }
                 } catch (_: Exception) {
                     return@withLock null
@@ -191,7 +260,11 @@ class DocumentStore(context: Context) {
             referenced
         }
     }
-    suspend fun deleteDocumentPermanently(id: String, notify: Boolean = true) = withContext(Dispatchers.IO) {
+    suspend fun deleteDocumentPermanently(
+        id: String,
+        notify: Boolean = true,
+        recordLocalPurge: Boolean = true
+    ) = withContext(Dispatchers.IO) {
         mutex.withLock {
             val targetFile = file(id)
             val candidateAttachments = if (targetFile.exists()) {
@@ -201,18 +274,20 @@ class DocumentStore(context: Context) {
                     ).blocks.mapNotNull { it.attachment }.toSet()
                 }.getOrDefault(emptySet())
             } else emptySet()
-            markPurged(id)
+            if (recordLocalPurge) markPurged(id)
             syncPrefs.edit().remove("base-$id").remove("history-$id").commit()
             if (targetFile.exists()) AtomicFile(targetFile).delete()
             summaries.value = summaries.value.filterNot { it.id == id }
+            index.value = indexBuilder.remove(id)
             if (candidateAttachments.isNotEmpty()) {
                 val referenced = HashSet<String>()
                 var allReadable = true
-                for (f in root.listFiles { f -> f.extension == "json" && f.nameWithoutExtension != id }.orEmpty()) {
+                for (f in root.listFiles { f -> isDocumentJsonFile(f) && f.nameWithoutExtension != id }.orEmpty()) {
                     try {
                         val doc = json.decodeFromString<TextDocument>(
                             AtomicFile(f).openRead().bufferedReader().use { it.readText() }
                         )
+                        if (doc.id != f.nameWithoutExtension) continue
                         doc.blocks.mapNotNullTo(referenced) { it.attachment }
                     } catch (_: Exception) {
                         allReadable = false
@@ -238,21 +313,34 @@ class DocumentStore(context: Context) {
         onHistoryChanged()
     }
     /** Runs outside the UI lifecycle, so leaving a tab cannot cancel its last local save. */
-    fun enqueueSave(doc: TextDocument) { scope.launch { try { save(doc) } catch (e: Exception) { error.value = "Could not save document: ${e.message}" } } }
+    fun enqueueSave(doc: TextDocument, onSaved: (() -> Unit)? = null) {
+        scope.launch {
+            try {
+                save(doc)
+                onSaved?.invoke()
+            } catch (e: Exception) {
+                error.value = "Could not save document: ${e.message}"
+            }
+        }
+    }
     suspend fun refresh() = withContext(Dispatchers.IO) {
         mutex.withLock {
             val purged = purgedIds()
-            val list = root.listFiles { f -> f.extension == "json" }.orEmpty().mapNotNull { f ->
+            val loadedDocs = ArrayList<TextDocument>()
+            val list = root.listFiles { f -> isDocumentJsonFile(f) }.orEmpty().mapNotNull { f ->
                 if (f.nameWithoutExtension in purged) {
                     runCatching { AtomicFile(f).delete() }
                     return@mapNotNull null
                 }
                 try {
                     val doc = json.decodeFromString<TextDocument>(AtomicFile(f).openRead().bufferedReader().use { it.readText() })
+                    if (doc.id != f.nameWithoutExtension) return@mapNotNull null
+                    loadedDocs.add(doc)
                     doc.toSummary()
                 } catch (e: Exception) { error.value = "Could not read ${f.name}; original kept"; null }
             }
             summaries.value = list.sortedBy { it.title.lowercase() }
+            index.value = indexBuilder.replaceAll(loadedDocs)
             loaded.value = true
         }
     }

@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.text.Editable
@@ -17,7 +18,6 @@ import android.text.style.AlignmentSpan
 import android.text.style.BackgroundColorSpan
 import android.text.style.ForegroundColorSpan
 import android.text.style.LeadingMarginSpan
-import android.text.style.LineBackgroundSpan
 import android.text.style.RelativeSizeSpan
 import android.text.style.StrikethroughSpan
 import android.text.style.StyleSpan
@@ -60,6 +60,7 @@ sealed interface RunKeyAction {
     data object Underline : RunKeyAction
     data object Link : RunKeyAction
     data object Find : RunKeyAction
+    data object QuickSwitcher : RunKeyAction
     data class SetKind(val blockId: String, val kind: TextBlockKind) : RunKeyAction
 }
 
@@ -72,6 +73,15 @@ data class ContinuousFormatRequest(
     val seq: Int = 0
 )
 
+data class WikilinkInsertRequest(
+    val runKey: String,
+    val globalStart: Int,
+    val globalEnd: Int,
+    val targetDocId: String,
+    val targetTitle: String,
+    val seq: Int = 0
+)
+
 data class RunSelectionState(
     val runKey: String,
     val start: Int,
@@ -79,7 +89,8 @@ data class RunSelectionState(
     val activeStyle: InlineStyle,
     val focusedBlockId: String,
     val selectedBlockIds: List<String> = emptyList(),
-    val linkAtCursor: Pair<IntRange, String>? = null
+    val linkAtCursor: Pair<IntRange, String>? = null,
+    val wikilinkAtCursor: Pair<IntRange, String>? = null
 )
 
 /** Marker interface so we only strip our own renderer spans and never touch IME composing spans. */
@@ -94,202 +105,40 @@ private class DocRelativeSizeSpan(prop: Float) : RelativeSizeSpan(prop), DocRend
 private class DocTypefaceSpan(family: String) : TypefaceSpan(family), DocRenderSpan
 private class DocAlignmentSpan(align: Layout.Alignment) : AlignmentSpan.Standard(align), DocRenderSpan
 
-private class ParagraphDecorationSpan(
-    val block: TextBlock,
-    val listNumber: Int,
-    private val indentStepPx: Int,
-    private val prefixWidthPx: Int,
-    private val themeColors: DecorationPalette,
-    private val density: Float
-) : LeadingMarginSpan, LineBackgroundSpan, DocRenderSpan {
+internal data class ParagraphSpanRange(
+    val start: Int,
+    val end: Int,
+    val flags: Int
+)
 
-    override fun getLeadingMargin(first: Boolean): Int =
-        block.depth.coerceIn(0, 6) * indentStepPx + prefixWidthPx
-
-    override fun drawLeadingMargin(
-        c: Canvas,
-        p: Paint,
-        x: Int,
-        dir: Int,
-        top: Int,
-        baseline: Int,
-        bottom: Int,
-        text: CharSequence,
-        start: Int,
-        end: Int,
-        first: Boolean,
-        layout: Layout
-    ) {
-        val saveColor = p.color
-        val saveStyle = p.style
-        val saveStroke = p.strokeWidth
-        val saveTextSize = p.textSize
-        val saveAlpha = p.alpha
-
-        val depth = block.depth.coerceIn(0, 6)
-        // Faint vertical indent guide lines for every nesting level.
-        if (depth > 0) {
-            p.color = themeColors.indentGuide
-            p.style = Paint.Style.STROKE
-            p.strokeWidth = 1f * density
-            for (lvl in 0 until depth) {
-                val gx = x + lvl * indentStepPx + (6f * density)
-                c.drawLine(gx, top.toFloat(), gx, bottom.toFloat(), p)
-            }
-        }
-
-        val contentX = x + depth * indentStepPx
-
-        // Left vertical bars run on every wrapped line of QUOTE and CALLOUT paragraphs.
-        when (block.kind) {
-            TextBlockKind.QUOTE -> {
-                p.color = themeColors.link
-                p.style = Paint.Style.FILL
-                c.drawRect(
-                    contentX + 2f * density,
-                    top.toFloat(),
-                    contentX + 5f * density,
-                    bottom.toFloat(),
-                    p
-                )
-            }
-            TextBlockKind.CALLOUT -> {
-                p.color = calloutAccent(block.language, themeColors.link)
-                p.style = Paint.Style.FILL
-                c.drawRect(
-                    contentX + 2f * density,
-                    top.toFloat(),
-                    contentX + 5.5f * density,
-                    bottom.toFloat(),
-                    p
-                )
-            }
-            else -> Unit
-        }
-
-        if (first) {
-            val midY = (top + bottom) * 0.5f
-            when (block.kind) {
-                TextBlockKind.BULLET -> {
-                    p.color = themeColors.muted
-                    p.style = Paint.Style.FILL
-                    c.drawText(
-                        TextEditing.bulletSymbol(depth),
-                        contentX + 6f * density,
-                        baseline.toFloat(),
-                        p
-                    )
-                }
-                TextBlockKind.NUMBER -> {
-                    p.color = themeColors.muted
-                    p.style = Paint.Style.FILL
-                    c.drawText(
-                        "$listNumber.",
-                        contentX + 2f * density,
-                        baseline.toFloat(),
-                        p
-                    )
-                }
-                TextBlockKind.TODO -> {
-                    val size = 15f * density
-                    val left = contentX + 3f * density
-                    val rectTop = midY - size * 0.5f
-                    val rect = RectF(left, rectTop, left + size, rectTop + size)
-                    val radius = 3.5f * density
-                    if (block.checked) {
-                        p.style = Paint.Style.FILL
-                        p.color = themeColors.completed
-                        c.drawRoundRect(rect, radius, radius, p)
-                        p.style = Paint.Style.STROKE
-                        p.color = themeColors.onCompleted
-                        p.strokeWidth = 2f * density
-                        p.strokeCap = Paint.Cap.ROUND
-                        p.strokeJoin = Paint.Join.ROUND
-                        val check = Path().apply {
-                            moveTo(left + size * 0.22f, rectTop + size * 0.52f)
-                            lineTo(left + size * 0.43f, rectTop + size * 0.74f)
-                            lineTo(left + size * 0.78f, rectTop + size * 0.28f)
-                        }
-                        c.drawPath(check, p)
-                    } else {
-                        p.style = Paint.Style.STROKE
-                        p.strokeWidth = 1.5f * density
-                        p.color = themeColors.muted
-                        c.drawRoundRect(rect, radius, radius, p)
-                    }
-                }
-                TextBlockKind.TOGGLE -> {
-                    p.color = themeColors.muted
-                    p.alpha = 235
-                    p.style = Paint.Style.FILL
-                    val cx = contentX + 8f * density
-                    val s = 4.5f * density
-                    val tri = Path()
-                    if (block.collapsed) {
-                        tri.moveTo(cx - s * 0.5f, midY - s)
-                        tri.lineTo(cx + s * 0.9f, midY)
-                        tri.lineTo(cx - s * 0.5f, midY + s)
-                    } else {
-                        tri.moveTo(cx - s, midY - s * 0.5f)
-                        tri.lineTo(cx + s, midY - s * 0.5f)
-                        tri.lineTo(cx, midY + s * 0.9f)
-                    }
-                    tri.close()
-                    c.drawPath(tri, p)
-                }
-                else -> Unit
-            }
-        }
-
-        p.color = saveColor
-        p.style = saveStyle
-        p.strokeWidth = saveStroke
-        p.textSize = saveTextSize
-        p.alpha = saveAlpha
+internal fun computeParagraphSpanRange(
+    blockIndex: Int,
+    blockCount: Int,
+    blockRange: IntRange,
+    textLength: Int
+): ParagraphSpanRange? {
+    val pStart = blockRange.first.coerceIn(0, textLength)
+    val pEnd = blockRange.last.coerceIn(pStart, textLength)
+    val paraEnd = if (blockIndex < blockCount - 1) {
+        (pEnd + 1).coerceAtMost(textLength)
+    } else {
+        pEnd
     }
-
-    override fun drawBackground(
-        canvas: Canvas,
-        paint: Paint,
-        left: Int,
-        right: Int,
-        top: Int,
-        baseline: Int,
-        bottom: Int,
-        text: CharSequence,
-        start: Int,
-        end: Int,
-        lineNumber: Int
-    ) {
-        val bgArgb: Int? = when {
-            block.background != "default" -> documentColors[block.background]?.copy(alpha = 0.16f)?.toArgb()
-            block.kind == TextBlockKind.CODE -> themeColors.elevatedBg
-            block.kind == TextBlockKind.CALLOUT -> {
-                val accent = Color(calloutAccent(block.language, themeColors.link))
-                accent.copy(alpha = 0.11f).toArgb()
-            }
-            else -> null
-        }
-        if (bgArgb != null) {
-            val saveColor = paint.color
-            val saveStyle = paint.style
-            val depth = block.depth.coerceIn(0, 6)
-            val bgLeft = (left + depth * indentStepPx).toFloat()
-            paint.color = bgArgb
-            paint.style = Paint.Style.FILL
-            canvas.drawRect(bgLeft, top.toFloat(), right.toFloat(), bottom.toFloat(), paint)
-            paint.color = saveColor
-            paint.style = saveStyle
-        }
+    return when {
+        paraEnd > pStart -> ParagraphSpanRange(pStart, paraEnd, Spanned.SPAN_INCLUSIVE_EXCLUSIVE)
+        textLength == 0 && blockCount == 1 -> ParagraphSpanRange(0, 0, Spanned.SPAN_INCLUSIVE_INCLUSIVE)
+        else -> null
     }
+}
 
-    private fun calloutAccent(lang: String, fallback: Int): Int = when (lang.lowercase()) {
-        "tip" -> 0xFF31845B.toInt()
-        "warning" -> 0xFFD66B19.toInt()
-        "danger" -> 0xFFE05252.toInt()
-        "info" -> 0xFF4C8BF5.toInt()
-        else -> fallback
-    }
+private class DocLeadingMarginSpan(marginPx: Int) : LeadingMarginSpan.Standard(marginPx), DocRenderSpan
+
+private fun calloutAccent(lang: String, fallback: Int): Int = when (lang.lowercase()) {
+    "tip" -> 0xFF31845B.toInt()
+    "warning" -> 0xFFD66B19.toInt()
+    "danger" -> 0xFFE05252.toInt()
+    "info" -> 0xFF4C8BF5.toInt()
+    else -> fallback
 }
 
 private data class DecorationPalette(
@@ -351,6 +200,11 @@ private class ContinuousEditText(context: Context) : EditText(context) {
     private var downRawY = 0f
     private var downBlockIndex = -1
     private var isPrefixTap = false
+    private var currentListNumbers: IntArray = IntArray(0)
+    private val decorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val clipRect = Rect()
+    private val scratchRectF = RectF()
+    private val scratchPath = Path()
 
     init {
         layoutParams = ViewGroup.LayoutParams(
@@ -519,6 +373,7 @@ private class ContinuousEditText(context: Context) : EditText(context) {
             ctrl && keyCode == KeyEvent.KEYCODE_U -> { onKeyAction(RunKeyAction.Underline); return true }
             ctrl && keyCode == KeyEvent.KEYCODE_K -> { onKeyAction(RunKeyAction.Link); return true }
             ctrl && keyCode == KeyEvent.KEYCODE_F -> { onKeyAction(RunKeyAction.Find); return true }
+            ctrl && (keyCode == KeyEvent.KEYCODE_P || keyCode == KeyEvent.KEYCODE_O) -> { onKeyAction(RunKeyAction.QuickSwitcher); return true }
             ctrl && keyCode == KeyEvent.KEYCODE_Z -> {
                 onKeyAction(if (event.isShiftPressed) RunKeyAction.Redo else RunKeyAction.Undo)
                 return true
@@ -630,6 +485,13 @@ private class ContinuousEditText(context: Context) : EditText(context) {
         editable.getSpans(0, len, DocRenderSpan::class.java).forEach { editable.removeSpan(it) }
 
         val matchByBlock = if (findMatches.isEmpty()) emptyMap() else findMatches.groupBy { it.blockId }
+        val nums = IntArray(blocks.size)
+        for (i in blocks.indices) {
+            nums[i] = if (blocks[i].kind == TextBlockKind.NUMBER) {
+                TextEditing.number(allBlocks, blocks[i].id)
+            } else 1
+        }
+        currentListNumbers = nums
 
         for (i in blocks.indices) {
             val block = blocks[i]
@@ -641,29 +503,19 @@ private class ContinuousEditText(context: Context) : EditText(context) {
             } else {
                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
             }
-            val paraFlags = if (pStart == pEnd) {
-                Spannable.SPAN_INCLUSIVE_INCLUSIVE
-            } else {
-                Spannable.SPAN_INCLUSIVE_EXCLUSIVE
-            }
+            val paraRange = computeParagraphSpanRange(i, blocks.size, r, len)
+            val leadingMarginPx = block.depth.coerceIn(0, 6) * indentStepPx + prefixWidthFor(block.kind)
 
-            // Paragraph margin/decoration span (keep strictly within pStart..pEnd so trailing empty lines never inherit the previous paragraph's bullet/indent).
-            val listNum = if (block.kind == TextBlockKind.NUMBER) {
-                TextEditing.number(allBlocks, block.id)
-            } else 1
-            editable.setSpan(
-                ParagraphDecorationSpan(
-                    block = block,
-                    listNumber = listNum,
-                    indentStepPx = indentStepPx,
-                    prefixWidthPx = prefixWidthFor(block.kind),
-                    themeColors = colors,
-                    density = densityScale
-                ),
-                pStart,
-                pEnd,
-                paraFlags
-            )
+            // Layout-only leading margin span scoped to non-empty paragraph ranges (including trailing '\n' for non-final blocks)
+            // so Android's Layout never leaks paragraph styles onto adjacent blank lines.
+            if (paraRange != null && leadingMarginPx > 0) {
+                editable.setSpan(
+                    DocLeadingMarginSpan(leadingMarginPx),
+                    paraRange.start,
+                    paraRange.end,
+                    paraRange.flags
+                )
+            }
 
             // Alignment span.
             val align = when (block.alignment) {
@@ -671,8 +523,8 @@ private class ContinuousEditText(context: Context) : EditText(context) {
                 "right" -> Layout.Alignment.ALIGN_OPPOSITE
                 else -> Layout.Alignment.ALIGN_NORMAL
             }
-            if (align != Layout.Alignment.ALIGN_NORMAL) {
-                editable.setSpan(DocAlignmentSpan(align), pStart, pEnd, paraFlags)
+            if (align != Layout.Alignment.ALIGN_NORMAL && paraRange != null) {
+                editable.setSpan(DocAlignmentSpan(align), paraRange.start, paraRange.end, paraRange.flags)
             }
 
             // Block-level typography & color.
@@ -737,7 +589,14 @@ private class ContinuousEditText(context: Context) : EditText(context) {
                         }
                     }
                     val customFg = sp.color?.let { documentColors[it]?.toArgb() }
-                    if (customFg != null) {
+                    val isWikilink = !sp.linkedDocId.isNullOrBlank()
+                    if (isWikilink) {
+                        editable.setSpan(DocForegroundSpan(customFg ?: colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        if (sp.highlight == null && !sp.code) {
+                            editable.setSpan(DocBackgroundSpan(colors.link and 0x00FFFFFF or 0x1F000000), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                        }
+                    } else if (customFg != null) {
                         editable.setSpan(DocForegroundSpan(customFg), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     } else if (!sp.linkUrl.isNullOrBlank()) {
                         editable.setSpan(DocForegroundSpan(colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -754,8 +613,7 @@ private class ContinuousEditText(context: Context) : EditText(context) {
                             activeFindMatch.blockId == m.blockId &&
                             activeFindMatch.start == m.start &&
                             activeFindMatch.end == m.end &&
-                            activeFindMatch.columnIndex == null &&
-                            activeFindMatch.tableRow == null
+                            activeFindMatch.columnIndex == null
                         editable.setSpan(
                             DocBackgroundSpan(if (isActive) colors.findHighlightActive else colors.findHighlight),
                             s,
@@ -767,6 +625,202 @@ private class ContinuousEditText(context: Context) : EditText(context) {
             }
         }
         invalidate()
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        val lay = layout
+        val colors = palette
+        val textLen = text?.length ?: 0
+        val canDecorate = lay != null &&
+            colors != null &&
+            currentBlocks.isNotEmpty() &&
+            currentJoined.ranges.size == currentBlocks.size &&
+            currentJoined.text.length == textLen
+
+        if (canDecorate) {
+            drawParagraphBackgrounds(canvas, lay!!, colors!!, textLen)
+        }
+        super.onDraw(canvas)
+        if (canDecorate) {
+            drawParagraphDecorations(canvas, lay!!, colors!!, textLen)
+        }
+    }
+
+    private fun drawParagraphBackgrounds(
+        canvas: Canvas,
+        lay: Layout,
+        colors: DecorationPalette,
+        textLen: Int
+    ) {
+        val contentRight = (width - totalPaddingLeft - totalPaddingRight).coerceAtLeast(lay.width).toFloat()
+        canvas.save()
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        val hasClip = canvas.getClipBounds(clipRect)
+        decorPaint.alpha = 255
+        decorPaint.style = Paint.Style.FILL
+        decorPaint.strokeCap = Paint.Cap.BUTT
+        decorPaint.strokeJoin = Paint.Join.MITER
+
+        for (i in currentBlocks.indices) {
+            val block = currentBlocks[i]
+            val bgArgb: Int = when {
+                block.background != "default" -> documentColors[block.background]?.copy(alpha = 0.16f)?.toArgb() ?: continue
+                block.kind == TextBlockKind.CODE -> colors.elevatedBg
+                block.kind == TextBlockKind.CALLOUT -> {
+                    Color(calloutAccent(block.language, colors.link)).copy(alpha = 0.11f).toArgb()
+                }
+                else -> continue
+            }
+            val r = currentJoined.ranges[i]
+            val firstLine = lay.getLineForOffset(r.first.coerceIn(0, textLen))
+            val lastLine = lay.getLineForOffset(r.last.coerceIn(0, textLen))
+            val blockTop = lay.getLineTop(firstLine).toFloat()
+            val blockBottom = lay.getLineBottom(lastLine).toFloat()
+            if (hasClip && (blockBottom < clipRect.top || blockTop > clipRect.bottom)) continue
+            val depth = block.depth.coerceIn(0, 6)
+            val bgLeft = (depth * indentStepPx).toFloat()
+            decorPaint.color = bgArgb
+            canvas.drawRect(bgLeft, blockTop, contentRight, blockBottom, decorPaint)
+        }
+        canvas.restore()
+    }
+
+    private fun drawParagraphDecorations(
+        canvas: Canvas,
+        lay: Layout,
+        colors: DecorationPalette,
+        textLen: Int
+    ) {
+        val d = densityScale
+        canvas.save()
+        canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
+        val hasClip = canvas.getClipBounds(clipRect)
+
+        for (i in currentBlocks.indices) {
+            val block = currentBlocks[i]
+            val depth = block.depth.coerceIn(0, 6)
+            val hasLeadingDecor = depth > 0 || when (block.kind) {
+                TextBlockKind.QUOTE,
+                TextBlockKind.CALLOUT,
+                TextBlockKind.BULLET,
+                TextBlockKind.NUMBER,
+                TextBlockKind.TODO,
+                TextBlockKind.TOGGLE -> true
+                else -> false
+            }
+            if (!hasLeadingDecor) continue
+
+            val r = currentJoined.ranges[i]
+            val firstLine = lay.getLineForOffset(r.first.coerceIn(0, textLen))
+            val lastLine = lay.getLineForOffset(r.last.coerceIn(0, textLen))
+            val blockTop = lay.getLineTop(firstLine).toFloat()
+            val blockBottom = lay.getLineBottom(lastLine).toFloat()
+            if (hasClip && (blockBottom < clipRect.top || blockTop > clipRect.bottom)) continue
+
+            // Faint vertical indent guide lines for every nesting level.
+            if (depth > 0) {
+                decorPaint.alpha = 255
+                decorPaint.color = colors.indentGuide
+                decorPaint.style = Paint.Style.STROKE
+                decorPaint.strokeWidth = 1f * d
+                decorPaint.strokeCap = Paint.Cap.BUTT
+                decorPaint.strokeJoin = Paint.Join.MITER
+                for (lvl in 0 until depth) {
+                    val gx = lvl * indentStepPx + (6f * d)
+                    canvas.drawLine(gx, blockTop, gx, blockBottom, decorPaint)
+                }
+            }
+
+            val contentX = (depth * indentStepPx).toFloat()
+            when (block.kind) {
+                TextBlockKind.QUOTE -> {
+                    decorPaint.alpha = 255
+                    decorPaint.color = colors.link
+                    decorPaint.style = Paint.Style.FILL
+                    canvas.drawRect(contentX + 2f * d, blockTop, contentX + 5f * d, blockBottom, decorPaint)
+                }
+                TextBlockKind.CALLOUT -> {
+                    decorPaint.alpha = 255
+                    decorPaint.color = calloutAccent(block.language, colors.link)
+                    decorPaint.style = Paint.Style.FILL
+                    canvas.drawRect(contentX + 2f * d, blockTop, contentX + 5.5f * d, blockBottom, decorPaint)
+                }
+                TextBlockKind.BULLET -> {
+                    val firstBaseline = lay.getLineBaseline(firstLine).toFloat()
+                    decorPaint.set(paint)
+                    decorPaint.alpha = 255
+                    decorPaint.color = colors.muted
+                    decorPaint.style = Paint.Style.FILL
+                    canvas.drawText(TextEditing.bulletSymbol(depth), contentX + 6f * d, firstBaseline, decorPaint)
+                }
+                TextBlockKind.NUMBER -> {
+                    val firstBaseline = lay.getLineBaseline(firstLine).toFloat()
+                    decorPaint.set(paint)
+                    decorPaint.alpha = 255
+                    decorPaint.color = colors.muted
+                    decorPaint.style = Paint.Style.FILL
+                    canvas.drawText("${currentListNumbers.getOrElse(i) { 1 }}.", contentX + 2f * d, firstBaseline, decorPaint)
+                }
+                TextBlockKind.TODO -> {
+                    val firstTop = lay.getLineTop(firstLine)
+                    val firstBottom = lay.getLineBottom(firstLine)
+                    val midY = (firstTop + firstBottom) * 0.5f
+                    val size = 15f * d
+                    val left = contentX + 3f * d
+                    val rectTop = midY - size * 0.5f
+                    scratchRectF.set(left, rectTop, left + size, rectTop + size)
+                    val radius = 3.5f * d
+                    decorPaint.alpha = 255
+                    if (block.checked) {
+                        decorPaint.style = Paint.Style.FILL
+                        decorPaint.color = colors.completed
+                        canvas.drawRoundRect(scratchRectF, radius, radius, decorPaint)
+                        decorPaint.style = Paint.Style.STROKE
+                        decorPaint.color = colors.onCompleted
+                        decorPaint.strokeWidth = 2f * d
+                        decorPaint.strokeCap = Paint.Cap.ROUND
+                        decorPaint.strokeJoin = Paint.Join.ROUND
+                        scratchPath.reset()
+                        scratchPath.moveTo(left + size * 0.22f, rectTop + size * 0.52f)
+                        scratchPath.lineTo(left + size * 0.43f, rectTop + size * 0.74f)
+                        scratchPath.lineTo(left + size * 0.78f, rectTop + size * 0.28f)
+                        canvas.drawPath(scratchPath, decorPaint)
+                    } else {
+                        decorPaint.style = Paint.Style.STROKE
+                        decorPaint.strokeWidth = 1.5f * d
+                        decorPaint.strokeCap = Paint.Cap.BUTT
+                        decorPaint.strokeJoin = Paint.Join.MITER
+                        decorPaint.color = colors.muted
+                        canvas.drawRoundRect(scratchRectF, radius, radius, decorPaint)
+                    }
+                }
+                TextBlockKind.TOGGLE -> {
+                    val firstTop = lay.getLineTop(firstLine)
+                    val firstBottom = lay.getLineBottom(firstLine)
+                    val midY = (firstTop + firstBottom) * 0.5f
+                    decorPaint.color = colors.muted
+                    decorPaint.alpha = 235
+                    decorPaint.style = Paint.Style.FILL
+                    val cx = contentX + 8f * d
+                    val s = 4.5f * d
+                    scratchPath.reset()
+                    if (block.collapsed) {
+                        scratchPath.moveTo(cx - s * 0.5f, midY - s)
+                        scratchPath.lineTo(cx + s * 0.9f, midY)
+                        scratchPath.lineTo(cx - s * 0.5f, midY + s)
+                    } else {
+                        scratchPath.moveTo(cx - s, midY - s * 0.5f)
+                        scratchPath.lineTo(cx + s, midY - s * 0.5f)
+                        scratchPath.lineTo(cx, midY + s * 0.9f)
+                    }
+                    scratchPath.close()
+                    canvas.drawPath(scratchPath, decorPaint)
+                    decorPaint.alpha = 255
+                }
+                else -> Unit
+            }
+        }
+        canvas.restore()
     }
 }
 
@@ -792,6 +846,9 @@ fun ContinuousTextRunEditor(
     onSlashQueryChanged: (blockId: String, query: String?) -> Unit,
     onKeyAction: (RunKeyAction) -> Unit,
     onDeleteBlock: (blockId: String) -> Unit = {},
+    wikilinkInsertRequest: WikilinkInsertRequest = WikilinkInsertRequest("", 0, 0, "", "", seq = 0),
+    onWikilinkQueryChanged: (runKey: String, trigger: WikilinkTrigger?) -> Unit = { _, _ -> },
+    onFocused: () -> Unit = {},
     autoCorrectEnabled: Boolean = true,
     modifier: Modifier = Modifier
 ) {
@@ -810,6 +867,8 @@ fun ContinuousTextRunEditor(
     val latestOnSpecial by rememberUpdatedState(onSpecialAction)
     val latestOnSel by rememberUpdatedState(onSelectionChanged)
     val latestOnSlash by rememberUpdatedState(onSlashQueryChanged)
+    val latestOnWikilink by rememberUpdatedState(onWikilinkQueryChanged)
+    val latestOnFocused by rememberUpdatedState(onFocused)
     val latestOnSwipeIndent by rememberUpdatedState(onSwipeIndent)
     val latestOnIndentSelection by rememberUpdatedState(onIndentSelection)
     val latestFindMatches by rememberUpdatedState(findMatches)
@@ -817,6 +876,7 @@ fun ContinuousTextRunEditor(
 
     var viewRef by remember(runKey) { mutableStateOf<ContinuousEditText?>(null) }
     var lastFormatSeq by remember(runKey) { mutableIntStateOf(0) }
+    var lastWikilinkSeq by remember(runKey) { mutableIntStateOf(0) }
     var pendingTypingStyle by remember(runKey) { mutableStateOf(InlineStyle()) }
     var typingStylePinned by remember(runKey) { mutableStateOf(false) }
     var lastCursorPos by remember(runKey) { mutableIntStateOf(-1) }
@@ -865,6 +925,7 @@ fun ContinuousTextRunEditor(
         val focusedBlock = blocks.getOrNull(focusIdx)
         val focusedId = focusedBlock?.id.orEmpty()
         val linkInfo = if (clampedS == clampedE) ContinuousRunCodec.linkAtOffset(blocks, clampedS) else null
+        val wikilinkInfo = if (clampedS == clampedE) ContinuousRunCodec.wikilinkAtOffset(blocks, clampedS) else null
         latestOnSel(
             RunSelectionState(
                 runKey = runKey,
@@ -873,13 +934,57 @@ fun ContinuousTextRunEditor(
                 activeStyle = style,
                 focusedBlockId = focusedId,
                 selectedBlockIds = selectedBlockIds,
-                linkAtCursor = linkInfo
+                linkAtCursor = linkInfo,
+                wikilinkAtCursor = wikilinkInfo
             )
         )
         if (focusedBlock != null && focusedBlock.text.startsWith('/') && !focusedBlock.text.contains(' ') && focusedBlock.text.length <= 20) {
             latestOnSlash(focusedBlock.id, focusedBlock.text)
         } else {
             latestOnSlash(focusedId, null)
+        }
+        val wlTrigger = if (clampedS == clampedE) ContinuousRunCodec.detectWikilinkQuery(blocks, clampedS) else null
+        latestOnWikilink(runKey, wlTrigger)
+    }
+
+    LaunchedEffect(wikilinkInsertRequest.seq) {
+        val et = viewRef ?: return@LaunchedEffect
+        if (wikilinkInsertRequest.runKey != runKey || wikilinkInsertRequest.seq == 0 || wikilinkInsertRequest.seq == lastWikilinkSeq) {
+            return@LaunchedEffect
+        }
+        lastWikilinkSeq = wikilinkInsertRequest.seq
+        val blocks = latestRunBlocks
+        val res = ContinuousRunCodec.insertWikilink(
+            blocks = blocks,
+            globalStart = wikilinkInsertRequest.globalStart,
+            globalEnd = wikilinkInsertRequest.globalEnd,
+            targetDocId = wikilinkInsertRequest.targetDocId,
+            targetTitle = wikilinkInsertRequest.targetTitle
+        )
+        if (res.blocks != blocks) {
+            val nextJoined = ContinuousRunCodec.join(res.blocks)
+            val updatedAll = ContinuousRunCodec.replaceRunBlocks(latestAllBlocks, blocks, res.blocks)
+            pendingTypingStyle = InlineStyle()
+            typingStylePinned = false
+            et.activeTypingStyle = InlineStyle()
+            et.currentBlocks = res.blocks
+            et.allDocBlocks = updatedAll
+            et.currentJoined = nextJoined
+            et.isProgrammaticUpdate = true
+            et.setText(nextJoined.text)
+            val sel = (res.newSelection?.last ?: nextJoined.text.length).coerceIn(0, nextJoined.text.length)
+            runCatching { et.setSelection(sel) }
+            et.applyRenderSpans(res.blocks, updatedAll, nextJoined, latestPalette, latestFindMatches, latestActiveMatch)
+            et.lastRenderedBlocks = res.blocks
+            et.lastRenderedAllBlocks = updatedAll
+            et.lastRenderedPalette = latestPalette
+            et.lastRenderedFontTag = latestFontTag
+            et.lastRenderedFindMatches = latestFindMatches
+            et.lastRenderedActiveMatch = latestActiveMatch
+            et.isProgrammaticUpdate = false
+            lastCursorPos = sel
+            latestOnChanged(blocks, res.blocks)
+            reportSelection(et, res.blocks, sel, sel)
         }
     }
 
@@ -1062,6 +1167,7 @@ fun ContinuousTextRunEditor(
 
                 setOnFocusChangeListener { _, hasFocus ->
                     if (hasFocus) {
+                        latestOnFocused()
                         reportSelection(this, this.currentBlocks, selectionStart, selectionEnd)
                     }
                 }

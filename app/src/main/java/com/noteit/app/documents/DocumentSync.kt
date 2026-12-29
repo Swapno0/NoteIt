@@ -2,6 +2,8 @@ package com.noteit.app.documents
 
 import com.noteit.app.sync.GoogleDriveApiClient
 import com.noteit.app.sync.RemoteDriveItem
+import com.noteit.app.sync.SyncMetadataStore
+import com.noteit.app.sync.revision
 import kotlinx.coroutines.*
 import kotlinx.serialization.encodeToString
 import java.io.File
@@ -11,7 +13,8 @@ import java.util.UUID
 class DocumentSync(
     private val store: DocumentStore,
     private val api: GoogleDriveApiClient,
-    private val folderStore: DocumentFolderStore? = null
+    private val folderStore: DocumentFolderStore? = null,
+    private val syncMeta: SyncMetadataStore? = null
 ) {
     companion object {
         const val FOLDERS_KIND = "document_folders"
@@ -19,19 +22,37 @@ class DocumentSync(
         const val FOLDERS_NOTEIT_ID = "document_folders_index"
     }
 
-    suspend fun sync(token: String, items: List<RemoteDriveItem>, canContinue: () -> Boolean): Int {
+    private fun attachmentMimeType(name: String): String = when {
+        name.endsWith(".pdf") -> "application/pdf"
+        name.endsWith(".m4a") -> "audio/mp4"
+        name.endsWith(".mp3") -> "audio/mpeg"
+        name.endsWith(".wav") -> "audio/wav"
+        name.endsWith(".ogg") -> "audio/ogg"
+        name.endsWith(".aac") -> "audio/aac"
+        name.endsWith(".png") -> "image/png"
+        name.endsWith(".webp") -> "image/webp"
+        else -> "image/jpeg"
+    }
+
+    suspend fun sync(
+        token: String,
+        items: List<RemoteDriveItem>,
+        canContinue: () -> Boolean,
+        archivedPurgedDocIds: Set<String> = emptySet()
+    ): Int {
         fun checkActive() { check(canContinue()) { "Document sync paused while editing" } }
         store.scope.async { }.await() // Drain queued local saves before taking a snapshot.
         checkActive()
-        store.refresh()
+        if (!store.loaded.value) store.refresh()
         var syncedCount = 0
         syncedCount += syncFolders(token, items, canContinue)
         val media = items.filter { !it.trashed && it.itemKind == "document_attachment" }.associateBy { it.name }.toMutableMap()
         val mediaByDoc = items.filter { !it.trashed && it.itemKind == "document_attachment" }.groupBy { it.noteItId }
         val grouped = items.filter { !it.trashed && it.itemKind == "text_document" && it.name.split('.').size == 5 }.groupBy { it.noteItId }
-        val remotePurged = items.filter { !it.trashed }
+        val remoteLoosePurged = items.filter { !it.trashed }
             .mapNotNull { DocumentRevisions.parsePurgeDocId(it.name, it.itemKind, it.noteItId) }
             .toSet()
+        val remotePurged = remoteLoosePurged + archivedPurgedDocIds
         val localPurged = store.purgedIds()
         for (id in localPurged - remotePurged) {
             checkActive()
@@ -42,14 +63,25 @@ class DocumentSync(
             syncedCount++
         }
         val allPurged = localPurged + remotePurged
-        val liveLocalAttachments = if (allPurged.isNotEmpty()) {
+        val existingLocalDocIds = store.existingDocumentIds()
+        val activePurgeTargets = allPurged.filter { id ->
+            grouped[id].orEmpty().isNotEmpty() ||
+                mediaByDoc[id].orEmpty().isNotEmpty() ||
+                id in existingLocalDocIds ||
+                (id in remoteLoosePurged && id !in localPurged)
+        }
+        val needsPurgeWork = activePurgeTargets.any { id ->
+            grouped[id].orEmpty().isNotEmpty() || mediaByDoc[id].orEmpty().isNotEmpty() || id in existingLocalDocIds
+        }
+        val liveLocalAttachments = if (needsPurgeWork) {
             store.referencedAttachmentsExcluding(allPurged)
         } else {
             emptySet()
         }
-        for (id in allPurged) {
+        for (id in activePurgeTargets) {
             checkActive()
-            if (id !in localPurged && store.file(id).exists()) {
+            val existsLocally = id in existingLocalDocIds
+            if (id !in localPurged && existsLocally) {
                 val local = runCatching { store.load(id) }.getOrNull()
                 val base = store.syncPrefs.getString("base-$id", null)
                 if (local != null && !local.deleted && local.revision != base) {
@@ -67,7 +99,7 @@ class DocumentSync(
                     }
                 }
             }
-            val safeAttachments = if (id !in localPurged && store.file(id).exists()) {
+            val safeAttachments = if (id !in localPurged && existsLocally) {
                 store.referencedAttachmentsExcluding(allPurged)
             } else {
                 liveLocalAttachments
@@ -85,27 +117,21 @@ class DocumentSync(
                     }
                 }
             }
-            if (id !in localPurged || store.file(id).exists()) {
-                store.deleteDocumentPermanently(id, notify = false)
+            if (existsLocally || (id in remoteLoosePurged && id !in localPurged)) {
+                store.deleteDocumentPermanently(
+                    id,
+                    notify = false,
+                    recordLocalPurge = id !in archivedPurgedDocIds
+                )
             }
         }
-        suspend fun upload(doc: TextDocument, parent: String) {
+        suspend fun upload(doc: TextDocument, parent: String): String {
             for (name in doc.blocks.mapNotNull { it.attachment }.distinct()) {
                 checkActive()
                 if (name !in media) {
                     val file = store.attachment(name)
                     check(file.exists()) { "Missing attachment $name; document kept locally" }
-                    val mimeType = when {
-                        name.endsWith(".pdf") -> "application/pdf"
-                        name.endsWith(".m4a") -> "audio/mp4"
-                        name.endsWith(".mp3") -> "audio/mpeg"
-                        name.endsWith(".wav") -> "audio/wav"
-                        name.endsWith(".ogg") -> "audio/ogg"
-                        name.endsWith(".aac") -> "audio/aac"
-                        name.endsWith(".png") -> "image/png"
-                        name.endsWith(".webp") -> "image/webp"
-                        else -> "image/jpeg"
-                    }
+                    val mimeType = attachmentMimeType(name)
                     media[name] = api.uploadAppDataFileFromFile(token, null, name, mimeType, file,
                         mapOf("noteit_kind" to "document_attachment", "noteit_id" to doc.id), canContinue = canContinue)
                 }
@@ -127,6 +153,7 @@ class DocumentSync(
             store.recordSyncedRevision(doc.id, doc.revision)
             store.recordKnownRevision(doc.id, doc.revision)
             checkActive()
+            return name
         }
         suspend fun download(item: RemoteDriveItem): TextDocument {
             checkActive()
@@ -152,7 +179,8 @@ class DocumentSync(
                 return doc
             } finally { temp.delete() }
         }
-        val ids = (store.summaries.value.map { it.id } + grouped.keys.filterNotNull()).distinct()
+        val summariesById = store.summaries.value.associateBy { it.id }
+        val ids = (summariesById.keys + grouped.keys.filterNotNull()).distinct()
         for (id in ids) {
             if (id in allPurged) continue
             checkActive()
@@ -162,11 +190,21 @@ class DocumentSync(
             val heads = remote.filter { it.name in headNames }
                 .distinctBy { it.name }
                 .sortedWith(compareBy<RemoteDriveItem>({ it.modifiedTimeMs }, { it.name }))
-            val local = if (store.file(id).exists()) store.load(id) else null
             val base = store.syncPrefs.getString("base-$id", null)
-            val knownRevs = store.knownRevisions(id)
             val winner = heads.lastOrNull()
             val winnerRevision = winner?.name?.split('.')?.get(2)
+            val summary = summariesById[id]
+            if (summary != null &&
+                winner != null &&
+                heads.size == 1 &&
+                summary.revision == winnerRevision &&
+                base == winnerRevision &&
+                DocumentRevisions.prunableAncestors(remote, winner.name).isEmpty()
+            ) {
+                continue
+            }
+            val local = if (store.file(id).exists()) store.load(id) else null
+            val knownRevs = store.knownRevisions(id)
             if (winner == null) { if (local != null) upload(local, "root"); continue }
             // Every competing head is preserved as a deterministic conflict copy, never silently discarded.
             for (head in heads.dropLast(1)) {
@@ -179,13 +217,18 @@ class DocumentSync(
                 }
             }
             var winnerDownloaded = false
+            var downloadedRev: String? = null
             if (local != null && local.revision != base && local.revision != winnerRevision) {
                 if (DocumentRevisions.isKnownAncestor(base, winnerRevision, knownRevs)) {
-                    upload(local, heads.joinToString("+") { it.name.split('.')[2] })
+                    val uploadedName = upload(local, heads.joinToString("+") { it.name.split('.')[2] })
+                    DocumentRevisions.prunableAncestors(remote, uploadedName).forEach { old ->
+                        runCatching { api.deleteFilePermanently(token, old.id) }
+                    }
                     continue
                 }
                 val downloaded = download(winner)
                 winnerDownloaded = true
+                downloadedRev = downloaded.revision
                 checkActive()
                 if (!local.sameContentAs(downloaded)) {
                     val copyId = DocumentRevisions.conflictId("$id:${local.revision}")
@@ -201,6 +244,7 @@ class DocumentSync(
             }
             if (!winnerDownloaded && local?.revision != winnerRevision) {
                 val downloaded = download(winner)
+                downloadedRev = downloaded.revision
                 checkActive()
                 store.save(downloaded, false)
                 if (winnerRevision != null) {
@@ -215,8 +259,8 @@ class DocumentSync(
                 upload(resolved, heads.joinToString("+") { it.name.split('.')[2] })
             } else {
                 store.recordSyncedRevision(id, winnerRevision)
-                val settledLocal = store.load(id)
-                if (settledLocal.revision == winnerRevision) {
+                val settledRev = downloadedRev ?: local?.revision
+                if (settledRev == winnerRevision) {
                     DocumentRevisions.prunableAncestors(remote, winner.name).forEach { old ->
                         runCatching { api.deleteFilePermanently(token, old.id) }
                     }
@@ -242,6 +286,20 @@ class DocumentSync(
         val remoteMeta = items
             .filter { !it.trashed && (it.itemKind == FOLDERS_KIND || it.name == FOLDERS_FILE_NAME) }
             .maxByOrNull { it.modifiedTimeMs }
+        val remoteRev = remoteMeta?.revision
+        val lastRev = syncMeta?.getDocumentFoldersRevision()
+        val hasLocalData = local.folders.isNotEmpty() || local.orders.isNotEmpty()
+        val localDirty = syncMeta?.isDocumentFoldersDirty() == true || (hasLocalData && remoteMeta == null)
+        val remoteChanged = remoteMeta != null &&
+            SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = true)
+
+        if (!localDirty && !remoteChanged) {
+            if (remoteMeta != null && lastRev == null) {
+                syncMeta?.setDocumentFoldersRevision(remoteRev)
+            }
+            return 0
+        }
+
         val remote = if (remoteMeta != null) {
             val temp = File(store.root, "download-folders-${UUID.randomUUID()}.tmp")
             try {
@@ -256,7 +314,7 @@ class DocumentSync(
             }
         } else null
 
-        if (local.folders.isEmpty() && local.orders.isEmpty() && remote == null) return 0
+        if (!hasLocalData && remote == null) return 0
 
         val merged = if (remote != null) DocumentFolderLogic.mergePayloads(local, remote) else local
         if (merged != local) {
@@ -266,7 +324,7 @@ class DocumentSync(
         if (shouldUpload && (merged.folders.isNotEmpty() || merged.orders.isNotEmpty())) {
             checkActive()
             val bytes = store.json.encodeToString(merged).toByteArray(Charsets.UTF_8)
-            api.uploadAppDataFile(
+            val uploaded = api.uploadAppDataFile(
                 token = token,
                 existingFileId = remoteMeta?.id,
                 name = FOLDERS_FILE_NAME,
@@ -277,7 +335,13 @@ class DocumentSync(
                     "noteit_id" to FOLDERS_NOTEIT_ID
                 )
             )
+            syncMeta?.setDocumentFoldersRevision(uploaded.revision)
+            syncMeta?.clearDocumentFoldersDirty()
             return 1
+        }
+        if (remoteMeta != null) {
+            syncMeta?.setDocumentFoldersRevision(remoteRev)
+            syncMeta?.clearDocumentFoldersDirty()
         }
         return if (merged != local) 1 else 0
     }

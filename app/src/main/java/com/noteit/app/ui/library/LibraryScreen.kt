@@ -61,6 +61,7 @@ import androidx.compose.material.icons.filled.PictureAsPdf
 import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.RestoreFromTrash
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.outlined.PictureAsPdf
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarOutline
 import androidx.compose.material.icons.filled.UploadFile
@@ -75,6 +76,7 @@ import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
@@ -129,6 +131,7 @@ import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncStatus
+import com.noteit.app.pdf.BatchFileExporter
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.components.ConfirmDeleteDialog
 import com.noteit.app.ui.components.SyncStatusDot
@@ -259,6 +262,9 @@ fun LibraryScreen(
     }
 
     var pendingSavePdfId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingBatchPdfIds by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
+    var showBatchPdfMenu by remember { mutableStateOf(false) }
+    val batchExportProgress by viewModel.batchExportProgress.collectAsState()
 
     val savePdfLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
@@ -267,6 +273,17 @@ fun LibraryScreen(
         pendingSavePdfId = null
         if (uri != null && targetId != null) {
             viewModel.saveNotebookPdfToUri(targetId, uri)
+        }
+    }
+
+    val batchPdfTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        val ids = pendingBatchPdfIds
+        pendingBatchPdfIds = emptyList()
+        if (treeUri != null && ids.isNotEmpty()) {
+            viewModel.downloadNotebooksPdfToTree(ids, treeUri)
+            exitSelectionMode()
         }
     }
 
@@ -409,58 +426,122 @@ fun LibraryScreen(
                                         Text("Delete Forever", color = MaterialTheme.colorScheme.error)
                                     }
                                 } else {
-                                    if (selectedNotebookIds.isEmpty() && selectedFolderIds.size == 1) {
-                                        TextButton(onClick = {
-                                            renameFolderTarget = state.childFolders.firstOrNull { it.id in selectedFolderIds }
-                                            exitSelectionMode()
-                                        }) {
-                                            Icon(Icons.Default.DriveFileRenameOutline, null, Modifier.size(18.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Rename")
-                                        }
-                                    }
-                                    val canMoveAny = selectedFolderIds.isNotEmpty() || selectedNotebooks.any { !it.isDatabaseNotebook }
-                                    TextButton(
-                                        enabled = canMoveAny,
-                                        onClick = { showBulkMoveDialog = true }
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterHorizontally),
+                                        verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Move")
-                                    }
-                                    if (selectedNotebookIds.isNotEmpty()) {
-                                        val allFav = selectedNotebooks.isNotEmpty() && selectedNotebooks.all { it.isFavorite }
-                                        TextButton(onClick = {
-                                            viewModel.setFavoriteForNotebooks(selectedNotebookIds, !allFav)
-                                            exitSelectionMode()
-                                        }) {
+                                        if (selectedNotebookIds.isEmpty() && selectedFolderIds.size == 1) {
+                                            TextButton(
+                                                onClick = {
+                                                    renameFolderTarget = state.childFolders.firstOrNull { it.id in selectedFolderIds }
+                                                    exitSelectionMode()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Icon(Icons.Default.DriveFileRenameOutline, null, Modifier.size(18.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Rename", maxLines = 1)
+                                            }
+                                        }
+                                        val canMoveAny = selectedFolderIds.isNotEmpty() || selectedNotebooks.any { !it.isDatabaseNotebook }
+                                        TextButton(
+                                            enabled = canMoveAny,
+                                            onClick = { showBulkMoveDialog = true },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(Icons.AutoMirrored.Filled.DriveFileMove, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Move", maxLines = 1)
+                                        }
+                                        if (selectedNotebookIds.isNotEmpty()) {
+                                            val pdfIds = selectedNotebooks.map { it.id }
+                                            val pdfLabel = if (selectedFolderIds.isNotEmpty()) "PDF (${pdfIds.size})" else "PDF"
+                                            Box {
+                                                TextButton(
+                                                    enabled = batchExportProgress == null,
+                                                    onClick = {
+                                                        if (BatchFileExporter.canSaveDirectlyToDownloads()) {
+                                                            showBatchPdfMenu = true
+                                                        } else {
+                                                            pendingBatchPdfIds = pdfIds
+                                                            batchPdfTreeLauncher.launch(null)
+                                                        }
+                                                    },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                                ) {
+                                                    Icon(Icons.Outlined.PictureAsPdf, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(pdfLabel, maxLines = 1)
+                                                }
+                                                DropdownMenu(
+                                                    expanded = showBatchPdfMenu,
+                                                    onDismissRequest = { showBatchPdfMenu = false }
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = { Text("Save to Downloads/NoteIt") },
+                                                        leadingIcon = { Icon(Icons.Default.Download, null, Modifier.size(18.dp)) },
+                                                        onClick = {
+                                                            showBatchPdfMenu = false
+                                                            viewModel.downloadNotebooksPdfToDownloads(pdfIds)
+                                                            exitSelectionMode()
+                                                        }
+                                                    )
+                                                    DropdownMenuItem(
+                                                        text = { Text("Choose folder…") },
+                                                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.DriveFileMove, null, Modifier.size(18.dp)) },
+                                                        onClick = {
+                                                            showBatchPdfMenu = false
+                                                            pendingBatchPdfIds = pdfIds
+                                                            batchPdfTreeLauncher.launch(null)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                            val allFav = selectedNotebooks.isNotEmpty() && selectedNotebooks.all { it.isFavorite }
+                                            TextButton(
+                                                onClick = {
+                                                    viewModel.setFavoriteForNotebooks(selectedNotebookIds, !allFav)
+                                                    exitSelectionMode()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Icon(
+                                                    if (allFav) Icons.Default.Star else Icons.Default.StarOutline,
+                                                    contentDescription = null,
+                                                    tint = if (allFav) WarningAmber else MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(18.dp)
+                                                )
+                                                Spacer(Modifier.width(4.dp))
+                                                Text(if (allFav) "Unstar" else "Star", maxLines = 1)
+                                            }
+                                            TextButton(
+                                                onClick = {
+                                                    viewModel.duplicateNotebooks(selectedNotebookIds)
+                                                    exitSelectionMode()
+                                                },
+                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                            ) {
+                                                Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
+                                                Spacer(Modifier.width(4.dp))
+                                                Text("Duplicate", maxLines = 1)
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = { showBulkDeleteConfirm = true },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                                        ) {
                                             Icon(
-                                                if (allFav) Icons.Default.Star else Icons.Default.StarOutline,
+                                                Icons.Default.Delete,
                                                 contentDescription = null,
-                                                tint = if (allFav) WarningAmber else MaterialTheme.colorScheme.onSurface,
+                                                tint = MaterialTheme.colorScheme.error,
                                                 modifier = Modifier.size(18.dp)
                                             )
                                             Spacer(Modifier.width(4.dp))
-                                            Text(if (allFav) "Unstar" else "Star")
+                                            Text("Delete", color = MaterialTheme.colorScheme.error, maxLines = 1)
                                         }
-                                        TextButton(onClick = {
-                                            viewModel.duplicateNotebooks(selectedNotebookIds)
-                                            exitSelectionMode()
-                                        }) {
-                                            Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(18.dp))
-                                            Spacer(Modifier.width(4.dp))
-                                            Text("Duplicate")
-                                        }
-                                    }
-                                    TextButton(onClick = { showBulkDeleteConfirm = true }) {
-                                        Icon(
-                                            Icons.Default.Delete,
-                                            contentDescription = null,
-                                            tint = MaterialTheme.colorScheme.error,
-                                            modifier = Modifier.size(18.dp)
-                                        )
-                                        Spacer(Modifier.width(4.dp))
-                                        Text("Delete", color = MaterialTheme.colorScheme.error)
                                     }
                                 }
                             }
@@ -541,6 +622,52 @@ fun LibraryScreen(
                                 onSettings = onOpenSettings,
                                 onEmptyTrash = { confirmEmptyTrash = true }
                             )
+                        }
+                    }
+
+                    // Batch PDF export progress banner
+                    batchExportProgress?.let { progress ->
+                        val currentIndex = (progress.completed + 1).coerceAtMost(progress.total)
+                        val fraction = if (progress.total > 0) {
+                            (progress.completed.toFloat() / progress.total.toFloat()).coerceIn(0f, 1f)
+                        } else 0f
+                        Surface(
+                            color = MaterialTheme.colorScheme.secondaryContainer,
+                            shape = MaterialTheme.shapes.medium,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 8.dp)
+                        ) {
+                            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        Icons.Outlined.PictureAsPdf,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        "Downloading ${progress.formatLabel} ($currentIndex/${progress.total}): ${progress.currentTitle}",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    TextButton(
+                                        onClick = { viewModel.cancelBatchExport() },
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Cancel")
+                                    }
+                                }
+                                Spacer(Modifier.height(4.dp))
+                                LinearProgressIndicator(
+                                    progress = { fraction },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
                         }
                     }
 

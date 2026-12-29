@@ -16,9 +16,18 @@ import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
 import com.noteit.app.model.PageSizes
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.pdf.BatchExportDestination
+import com.noteit.app.pdf.BatchExportNaming
+import com.noteit.app.pdf.BatchExportProgress
+import com.noteit.app.pdf.BatchFileExporter
+import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.sync.SyncUiState
 import com.noteit.app.update.UpdateCheckState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -89,6 +98,9 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     private val _searchQuery = MutableStateFlow("")
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
+    private val _batchExportProgress = MutableStateFlow<BatchExportProgress?>(null)
+    val batchExportProgress: StateFlow<BatchExportProgress?> = _batchExportProgress.asStateFlow()
+    private var batchExportJob: Job? = null
     val updateState: StateFlow<UpdateCheckState> = container.appUpdateManager.state
 
     init {
@@ -550,6 +562,85 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             val pages = repo.getPages(notebookId)
             val ok = container.pdfExportManager.exportToUri(nb, pages, uri)
             _statusMessage.value = if (ok) "Saved as PDF" else "Could not save PDF"
+        }
+    }
+
+    fun cancelBatchExport() {
+        batchExportJob?.cancel()
+    }
+
+    fun downloadNotebooksPdfToDownloads(notebookIds: List<String>) {
+        startBatchPdfExport(notebookIds, BatchExportDestination.DOWNLOADS, treeUri = null)
+    }
+
+    fun downloadNotebooksPdfToTree(notebookIds: List<String>, treeUri: Uri) {
+        startBatchPdfExport(notebookIds, BatchExportDestination.FOLDER, treeUri = treeUri)
+    }
+
+    private fun startBatchPdfExport(
+        notebookIds: List<String>,
+        destination: BatchExportDestination,
+        treeUri: Uri?
+    ) {
+        if (notebookIds.isEmpty()) return
+        if (batchExportJob?.isActive == true) {
+            _statusMessage.value = "PDF download already in progress"
+            return
+        }
+        val orderedIds = notebookIds.distinct()
+        batchExportJob = viewModelScope.launch {
+            val usedNames = HashSet<String>()
+            var succeeded = 0
+            var cancelled = false
+            try {
+                for ((index, id) in orderedIds.withIndex()) {
+                    ensureActive()
+                    val nb = repo.getNotebookById(id) ?: continue
+                    val displayTitle = nb.title.ifBlank { "Untitled" }
+                    _batchExportProgress.value = BatchExportProgress(
+                        completed = index,
+                        total = orderedIds.size,
+                        currentTitle = displayTitle,
+                        formatLabel = "PDF"
+                    )
+                    val pages = repo.getPages(id)
+                    val suggested = PdfExportManager.suggestedPdfFileName(nb.title, fallback = "note")
+                    val fileName = BatchExportNaming.uniqueFileName(suggested, usedNames)
+                    val ok = when (destination) {
+                        BatchExportDestination.DOWNLOADS ->
+                            BatchFileExporter.writeToDownloadsSubfolder(
+                                context = container.appContext,
+                                fileName = fileName,
+                                mimeType = "application/pdf"
+                            ) { out ->
+                                container.pdfExportManager.exportToStream(nb, pages, out, canContinue = { isActive })
+                            }
+                        BatchExportDestination.FOLDER -> {
+                            val targetTree = treeUri ?: continue
+                            BatchFileExporter.writeToTreeUri(
+                                context = container.appContext,
+                                treeUri = targetTree,
+                                fileName = fileName,
+                                mimeType = "application/pdf"
+                            ) { out ->
+                                container.pdfExportManager.exportToStream(nb, pages, out, canContinue = { isActive })
+                            }
+                        }
+                    }
+                    if (ok) succeeded++
+                }
+            } catch (_: CancellationException) {
+                cancelled = true
+            } finally {
+                _batchExportProgress.value = null
+                _statusMessage.value = BatchExportNaming.formatSummary(
+                    succeeded = succeeded,
+                    total = orderedIds.size,
+                    formatLabel = "PDF",
+                    destination = destination,
+                    cancelled = cancelled
+                )
+            }
         }
     }
 

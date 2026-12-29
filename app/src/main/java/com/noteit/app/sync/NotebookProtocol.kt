@@ -44,14 +44,26 @@ internal object NotebookHistory {
         return NotebookEvent(item.noteItId, parts[1], parts[2])
     }
 
+    fun isCoveredByArchive(event: NotebookEvent, archive: SyncHistoryArchivePayload): Boolean {
+        if (event.notebookId in archive.purgedNotebookIds) return true
+        if (event.operation == TRASH || event.operation == RESTORE) {
+            if (event.tag in archive.resolvedNotebookRestores[event.notebookId].orEmpty()) return true
+        }
+        return false
+    }
+
     suspend fun reconcile(
         local: Set<NotebookEvent>,
         items: List<RemoteDriveItem>,
+        archive: SyncHistoryArchivePayload = SyncHistoryArchivePayload.EMPTY,
         publish: suspend (NotebookEvent) -> Unit
     ): Set<NotebookEvent> {
         val remote = items.mapNotNullTo(mutableSetOf(), ::parse)
         // Publish restorations first so a locally undone deletion never briefly hides the notebook.
-        (local - remote).sortedBy { it.operation == TRASH }.forEach { publish(it) }
+        (local - remote)
+            .filterNot { isCoveredByArchive(it, archive) }
+            .sortedBy { it.operation == TRASH }
+            .forEach { publish(it) }
         return local + remote
     }
 }

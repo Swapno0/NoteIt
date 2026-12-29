@@ -174,23 +174,7 @@ class DocumentMarkdownExporter(private val context: Context) {
                         lines.add("```")
                         lines.add("")
                     }
-                    TextBlockKind.TABLE -> {
-                        val rows = if (block.tableRows.isEmpty()) TextEditing.defaultTableRows() else block.tableRows
-                        val colCount = rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 2
-                        rows.forEachIndexed { rIdx, row ->
-                            val cells = (0 until colCount).map { cIdx ->
-                                row.getOrElse(cIdx) { "" }
-                                    .replace("|", "\\|")
-                                    .replace("\r\n", "<br>")
-                                    .replace("\n", "<br>")
-                            }
-                            lines.add("| " + cells.joinToString(" | ") + " |")
-                            if (rIdx == 0) {
-                                lines.add("| " + List(colCount) { "---" }.joinToString(" | ") + " |")
-                            }
-                        }
-                        lines.add("")
-                    }
+                    TextBlockKind.TABLE -> Unit
                     TextBlockKind.PDF -> {
                         val target = block.attachment.orEmpty()
                         val label = block.text.trim().ifEmpty { "PDF attachment" }
@@ -288,7 +272,9 @@ class DocumentMarkdownExporter(private val context: Context) {
                     if (sp.underline && inner.isNotBlank() && sp.linkUrl.isNullOrBlank()) inner = "<u>$inner</u>"
                     inner
                 }
-                if (!sp.linkUrl.isNullOrBlank()) {
+                if (!sp.linkedDocId.isNullOrBlank()) {
+                    sb.append("[[").append(segment).append("]]")
+                } else if (!sp.linkUrl.isNullOrBlank()) {
                     sb.append('[').append(styled).append("](").append(sp.linkUrl).append(')')
                 } else {
                     sb.append(styled)

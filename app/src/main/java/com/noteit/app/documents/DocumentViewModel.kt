@@ -11,6 +11,55 @@ import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import java.util.UUID
 
+/** Pure JVM-testable undo/redo-safe merge rules for incoming focused Drive sync documents. */
+object DocumentSyncUndoLogic {
+    const val MAX_HISTORY_SNAPSHOTS = 15
+    const val MAX_HISTORY_CHARS = 250_000
+
+    fun shouldApplyRemote(
+        current: TextDocument?,
+        remote: TextDocument,
+        hasPendingLocalEdits: Boolean
+    ): Boolean {
+        if (current == null || current.id != remote.id || remote.deleted) return false
+        if (hasPendingLocalEdits) return false
+        if (current.sameContentAs(remote)) return false
+        return true
+    }
+
+    fun shouldRefreshRevisionOnly(
+        current: TextDocument?,
+        disk: TextDocument,
+        hasPendingLocalEdits: Boolean
+    ): Boolean {
+        if (current == null || current.id != disk.id || disk.deleted) return false
+        if (hasPendingLocalEdits) return false
+        return current.sameContentAs(disk) && current.revision != disk.revision
+    }
+
+    fun trimHistory(history: ArrayDeque<TextDocument>) {
+        while (history.size > MAX_HISTORY_SNAPSHOTS || (history.size > 1 && history.sumOf { d ->
+                d.blocks.sumOf { it.text.length + it.columns.sumOf { c -> c.length } }
+            } > MAX_HISTORY_CHARS)
+        ) {
+            history.removeFirst()
+        }
+    }
+
+    fun applyRemote(
+        current: TextDocument,
+        remote: TextDocument,
+        history: ArrayDeque<TextDocument>,
+        redo: ArrayDeque<TextDocument>
+    ): TextDocument {
+        history.addLast(current)
+        trimHistory(history)
+        redo.clear()
+        val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(remote.blocks)
+        return if (normalizedBlocks === remote.blocks) remote else remote.copy(blocks = normalizedBlocks)
+    }
+}
+
 class DocumentViewModel(private val context: Context, val store: DocumentStore) : ViewModel() {
     var document by mutableStateOf<TextDocument?>(null); private set
     var tabs by mutableStateOf(store.syncPrefs.getString("tabs", "")!!.split(',').filter { it.isNotBlank() }); private set
@@ -27,12 +76,17 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     private var loadJob: Job? = null
     var canUndo by mutableStateOf(false); private set
     var canRedo by mutableStateOf(false); private set
+    var dirtyGeneration by mutableLongStateOf(0L); private set
+    @Volatile var lastSavedGeneration: Long = 0L; private set
+    var onLocalEdit: (() -> Unit)? = null
+    var onAudioWillStart: (() -> Unit)? = null
     private val history = ArrayDeque<TextDocument>()
     private val redo = ArrayDeque<TextDocument>()
     private fun syncUndoFlags() {
         canUndo = history.isNotEmpty()
         canRedo = redo.isNotEmpty()
     }
+    fun hasPendingLocalEdits(): Boolean = saveJob?.isActive == true || dirtyGeneration > lastSavedGeneration
     private var historyAt = 0L
     private var resumeId: String? = null
     private val positions = mutableMapOf<String, Pair<Int, String?>>()
@@ -42,6 +96,8 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         leave()
         loadJob?.cancel()
         document = null
+        dirtyGeneration = 0L
+        lastSavedGeneration = 0L
         history.clear(); redo.clear(); syncUndoFlags()
         loadJob = viewModelScope.launch {
             try {
@@ -72,7 +128,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         }
     }
     fun showLibrary() {
-        leave(); loadJob?.cancel(); document = null; history.clear(); redo.clear(); syncUndoFlags()
+        leave(); loadJob?.cancel(); document = null; dirtyGeneration = 0L; lastSavedGeneration = 0L; history.clear(); redo.clear(); syncUndoFlags()
     }
     fun background() { resumeId = document?.id; showLibrary() }
     fun foreground() { resumeId?.let { resumeId = null; open(it) } }
@@ -91,36 +147,68 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         val now = android.os.SystemClock.elapsedRealtime()
         if (now - historyAt > 800) {
             history.addLast(old)
-            // Bound both snapshot count and approximate retained text; immutable blocks share unchanged objects.
-            while (history.size > 15 || history.size > 1 && history.sumOf { d ->
-                    d.blocks.sumOf { it.text.length + it.columns.sumOf { c -> c.length } }
-                } > 250_000) history.removeFirst()
+            DocumentSyncUndoLogic.trimHistory(history)
             historyAt = now
         }
         redo.clear()
         syncUndoFlags()
+        dirtyGeneration++
+        onLocalEdit?.invoke()
         document = normalized.copy(revision = UUID.randomUUID().toString(), updatedAt = System.currentTimeMillis())
         scheduleSave()
     }
     private fun scheduleSave() {
         saveJob?.cancel()
-        saveJob = viewModelScope.launch { delay(600); document?.let(store::enqueueSave) }
+        val gen = dirtyGeneration
+        saveJob = viewModelScope.launch {
+            delay(600)
+            val snap = document ?: return@launch
+            store.enqueueSave(snap) {
+                lastSavedGeneration = maxOf(lastSavedGeneration, gen)
+            }
+        }
+    }
+    fun applySyncedDocument(remote: TextDocument): Boolean {
+        val current = document ?: return false
+        if (DocumentSyncUndoLogic.shouldRefreshRevisionOnly(current, remote, hasPendingLocalEdits())) {
+            document = current.copy(revision = remote.revision, updatedAt = remote.updatedAt)
+            return true
+        }
+        if (!DocumentSyncUndoLogic.shouldApplyRemote(current, remote, hasPendingLocalEdits())) return false
+        document = DocumentSyncUndoLogic.applyRemote(current, remote, history, redo)
+        syncUndoFlags()
+        return true
+    }
+    /**
+     * Checks disk on foreground resume after background sync may have updated or purged the open document.
+     * Returns false when the document was deleted/trashed on disk so the workspace can close its pane.
+     */
+    suspend fun reloadFromDiskIfUpdated(): Boolean {
+        val current = document ?: return true
+        if (hasPendingLocalEdits()) return true
+        val disk = try {
+            store.scope.async {
+                if (!store.file(current.id).exists()) null else store.load(current.id)
+            }.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            return true
+        }
+        if (disk == null || disk.deleted) return false
+        if (document?.id == current.id && !hasPendingLocalEdits()) {
+            applySyncedDocument(disk)
+        }
+        return true
     }
     fun update(id: String, transform: (TextBlock) -> TextBlock) = change { d -> d.copy(blocks = d.blocks.map { if (it.id == id) transform(it) else it }) }
     fun add(kind: TextBlockKind = TextBlockKind.TEXT, after: String? = focusId): String {
         val colCount = TextEditing.columnCount(kind)
-        val b = when {
-            colCount > 0 -> TextBlock(
-                kind = kind,
-                columns = List(colCount) { "" },
-                columnWeights = TextEditing.defaultColumnWeights(colCount)
-            )
-            kind == TextBlockKind.TABLE -> TextBlock(
-                kind = kind,
-                tableRows = TextEditing.defaultTableRows()
-            )
-            else -> TextBlock(kind = kind)
-        }
+        val b = if (colCount > 0) TextBlock(
+            kind = kind,
+            columns = List(colCount) { "" },
+            columnWeights = TextEditing.defaultColumnWeights(colCount)
+        ) else TextBlock(kind = kind)
         change { d ->
             val index = d.blocks.indexOfFirst { it.id == after }.takeIf { it >= 0 } ?: d.blocks.lastIndex
             d.copy(blocks = d.blocks.toMutableList().apply { add(index + 1, b) })
@@ -276,11 +364,18 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun updateProperties(properties: List<DocumentProperty>) = change { doc ->
         DocumentPropertiesLogic.withProperties(doc, properties)
     }
+    fun addProperty(property: DocumentProperty) = change { doc ->
+        DocumentPropertiesLogic.withProperties(doc, doc.properties + property)
+    }
+    fun updateProperty(propId: String, transform: (DocumentProperty) -> DocumentProperty) = change { doc ->
+        val updated = doc.properties.map { if (it.id == propId) transform(it) else it }
+        DocumentPropertiesLogic.withProperties(doc, updated)
+    }
+    fun removeProperty(propId: String) = change { doc ->
+        DocumentPropertiesLogic.withProperties(doc, doc.properties.filterNot { it.id == propId })
+    }
     fun replaceRun(oldRunBlocks: List<TextBlock>, newRunBlocks: List<TextBlock>) = change { doc ->
         doc.copy(blocks = ContinuousRunCodec.replaceRunBlocks(doc.blocks, oldRunBlocks, newRunBlocks))
-    }
-    fun updateTableRows(blockId: String, rows: List<List<String>>) = update(blockId) {
-        it.copy(tableRows = rows)
     }
     fun replaceBlocks(blocks: List<TextBlock>) = change { doc ->
         doc.copy(blocks = blocks)
@@ -291,6 +386,8 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         document?.let { to.addLast(it) }
         val restored = from.removeLast()
         val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(restored.blocks)
+        dirtyGeneration++
+        onLocalEdit?.invoke()
         document = restored.copy(
             blocks = normalizedBlocks,
             revision = UUID.randomUUID().toString(),
@@ -391,6 +488,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
             (expectedDocId != null && document?.id != expectedDocId) ||
             document?.blocks?.none { it.id == id } != false
         ) return
+        onAudioWillStart?.invoke()
         stopPlayback()
         val name = "${UUID.randomUUID()}.m4a"
         val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
@@ -419,6 +517,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     }
     fun play(block: TextBlock) {
         if (playingId == block.id) { stopPlayback(); return }
+        onAudioWillStart?.invoke()
         stopRecording()
         stopPlayback()
         val name = block.attachment ?: return
@@ -433,11 +532,16 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     }
     fun stopPlayback() { player?.release(); player = null; playingId = null }
     fun leave() {
-        stopRecording(); stopPlayback(); saveJob?.cancel()
+        stopRecording(); stopPlayback()
+        val needsSave = hasPendingLocalEdits()
+        saveJob?.cancel()
+        val gen = dirtyGeneration
         document?.let {
             positions[it.id] = scrollIndex to focusId
             store.syncPrefs.edit().putInt("scroll-${it.id}", scrollIndex).putString("focus-${it.id}", focusId).apply()
-            store.enqueueSave(it)
+            if (needsSave) {
+                store.enqueueSave(it) { lastSavedGeneration = maxOf(lastSavedGeneration, gen) }
+            }
         }
     }
     override fun onCleared() { leave() }
