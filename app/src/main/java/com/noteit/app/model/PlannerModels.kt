@@ -152,12 +152,14 @@ data class SavedDatabaseView(
 
 @Serializable
 data class DatabaseSchema(
-    val properties: List<DatabaseProperty> = emptyList()
+    val properties: List<DatabaseProperty> = emptyList(),
+    val deletedPropertyIds: Set<String> = emptySet()
 )
 
 @Serializable
 data class DatabaseViewsPayload(
-    val views: List<SavedDatabaseView> = emptyList()
+    val views: List<SavedDatabaseView> = emptyList(),
+    val deletedViewIds: Set<String> = emptySet()
 )
 
 @Serializable
@@ -271,7 +273,8 @@ data class UserDatabaseExportBundle(
     val updatedAt: Long = 0L,
     val rows: List<DatabaseRowSyncRecord> = emptyList(),
     val folderId: String? = null,
-    val metaUpdatedAt: Long? = null
+    val metaUpdatedAt: Long? = null,
+    val deletedViewIds: Set<String> = emptySet()
 )
 
 @Serializable
@@ -313,16 +316,48 @@ object PlannerSerializer {
         return runCatching { json.decodeFromString<DatabaseSchema>(raw) }.getOrDefault(DatabaseSchema())
     }
 
-    fun encodeViews(views: List<SavedDatabaseView>): String = json.encodeToString(DatabaseViewsPayload(views))
+    fun decodeSchemaStrict(raw: String): DatabaseSchema {
+        if (raw.isBlank()) return DatabaseSchema()
+        return try {
+            json.decodeFromString<DatabaseSchema>(raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Corrupt database schema JSON", e)
+        }
+    }
+
+    fun encodeViews(views: List<SavedDatabaseView>): String =
+        encodeViewsPayload(DatabaseViewsPayload(views))
+    fun encodeViewsPayload(payload: DatabaseViewsPayload): String =
+        json.encodeToString(payload)
     fun decodeViews(raw: String): List<SavedDatabaseView> {
         if (raw.isBlank()) return emptyList()
         return runCatching { json.decodeFromString<DatabaseViewsPayload>(raw).views }.getOrDefault(emptyList())
     }
 
+    fun decodeViewsPayloadStrict(raw: String): DatabaseViewsPayload {
+        if (raw.isBlank()) return DatabaseViewsPayload()
+        return try {
+            json.decodeFromString<DatabaseViewsPayload>(raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Corrupt database views JSON", e)
+        }
+    }
+
+    fun decodeViewsStrict(raw: String): List<SavedDatabaseView> = decodeViewsPayloadStrict(raw).views
+
     fun encodeProps(props: Map<String, CellValue>): String = json.encodeToString(props)
     fun decodeProps(raw: String): Map<String, CellValue> {
         if (raw.isBlank() || raw == "{}") return emptyMap()
         return runCatching { json.decodeFromString<Map<String, CellValue>>(raw) }.getOrDefault(emptyMap())
+    }
+
+    fun decodePropsStrict(raw: String): Map<String, CellValue> {
+        if (raw.isBlank() || raw == "{}") return emptyMap()
+        return try {
+            json.decodeFromString<Map<String, CellValue>>(raw)
+        } catch (e: Exception) {
+            throw IllegalStateException("Corrupt database row properties JSON", e)
+        }
     }
 }
 

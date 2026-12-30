@@ -307,7 +307,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         pendingStrokeBuffer.addAll(currentTarget.key, freshCurrent)
                         val updated = previous.copy(strokes = previous.strokes + freshCurrent)
                         pageContent = updated
-                        cacheDirty = true
                         mutatedAny = true
                         onContentMutated?.invoke(previous, updated)
                     }
@@ -332,9 +331,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     // Worker-thread executor for ink-geometry hit-testing & partial erasing
-    private val eraserExecutor = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "NoteIt-InkEraser").apply { isDaemon = true }
-    }
+    private fun newEraserExecutor(): java.util.concurrent.ExecutorService =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "NoteIt-InkEraser").apply { isDaemon = true }
+        }
+    private var eraserExecutor = newEraserExecutor()
     private val pendingEraseSegments = mutableListOf<EraserSegment>()
     private var eraseGestureGeneration = 0L
     private var eraseJobInFlight = false
@@ -587,8 +588,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var liveSegmentCount = 0
     private var liveStrokeIsMultiply = false
     private var liveStrokeIsCenterline = false
-    private var cacheDirty = true
     private var bgImageDirty = false
+    private val screenToPageScratch = FloatArray(2)
+    private val strokeSpatialIndex = StrokeSpatialIndex(cellSize = 128f)
+    private var indexedStrokesRef: List<InkStroke>? = null
     private val imageLoadedListener: () -> Unit = {
         bgImageDirty = true
         imageLoadedGeneration++
@@ -671,6 +674,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
     private var stylePoint: Pair<Float, Float>? = null
     private var lastEraserPoint: Pair<Float, Float>? = null
     private var pendingEraseSnapshot: PageContent? = null
+    private var pendingLassoSnapshot: PageContent? = null
+    private var pendingBlockGestureSnapshot: PageContent? = null
+    private var pendingImageGestureSnapshot: PageContent? = null
 
     // Hold-to-snap shape recognition
     private val snapHandler = Handler(Looper.getMainLooper())
@@ -693,7 +699,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             selectedImageId = null
             onImageSelected?.invoke(null)
         }
-        pendingEraseSnapshot = pageContent
+        pendingBlockGestureSnapshot = pageContent
         floatingBlock = target
         floatingBlockContent = PageContent(blocks = listOf(target))
         val effH = LassoGeometry.effectiveBlockHeight(target)
@@ -703,7 +709,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         isDraggingBlock = true
         blockGestureMoved = true
         pageContent = pageContent.copy(blocks = pageContent.blocks.filterNot { it.id == target.id })
-        cacheDirty = true
         invalidate()
     }
     private val edgeAutoScrollRunnable = object : Runnable {
@@ -721,6 +726,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
     private val snapRunnable = Runnable {
+        if (activePoints.isEmpty()) return@Runnable
         val tool = latchedGestureTool ?: toolConfig.toolType
         if (toolConfig.autoShapeSnapEnabled && tool.isInkPen && activePoints.size >= 6) {
             val recognized = ShapeRecognizer.recognize(activePoints)
@@ -888,6 +894,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     init {
         // Default LAYER_TYPE_NONE keeps GPU vector rendering crisp at every zoom level with zero extra surface copy
         motionPredictor = runCatching { MotionEventPredictor.newInstance(this) }.getOrNull()
+        contentDescription = context.getString(com.noteit.app.R.string.cd_handwriting_canvas)
     }
 
     fun attachInProgressStrokesView(view: InProgressStrokesView) {
@@ -920,7 +927,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pageTileCache?.evictPdfTiles()
         pageSheetNodes.clear()
         bgImageDirty = true
-        cacheDirty = true
         invalidate()
     }
 
@@ -930,7 +936,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pullAddTextPaint.typeface = ThemeTypefaces.resolve(Typeface.BOLD, tag)
         pageSheetNodes.clear()
         bgImageDirty = true
-        cacheDirty = true
         invalidate()
     }
 
@@ -956,7 +961,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             centerViewportPreservingZoom()
         }
         if (sizeChanged || styleChanged) {
-            cacheDirty = true
             invalidate()
         }
     }
@@ -982,7 +986,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         finishStyleGesture(cancel = true)
         pageContent = resolvedContent
         contentVersion = version
-        cacheDirty = true
         invalidate()
     }
 
@@ -1073,6 +1076,22 @@ class HandwritingCanvasView(context: Context) : View(context) {
         predictedPoints.clear()
         clearLiveLayer()
 
+        if (isDraggingSelection || isScalingSelection) {
+            isDraggingSelection = false
+            isScalingSelection = false
+            lassoBaseContent = null
+            lassoSelectedContent = null
+            lassoStartBounds = null
+            lassoDragDx = 0f
+            lassoDragDy = 0f
+            lassoDragScale = 1f
+            pendingLassoSnapshot?.let { orig ->
+                pageContent = orig
+            }
+            pendingLassoSnapshot = null
+        }
+        cancelFloatingBlockAndImageDrags()
+
         if (eraseJobInFlight || eraseFinishPending || pendingEraseSegments.isNotEmpty() || pendingEraseSnapshot != null) {
             eraseGestureGeneration++
             pendingEraseSegments.clear()
@@ -1119,7 +1138,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 ) {
                     pdfBackgroundBitmap = latestPdf
                     bgImageDirty = true
-                    cacheDirty = true
                 }
             }
             if (lookupChanged) invalidate()
@@ -1153,7 +1171,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         configurePage(sheet.widthPt, sheet.heightPt, sheet.template, sheet.paperColorHex, sheet.pdfBitmap, images)
         if (pdfSourceChanged) {
             bgImageDirty = true
-            cacheDirty = true
         }
         if (decision == PageJumpAction.JUMP_AND_RESET) {
             centerViewportPreservingZoom()
@@ -1234,7 +1251,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             onImageSelected?.invoke(null)
         }
         laserTrail.clear()
-        cacheDirty = true
         if (deferComposeSync) {
             pendingFocusSync = true
             onScrollPageHint?.invoke(index)
@@ -1444,7 +1460,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pageSheetNodes.clear()
         tileTrackedPages.clear()
         bgImageDirty = true
-        cacheDirty = true
         invalidate()
     }
 
@@ -1484,16 +1499,49 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (w > 0 && h > 0) {
             recomputeFitTransform(resetZoom = false)
             centerViewportPreservingZoom()
-            cacheDirty = true
         }
     }
 
     private fun clearLiveLayer() {
         liveVectorPath.rewind()
+        predictedPoints.clear()
         hasLiveLayerInk = false
         lastLivePoint = null
         liveSegmentCount = 0
+        liveSmoothX = 0f
+        liveSmoothY = 0f
+        liveSmoothPressure = 0.5f
+        liveSmoothRadius = 1f
         liveSmoothVel = 0f
+    }
+
+    private fun rebuildLiveLayerFromActivePoints(effectiveTool: ToolType, isDarkPaper: Boolean) {
+        clearLiveLayer()
+        if (activePoints.isEmpty()) return
+        val firstPt = activePoints[0]
+        lastLivePoint = firstPt
+        configureLivePaint(effectiveTool, isDarkPaper)
+        liveSmoothX = firstPt.x
+        liveSmoothY = firstPt.y
+        liveSmoothPressure = firstPt.pressure
+        liveSmoothVel = 0f
+        liveSegmentCount = 0
+        if (liveStrokeIsCenterline) {
+            liveVectorPath.moveTo(firstPt.x, firstPt.y)
+        } else {
+            liveSmoothRadius = StrokeSmoother.computeSegmentRadius(
+                baseWidth = toolConfig.strokeWidth,
+                toolType = effectiveTool,
+                pressure = firstPt.pressure,
+                velocityPxPerMs = 0f,
+                pressureSensitivity = toolConfig.pressureSensitivity
+            )
+            liveVectorPath.addCircle(firstPt.x, firstPt.y, max(0.8f, liveSmoothRadius), Path.Direction.CW)
+        }
+        hasLiveLayerInk = true
+        for (i in 1 until activePoints.size) {
+            appendLiveSample(activePoints[i], effectiveTool)
+        }
     }
 
     private fun configureLivePaint(tool: ToolType, isDarkPaper: Boolean) {
@@ -1561,9 +1609,34 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun screenToPage(sx: Float, sy: Float): Pair<Float, Float> {
         updateMatrices()
-        val pts = floatArrayOf(sx, sy)
-        inverseMatrix.mapPoints(pts)
-        return pts[0] to pts[1]
+        screenToPageScratch[0] = sx
+        screenToPageScratch[1] = sy
+        inverseMatrix.mapPoints(screenToPageScratch)
+        return screenToPageScratch[0] to screenToPageScratch[1]
+    }
+
+    private fun screenToPageX(sx: Float, sy: Float): Float {
+        updateMatrices()
+        screenToPageScratch[0] = sx
+        screenToPageScratch[1] = sy
+        inverseMatrix.mapPoints(screenToPageScratch)
+        return screenToPageScratch[0]
+    }
+
+    private fun screenToPageY(sx: Float, sy: Float): Float {
+        updateMatrices()
+        screenToPageScratch[0] = sx
+        screenToPageScratch[1] = sy
+        inverseMatrix.mapPoints(screenToPageScratch)
+        return screenToPageScratch[1]
+    }
+
+    private fun ensureSpatialIndex(strokes: List<InkStroke>): StrokeSpatialIndex {
+        if (indexedStrokesRef !== strokes) {
+            strokeSpatialIndex.build(strokes)
+            indexedStrokesRef = strokes
+        }
+        return strokeSpatialIndex
     }
 
     private fun renderCommittedPageVector(
@@ -1605,7 +1678,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         renderNodeScaleMatrix.setScale(totalScale, totalScale)
 
         // 1. Background + PDF + images + Notion blocks
-        // Do NOT include general `cacheDirty` here — ordinary pen strokes must never re-record the background layer.
+        // Ordinary pen strokes must never re-record the background layer.
         val bgNode = backgroundLayerNode ?: return
         if (!skipPaperBackground || pageContent.images.isNotEmpty() || pageContent.blocks.isNotEmpty()) {
             val bgInvalid = bgImageDirty || !bgNode.hasDisplayList() ||
@@ -1713,7 +1786,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         canvas.drawRenderNode(txNode)
 
-        cacheDirty = false
     }
 
     @RequiresApi(Build.VERSION_CODES.Q)
@@ -1726,53 +1798,81 @@ class HandwritingCanvasView(context: Context) : View(context) {
         h: Int,
         labelPrefix: String
     ) {
-        val chunkCount = if (strokes.isEmpty()) 0 else ((strokes.size - 1) / STROKE_CHUNK_SIZE) + 1
-        while (chunks.size > chunkCount) {
-            val removed = chunks.removeAt(chunks.lastIndex)
-            removed.node.discardDisplayList()
+        if (strokes.isEmpty()) {
+            for (c in chunks) c.node.discardDisplayList()
+            chunks.clear()
+            return
         }
-        for (chunkIdx in 0 until chunkCount) {
-            val start = chunkIdx * STROKE_CHUNK_SIZE
-            val end = min(start + STROKE_CHUNK_SIZE, strokes.size)
-            val sliceSize = end - start
-            val entry = if (chunkIdx < chunks.size) {
-                chunks[chunkIdx]
-            } else {
-                StrokeChunkNode(RenderNode("$labelPrefix$chunkIdx")).also { chunks.add(it) }
-            }
-            val matches = entry.node.hasDisplayList() &&
+
+        val existingCompatible = ArrayList<StrokeChunkNode>(chunks.size)
+        val existingSlices = ArrayList<List<InkStroke>>(chunks.size)
+        for (entry in chunks) {
+            val usable = entry.node.hasDisplayList() &&
                 entry.recordedDark == isDarkPaper &&
                 entry.recordedWidth == w &&
                 entry.recordedHeight == h &&
-                entry.recordedStrokes.size == sliceSize &&
-                (entry.verifiedGeneration == strokeGeneration ||
-                    (0 until sliceSize).all { k -> entry.recordedStrokes[k] === strokes[start + k] })
-
-            if (!matches) {
-                val slice = strokes.subList(start, end).toList()
-                entry.node.setPosition(0, 0, w, h)
-                entry.node.clipToBounds = true
-                val c = entry.node.beginRecording(w, h)
-                try {
-                    for (k in slice.indices) {
-                        StrokeCanvasRenderer.drawStroke(
-                            canvas = c,
-                            stroke = slice[k],
-                            isDarkPaper = isDarkPaper,
-                            strokeToScreenMatrix = identityMatrix,
-                            viewportBounds = null,
-                            useInkRenderer = true
-                        )
-                    }
-                } finally {
-                    entry.node.endRecording()
-                }
-                entry.recordedStrokes = slice
-                entry.recordedDark = isDarkPaper
-                entry.recordedWidth = w
-                entry.recordedHeight = h
+                entry.recordedStrokes.isNotEmpty()
+            if (usable) {
+                existingCompatible.add(entry)
+                existingSlices.add(entry.recordedStrokes)
+            } else {
+                entry.node.discardDisplayList()
             }
-            entry.verifiedGeneration = strokeGeneration
+        }
+
+        val ops = StrokeChunkReconciler.plan(existingSlices, strokes, STROKE_CHUNK_SIZE)
+        val reusedIndices = BooleanArray(existingCompatible.size)
+        val nextChunks = ArrayList<StrokeChunkNode>(ops.size)
+        var labelSeq = existingCompatible.size
+
+        for (op in ops) {
+            when (op) {
+                is ChunkSyncOp.Reuse -> {
+                    val entry = existingCompatible[op.existingIndex]
+                    reusedIndices[op.existingIndex] = true
+                    entry.verifiedGeneration = strokeGeneration
+                    nextChunks.add(entry)
+                }
+                is ChunkSyncOp.Record -> {
+                    val slice = strokes.subList(op.startIndex, op.endIndex).toList()
+                    val node = RenderNode("$labelPrefix${labelSeq++}")
+                    node.setPosition(0, 0, w, h)
+                    node.clipToBounds = true
+                    val c = node.beginRecording(w, h)
+                    try {
+                        for (k in slice.indices) {
+                            StrokeCanvasRenderer.drawStroke(
+                                canvas = c,
+                                stroke = slice[k],
+                                isDarkPaper = isDarkPaper,
+                                strokeToScreenMatrix = identityMatrix,
+                                viewportBounds = null,
+                                useInkRenderer = true
+                            )
+                        }
+                    } finally {
+                        node.endRecording()
+                    }
+                    val entry = StrokeChunkNode(node).apply {
+                        recordedStrokes = slice
+                        recordedDark = isDarkPaper
+                        recordedWidth = w
+                        recordedHeight = h
+                        verifiedGeneration = strokeGeneration
+                    }
+                    nextChunks.add(entry)
+                }
+            }
+        }
+
+        for (i in existingCompatible.indices) {
+            if (!reusedIndices[i]) {
+                existingCompatible[i].node.discardDisplayList()
+            }
+        }
+        chunks.clear()
+        chunks.addAll(nextChunks)
+        for (entry in chunks) {
             canvas.drawRenderNode(entry.node)
         }
     }
@@ -1961,7 +2061,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 ) {
                     pdfBackgroundBitmap = latestPdf
                     bgImageDirty = true
-                    cacheDirty = true
                 }
             }
         }
@@ -1990,7 +2089,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
             inverseMatrix.mapRect(visiblePageRect, screenBoundsRect)
             renderNodeScaleMatrix.setScale(totalScale, totalScale)
             renderCommittedPageVector(canvas, isDarkPaper, renderNodeScaleMatrix, visiblePageRect, skipPaperBackground = drewPdfTiles)
-            cacheDirty = false
         }
 
         pdfTextOverlay?.takeIf { it.pageId == currentPageId }?.let { overlay ->
@@ -2917,7 +3015,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         velocityTracker = null
         if (fingerControllingImage) {
             cancelFloatingBlockAndImageDrags()
-            pendingEraseSnapshot = null
         }
         performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
         flushPendingFocusSync()
@@ -3573,12 +3670,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
         imageDragDy = 0f
 
         if (restorePrev) {
-            pendingEraseSnapshot?.let { orig ->
-                pageContent = orig
-                cacheDirty = true
+            val orig = pendingImageGestureSnapshot ?: pendingBlockGestureSnapshot
+            orig?.let {
+                pageContent = it
             }
-            pendingEraseSnapshot = null
         }
+        pendingImageGestureSnapshot = null
+        pendingBlockGestureSnapshot = null
     }
 
     private fun handleBlockTool(
@@ -3616,7 +3714,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     val hy = currentSel.y + effH + 4f
                     if (hypot(px - hx, py - hy) <= 38f) {
                         isResizingBlock = true
-                        pendingEraseSnapshot = pageContent
+                        pendingBlockGestureSnapshot = pageContent
                         blockGestureDownTarget = currentSel
                         return
                     }
@@ -3663,7 +3761,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         )
                     }
                     pageContent = pageContent.copy(blocks = updatedBlocks)
-                    cacheDirty = true
                     invalidate()
                     return
                 }
@@ -3721,7 +3818,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 val startBounds = blockStartBounds
                 val dragDx = blockDragDx
                 val dragDy = blockDragDy
-                val prev = pendingEraseSnapshot
+                val prev = pendingBlockGestureSnapshot
                 val wasDragging = isDraggingBlock
                 val wasResizing = isResizingBlock
                 val wasMoved = blockGestureMoved
@@ -3733,13 +3830,12 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 blockStartBounds = null
                 blockDragDx = 0f
                 blockDragDy = 0f
-                pendingEraseSnapshot = null
+                pendingBlockGestureSnapshot = null
                 blockGestureDownTarget = null
 
                 if (action == MotionEvent.ACTION_CANCEL) {
                     if (prev != null) {
                         pageContent = prev
-                        cacheDirty = true
                     }
                     invalidate()
                     return
@@ -3756,7 +3852,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         val targetY = ((topLeftPt[1] - drop.bounds.top) / targetScale)
                             .coerceIn(8f, (drop.sheet.heightPt - startBounds.height).coerceAtLeast(8f))
                         pageContent = prev.copy(blocks = prev.blocks.filterNot { it.id == floating.id })
-                        cacheDirty = true
                         onMoveBlockToPage?.invoke(currentPageIndex, drop.pageIndex, floating.id, targetX, targetY)
                     } else {
                         val nx = (floating.x + dragDx).coerceIn(0f, (pageWidth - floating.width).coerceAtLeast(0f))
@@ -3765,7 +3860,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             blocks = prev.blocks.map { if (it.id == floating.id) it.copy(x = nx, y = ny) else it }
                         )
                         pageContent = updated
-                        cacheDirty = true
                         if (updated != prev) {
                             onContentMutated?.invoke(prev, updated)
                         }
@@ -3818,7 +3912,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     if (corner >= 0) {
                         imageResizeCorner = corner
                         imageGestureTarget = currentSel
-                        pendingEraseSnapshot = pageContent
+                        pendingImageGestureSnapshot = pageContent
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return
                     }
@@ -3827,7 +3921,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     ) {
                         isDraggingImage = true
                         imageGestureTarget = currentSel
-                        pendingEraseSnapshot = pageContent
+                        pendingImageGestureSnapshot = pageContent
                         parent?.requestDisallowInterceptTouchEvent(true)
                         return
                     }
@@ -3842,7 +3936,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         onBlockSelected?.invoke(null)
                     }
                     imageGestureTarget = hit
-                    pendingEraseSnapshot = pageContent
+                    pendingImageGestureSnapshot = pageContent
                     isDraggingImage = true
                     parent?.requestDisallowInterceptTouchEvent(true)
                 } else if (selectedImageId != null) {
@@ -3870,7 +3964,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         else LassoGeometry.resizeImageFromCorner(img, imageResizeCorner, px, py, pageWidth, pageHeight)
                     }
                     pageContent = pageContent.copy(images = updatedImages)
-                    cacheDirty = true
                     invalidate()
                 } else if (isDraggingImage) {
                     if (floatingImage == null) {
@@ -3880,7 +3973,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         imageDragDx = px - imageGestureStartX
                         imageDragDy = py - imageGestureStartY
                         pageContent = pageContent.copy(images = pageContent.images.filterNot { it.id == target.id })
-                        cacheDirty = true
                     } else {
                         imageDragDx += dx
                         imageDragDy += dy
@@ -3896,7 +3988,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 val startBounds = imageStartBounds
                 val dragDx = imageDragDx
                 val dragDy = imageDragDy
-                val prev = pendingEraseSnapshot
+                val prev = pendingImageGestureSnapshot
                 val wasMoved = imageGestureMoved
                 val wasResizing = imageResizeCorner >= 0
 
@@ -3908,12 +4000,11 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 imageStartBounds = null
                 imageDragDx = 0f
                 imageDragDy = 0f
-                pendingEraseSnapshot = null
+                pendingImageGestureSnapshot = null
                 parent?.requestDisallowInterceptTouchEvent(false)
 
                 if (action == MotionEvent.ACTION_CANCEL && prev != null) {
                     pageContent = prev
-                    cacheDirty = true
                 } else if (action == MotionEvent.ACTION_UP && floating != null && startBounds != null && prev != null) {
                     val drop = resolveCrossPageDrop(startBounds, dragDx, dragDy)
                     if (drop != null && onMoveImageToPage != null) {
@@ -3925,7 +4016,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         val targetY = ((topLeftPt[1] - drop.bounds.top) / targetScale)
                             .coerceIn(8f, (drop.sheet.heightPt - floating.height).coerceAtLeast(8f))
                         pageContent = prev.copy(images = prev.images.filterNot { it.id == floating.id })
-                        cacheDirty = true
                         onMoveImageToPage?.invoke(currentPageIndex, drop.pageIndex, floating.id, targetX, targetY)
                     } else {
                         val nx = (floating.x + dragDx).coerceIn(0f, (pageWidth - floating.width).coerceAtLeast(0f))
@@ -3934,7 +4024,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             images = prev.images.map { if (it.id == floating.id) it.copy(x = nx, y = ny) else it }
                         )
                         pageContent = updated
-                        cacheDirty = true
                         if (updated != prev) {
                             onContentMutated?.invoke(prev, updated)
                         }
@@ -4094,12 +4183,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
             MotionEvent.ACTION_MOVE -> {
                 val wetId = activeWetStrokeId
                 if (wetId != null && wetView != null) {
+                    if (event.historySize > 0) updateMatrices()
                     for (h in 0 until event.historySize) {
-                        val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+                        screenToPageScratch[0] = event.getHistoricalX(pointerIndex, h)
+                        screenToPageScratch[1] = event.getHistoricalY(pointerIndex, h)
+                        inverseMatrix.mapPoints(screenToPageScratch)
                         activePoints.add(
                             StrokePoint(
-                                x = hx,
-                                y = hy,
+                                x = screenToPageScratch[0],
+                                y = screenToPageScratch[1],
                                 pressure = extractHistoricalPressure(event, pointerIndex, h),
                                 timestampMs = event.getHistoricalEventTime(h),
                                 tilt = extractHistoricalTilt(event, pointerIndex, h),
@@ -4132,6 +4224,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     if (hypot(px - lastSnapCheckX, py - lastSnapCheckY) > 14f) {
                         if (snappedPreviewShape != null) {
                             snappedPreviewShape = null
+                            rebuildLiveLayerFromActivePoints(effectiveTool, isDarkPaper)
                             invalidate()
                         }
                         lastSnapCheckX = px
@@ -4143,12 +4236,15 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
 
                 // Legacy fallback: ingest batched high-frequency historical events into liveVectorPath
+                if (event.historySize > 0) updateMatrices()
                 for (h in 0 until event.historySize) {
-                    val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+                    screenToPageScratch[0] = event.getHistoricalX(pointerIndex, h)
+                    screenToPageScratch[1] = event.getHistoricalY(pointerIndex, h)
+                    inverseMatrix.mapPoints(screenToPageScratch)
                     val hp = extractHistoricalPressure(event, pointerIndex, h)
                     val pt = StrokePoint(
-                        x = hx,
-                        y = hy,
+                        x = screenToPageScratch[0],
+                        y = screenToPageScratch[1],
                         pressure = hp,
                         timestampMs = event.getHistoricalEventTime(h),
                         tilt = extractHistoricalTilt(event, pointerIndex, h),
@@ -4176,6 +4272,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 if (hypot(px - lastSnapCheckX, py - lastSnapCheckY) > 14f) {
                     if (snappedPreviewShape != null) {
                         snappedPreviewShape = null
+                        rebuildLiveLayerFromActivePoints(effectiveTool, isDarkPaper)
                     }
                     lastSnapCheckX = px
                     lastSnapCheckY = py
@@ -4220,7 +4317,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         val previous = pageContent
                         val updated = previous.copy(shapes = previous.shapes + snapped)
                         pageContent = updated
-                        cacheDirty = true
                         onContentMutated?.invoke(previous, updated)
                         invalidate()
                     } else {
@@ -4258,7 +4354,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         pendingStrokeBuffer.addAll(currentPageTarget().key, listOf(committedStroke))
                     }
                     pageContent = updated
-                    cacheDirty = true
                     onContentMutated?.invoke(previous, updated)
                 }
                 invalidate()
@@ -4298,7 +4393,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val updated = brush.apply(pageContent, segments)
         if (updated !== pageContent) {
             pageContent = updated
-            cacheDirty = true
         }
         if (action == MotionEvent.ACTION_UP) finishStyleGesture(cancel = false)
         invalidate()
@@ -4312,7 +4406,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         if (before !== pageContent) {
             if (cancel) {
                 pageContent = before
-                cacheDirty = true
             } else {
                 onContentMutated?.invoke(before, pageContent)
             }
@@ -4336,8 +4429,13 @@ class HandwritingCanvasView(context: Context) : View(context) {
             }
             MotionEvent.ACTION_MOVE -> {
                 var prev = lastEraserPoint
+                if (event.historySize > 0) updateMatrices()
                 for (h in 0 until event.historySize) {
-                    val (hx, hy) = screenToPage(event.getHistoricalX(pointerIndex, h), event.getHistoricalY(pointerIndex, h))
+                    screenToPageScratch[0] = event.getHistoricalX(pointerIndex, h)
+                    screenToPageScratch[1] = event.getHistoricalY(pointerIndex, h)
+                    inverseMatrix.mapPoints(screenToPageScratch)
+                    val hx = screenToPageScratch[0]
+                    val hy = screenToPageScratch[1]
                     if (prev != null) {
                         pendingEraseSegments.add(EraserSegment(prev.first, prev.second, hx, hy))
                     } else {
@@ -4374,7 +4472,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun scheduleWorkerErase() {
         if (eraseJobInFlight || pendingEraseSegments.isEmpty()) return
-        if (eraserExecutor.isShutdown) return
+        if (eraserExecutor.isShutdown) {
+            if (!isAttachedToWindow) return
+            eraserExecutor = newEraserExecutor()
+        }
         val gen = eraseGestureGeneration
         val targetPageKey = currentPageTarget().key
         val segments = pendingEraseSegments.toList()
@@ -4386,41 +4487,67 @@ class HandwritingCanvasView(context: Context) : View(context) {
         val hlOnly = toolConfig.eraseHighlighterOnly
         val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
 
+        // Pre-filter candidate strokes via spatial hash grid on the Main thread (cheap bounds lookup).
+        val spatialCandidateMask = if (strokesSnapshot.size >= 32) {
+            val idx = ensureSpatialIndex(strokesSnapshot)
+            var sMinX = segments[0].x0; var sMaxX = sMinX
+            var sMinY = segments[0].y0; var sMaxY = sMinY
+            for (seg in segments) {
+                if (seg.x0 < sMinX) sMinX = seg.x0
+                if (seg.x1 < sMinX) sMinX = seg.x1
+                if (seg.x0 > sMaxX) sMaxX = seg.x0
+                if (seg.x1 > sMaxX) sMaxX = seg.x1
+                if (seg.y0 < sMinY) sMinY = seg.y0
+                if (seg.y1 < sMinY) sMinY = seg.y1
+                if (seg.y0 > sMaxY) sMaxY = seg.y0
+                if (seg.y1 > sMaxY) sMaxY = seg.y1
+            }
+            val pad = radius + 8f
+            idx.queryBoundsMask(sMinX - pad, sMinY - pad, sMaxX + pad, sMaxY + pad)
+        } else {
+            null
+        }
+
         eraseJobInFlight = true
-        eraserExecutor.execute {
-            val result = if (eraserMode == EraserMode.PARTIAL) {
-                InkGeometryEraser.erasePartialStrokes(
-                    strokes = strokesSnapshot,
-                    shapes = shapesSnapshot,
-                    segments = segments,
-                    radius = radius,
-                    highlighterOnly = hlOnly,
-                    isDarkPaper = isDarkPaper
-                )
-            } else {
-                InkGeometryEraser.eraseWholeStrokes(
-                    strokes = strokesSnapshot,
-                    shapes = shapesSnapshot,
-                    segments = segments,
-                    radius = radius,
-                    highlighterOnly = hlOnly,
-                    isDarkPaper = isDarkPaper
-                )
-            }
-            post {
-                eraseJobInFlight = false
-                if (gen != eraseGestureGeneration || targetPageKey != currentPageTarget().key) return@post
-                if (result.changed) {
-                    pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
-                    cacheDirty = true
-                    invalidate()
+        try {
+            eraserExecutor.execute {
+                val result = if (eraserMode == EraserMode.PARTIAL) {
+                    InkGeometryEraser.erasePartialStrokes(
+                        strokes = strokesSnapshot,
+                        shapes = shapesSnapshot,
+                        segments = segments,
+                        radius = radius,
+                        highlighterOnly = hlOnly,
+                        isDarkPaper = isDarkPaper,
+                        candidateMask = spatialCandidateMask
+                    )
+                } else {
+                    InkGeometryEraser.eraseWholeStrokes(
+                        strokes = strokesSnapshot,
+                        shapes = shapesSnapshot,
+                        segments = segments,
+                        radius = radius,
+                        highlighterOnly = hlOnly,
+                        isDarkPaper = isDarkPaper,
+                        candidateMask = spatialCandidateMask
+                    )
                 }
-                if (pendingEraseSegments.isNotEmpty()) {
-                    scheduleWorkerErase()
-                } else if (eraseFinishPending) {
-                    commitPendingErase()
+                post {
+                    eraseJobInFlight = false
+                    if (gen != eraseGestureGeneration || targetPageKey != currentPageTarget().key) return@post
+                    if (result.changed) {
+                        pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
+                        invalidate()
+                    }
+                    if (pendingEraseSegments.isNotEmpty()) {
+                        scheduleWorkerErase()
+                    } else if (eraseFinishPending) {
+                        commitPendingErase()
+                    }
                 }
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            eraseJobInFlight = false
         }
     }
 
@@ -4444,7 +4571,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pendingEraseSnapshot = null
         if (startSnap != null && startSnap != pageContent) {
             pageContent = startSnap
-            cacheDirty = true
         }
         invalidate()
     }
@@ -4461,7 +4587,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         scalePivotX = bounds.centerX
                         scalePivotY = bounds.centerY
                         scaleStartDist = max(20f, hypot(px - scalePivotX, py - scalePivotY))
-                        pendingEraseSnapshot = pageContent
+                        pendingLassoSnapshot = pageContent
                         lassoStartBounds = bounds
                         lassoSelectedContent = LassoGeometry.extractClipboard(pageContent, activeSelection)
                         lassoBaseContent = LassoGeometry.deleteSelection(pageContent, activeSelection)
@@ -4469,7 +4595,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         lassoDragDy = 0f
                         lassoDragScale = 1f
                         pageContent = lassoBaseContent!!
-                        cacheDirty = true
                         invalidate()
                         return
                     }
@@ -4478,7 +4603,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         isScalingSelection = false
                         lastDragPageX = px
                         lastDragPageY = py
-                        pendingEraseSnapshot = pageContent
+                        pendingLassoSnapshot = pageContent
                         lassoStartBounds = bounds
                         lassoSelectedContent = LassoGeometry.extractClipboard(pageContent, activeSelection)
                         lassoBaseContent = LassoGeometry.deleteSelection(pageContent, activeSelection)
@@ -4486,7 +4611,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         lassoDragDy = 0f
                         lassoDragScale = 1f
                         pageContent = lassoBaseContent!!
-                        cacheDirty = true
                         invalidate()
                         return
                     }
@@ -4528,14 +4652,14 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 if (isDraggingSelection || isScalingSelection) {
                     stopEdgeAutoScroll()
                     val wasDragging = isDraggingSelection
-                    val orig = pendingEraseSnapshot
+                    val orig = pendingLassoSnapshot
                     val sel = activeSelection
                     val startBounds = lassoStartBounds
                     val dragDx = lassoDragDx
                     val dragDy = lassoDragDy
                     val dragScale = lassoDragScale
 
-                    pendingEraseSnapshot = null
+                    pendingLassoSnapshot = null
                     isDraggingSelection = false
                     isScalingSelection = false
                     lassoBaseContent = null
@@ -4548,7 +4672,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     if (action == MotionEvent.ACTION_CANCEL || orig == null) {
                         if (orig != null) {
                             pageContent = orig
-                            cacheDirty = true
                         }
                         invalidate()
                         return
@@ -4568,7 +4691,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             val moveDy = targetTop - startBounds.top
                             pageContent = LassoGeometry.deleteSelection(orig, sel)
                             activeSelection = SelectionSet()
-                            cacheDirty = true
                             onMoveSelectionToPage?.invoke(currentPageIndex, drop.pageIndex, sel, moveDx, moveDy)
                         } else {
                             // Keep selection center safely inside the current page so it can never disappear off-edge
@@ -4578,7 +4700,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             val clampedDy = clampedCenterY - startBounds.centerY
                             val updated = LassoGeometry.transformSelection(orig, sel, dx = clampedDx, dy = clampedDy)
                             pageContent = updated
-                            cacheDirty = true
                             if (clampedDx != 0f || clampedDy != 0f) {
                                 onContentMutated?.invoke(orig, updated)
                             }
@@ -4592,7 +4713,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                             pivotY = scalePivotY
                         )
                         pageContent = updated
-                        cacheDirty = true
                         if (abs(dragScale - 1f) > 0.005f) {
                             onContentMutated?.invoke(orig, updated)
                         }
@@ -4776,7 +4896,6 @@ class HandwritingCanvasView(context: Context) : View(context) {
                     )
                     val updated = previous.copy(shapes = previous.shapes + shape)
                     pageContent = updated
-                    cacheDirty = true
                     onContentMutated?.invoke(previous, updated)
                 }
                 invalidate()
@@ -4830,11 +4949,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
             lassoDragDx = 0f
             lassoDragDy = 0f
             lassoDragScale = 1f
-            pendingEraseSnapshot?.let { orig ->
+            pendingLassoSnapshot?.let { orig ->
                 pageContent = orig
-                cacheDirty = true
             }
-            pendingEraseSnapshot = null
+            pendingLassoSnapshot = null
         }
         cancelFloatingBlockAndImageDrags()
         // Restore any stroke accidentally erased during a canceled gesture
@@ -4937,6 +5055,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         StrokeCanvasRenderer.addImageLoadedListener(imageLoadedListener)
+        if (eraserExecutor.isShutdown) {
+            eraserExecutor = newEraserExecutor()
+        }
+        eraseJobInFlight = false
+        eraseFinishPending = false
+        pendingEraseSegments.clear()
+        inProgressStrokesView?.let { v ->
+            v.removeFinishedStrokesListener(wetStrokesFinishedListener)
+            v.addFinishedStrokesListener(wetStrokesFinishedListener)
+        }
     }
 
     override fun onDetachedFromWindow() {
@@ -4954,6 +5082,10 @@ class HandwritingCanvasView(context: Context) : View(context) {
         activeInkMeta.clear()
         pendingStrokeBuffer.clearAll()
         activeWetStrokeId = null
+        eraseGestureGeneration++
+        pendingEraseSegments.clear()
+        eraseJobInFlight = false
+        eraseFinishPending = false
         eraserExecutor.shutdownNow()
         velocityTracker?.recycle()
         velocityTracker = null

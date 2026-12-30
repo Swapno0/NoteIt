@@ -5,10 +5,12 @@ import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import androidx.compose.runtime.*
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
+import java.io.File
 import java.util.UUID
 
 /** Pure JVM-testable undo/redo-safe merge rules for incoming focused Drive sync documents. */
@@ -62,7 +64,6 @@ object DocumentSyncUndoLogic {
 
 class DocumentViewModel(private val context: Context, val store: DocumentStore) : ViewModel() {
     var document by mutableStateOf<TextDocument?>(null); private set
-    var tabs by mutableStateOf(store.syncPrefs.getString("tabs", "")!!.split(',').filter { it.isNotBlank() }); private set
     var error by mutableStateOf<String?>(null)
     var focusId by mutableStateOf<String?>(null)
     var recordingId by mutableStateOf<String?>(null); private set
@@ -71,13 +72,18 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     private var recorder: MediaRecorder? = null
     private var player: MediaPlayer? = null
     private var recordingName: String? = null
+    private var activeRecordingTemp: File? = null
     private var recordingStarted = 0L
+    private var audioStartJob: Job? = null
+    private var playJob: Job? = null
+    private val audioCleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var saveJob: Job? = null
     private var loadJob: Job? = null
     var canUndo by mutableStateOf(false); private set
     var canRedo by mutableStateOf(false); private set
     var dirtyGeneration by mutableLongStateOf(0L); private set
     @Volatile var lastSavedGeneration: Long = 0L; private set
+    @Volatile private var lastEnqueuedSaveGeneration: Long = 0L
     var onLocalEdit: (() -> Unit)? = null
     var onAudioWillStart: (() -> Unit)? = null
     private val history = ArrayDeque<TextDocument>()
@@ -88,6 +94,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     }
     fun hasPendingLocalEdits(): Boolean = saveJob?.isActive == true || dirtyGeneration > lastSavedGeneration
     private var historyAt = 0L
+    private var lastHistoryKey: String? = null
     private var resumeId: String? = null
     private val positions = mutableMapOf<String, Pair<Int, String?>>()
 
@@ -98,21 +105,21 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         document = null
         dirtyGeneration = 0L
         lastSavedGeneration = 0L
+        lastEnqueuedSaveGeneration = 0L
+        lastHistoryKey = null
         history.clear(); redo.clear(); syncUndoFlags()
         loadJob = viewModelScope.launch {
             try {
-                val loaded = store.scope.async { store.load(id) }.await()
+                store.flushPendingSaves()
+                val loaded = store.load(id)
                 ensureActive()
                 if (loaded.deleted) {
-                    tabs = tabs - id
-                    persistTabs()
                     return@launch
                 }
                 val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(loaded.blocks)
                 document = if (normalizedBlocks === loaded.blocks) loaded else loaded.copy(blocks = normalizedBlocks)
                 scrollIndex = positions[id]?.first ?: store.syncPrefs.getInt("scroll-$id", 0)
                 focusId = positions[id]?.second ?: store.syncPrefs.getString("focus-$id", null)
-                if (id !in tabs) { tabs = tabs + id; persistTabs() }
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) { error = "Cannot open note: ${e.message}" }
         }
@@ -128,27 +135,23 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         }
     }
     fun showLibrary() {
-        leave(); loadJob?.cancel(); document = null; dirtyGeneration = 0L; lastSavedGeneration = 0L; history.clear(); redo.clear(); syncUndoFlags()
+        leave(); loadJob?.cancel(); document = null; dirtyGeneration = 0L; lastSavedGeneration = 0L; lastEnqueuedSaveGeneration = 0L; lastHistoryKey = null; history.clear(); redo.clear(); syncUndoFlags()
     }
     fun background() { resumeId = document?.id; showLibrary() }
     fun foreground() { resumeId?.let { resumeId = null; open(it) } }
-    fun close(id: String) {
-        if (id == document?.id) { leave(); document = null; loadJob?.cancel() }
-        tabs = tabs - id; persistTabs()
-        if (document == null) tabs.lastOrNull()?.let(::open)
-    }
-    private fun persistTabs() { store.syncPrefs.edit().putString("tabs", tabs.joinToString(",")).apply() }
-    fun change(transform: (TextDocument) -> TextDocument) {
+    fun change(coalesceKey: String? = null, transform: (TextDocument) -> TextDocument) {
         val old = document ?: return
         val next = transform(old)
         val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(next.blocks)
         val normalized = if (normalizedBlocks === next.blocks) next else next.copy(blocks = normalizedBlocks)
         if (normalized == old) return
         val now = android.os.SystemClock.elapsedRealtime()
-        if (now - historyAt > 800) {
+        val shouldCoalesce = coalesceKey != null && coalesceKey == lastHistoryKey && (now - historyAt <= 800)
+        if (!shouldCoalesce) {
             history.addLast(old)
             DocumentSyncUndoLogic.trimHistory(history)
             historyAt = now
+            lastHistoryKey = coalesceKey
         }
         redo.clear()
         syncUndoFlags()
@@ -157,12 +160,33 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         document = normalized.copy(revision = UUID.randomUUID().toString(), updatedAt = System.currentTimeMillis())
         scheduleSave()
     }
+    /** Updates an open document's folderId from an external move/folder deletion and persists immediately. */
+    suspend fun applyExternalFolderChange(newFolderId: String?, expectedOldFolderId: String? = null): Boolean {
+        val cur = document ?: return false
+        if (expectedOldFolderId != null && cur.folderId != expectedOldFolderId) return false
+        if (cur.folderId == newFolderId) return false
+        saveJob?.cancel()
+        val updated = cur.copy(
+            folderId = newFolderId,
+            revision = UUID.randomUUID().toString(),
+            updatedAt = System.currentTimeMillis()
+        )
+        dirtyGeneration++
+        val gen = dirtyGeneration
+        lastEnqueuedSaveGeneration = gen
+        document = updated
+        store.save(updated, notify = false)
+        lastSavedGeneration = maxOf(lastSavedGeneration, gen)
+        return true
+    }
     private fun scheduleSave() {
         saveJob?.cancel()
         val gen = dirtyGeneration
         saveJob = viewModelScope.launch {
             delay(600)
             val snap = document ?: return@launch
+            if (gen <= maxOf(lastSavedGeneration, lastEnqueuedSaveGeneration)) return@launch
+            lastEnqueuedSaveGeneration = gen
             store.enqueueSave(snap) {
                 lastSavedGeneration = maxOf(lastSavedGeneration, gen)
             }
@@ -187,9 +211,8 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         val current = document ?: return true
         if (hasPendingLocalEdits()) return true
         val disk = try {
-            store.scope.async {
-                if (!store.file(current.id).exists()) null else store.load(current.id)
-            }.await()
+            store.flushPendingSaves()
+            if (!store.file(current.id).exists()) null else store.load(current.id)
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
@@ -217,31 +240,41 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         return b.id
     }
     fun updateRichText(id: String, text: String, spans: List<InlineSpan>) =
-        update(id) { it.copy(text = text, spans = spans) }
+        change(coalesceKey = "text-$id") { d -> d.copy(blocks = d.blocks.map { if (it.id == id) it.copy(text = text, spans = spans) else it }) }
     fun updateSpans(id: String, spans: List<InlineSpan>) =
         update(id) { it.copy(spans = spans) }
     fun updateColumnText(id: String, columnIndex: Int, text: String) {
-        update(id) { block ->
-            val count = TextEditing.columnCount(block.kind)
-            if (count <= 0 || columnIndex !in 0 until count) block
-            else {
-                val cols = TextEditing.normalizeColumnTexts(block.columns, count).toMutableList()
-                cols[columnIndex] = text
-                block.copy(columns = cols)
-            }
+        change(coalesceKey = "col-$id-$columnIndex") { d ->
+            d.copy(blocks = d.blocks.map { block ->
+                if (block.id != id) block
+                else {
+                    val count = TextEditing.columnCount(block.kind)
+                    if (count <= 0 || columnIndex !in 0 until count) block
+                    else {
+                        val cols = TextEditing.normalizeColumnTexts(block.columns, count).toMutableList()
+                        cols[columnIndex] = text
+                        block.copy(columns = cols)
+                    }
+                }
+            })
         }
     }
     fun updateColumnRichText(id: String, columnIndex: Int, text: String, spans: List<InlineSpan>) {
-        update(id) { block ->
-            val count = TextEditing.columnCount(block.kind)
-            if (count <= 0 || columnIndex !in 0 until count) block
-            else {
-                val cols = TextEditing.normalizeColumnTexts(block.columns, count).toMutableList()
-                val colSpans = List(count) { idx -> block.columnSpans.getOrElse(idx) { emptyList() } }.toMutableList()
-                cols[columnIndex] = text
-                colSpans[columnIndex] = spans
-                block.copy(columns = cols, columnSpans = colSpans)
-            }
+        change(coalesceKey = "col-$id-$columnIndex") { d ->
+            d.copy(blocks = d.blocks.map { block ->
+                if (block.id != id) block
+                else {
+                    val count = TextEditing.columnCount(block.kind)
+                    if (count <= 0 || columnIndex !in 0 until count) block
+                    else {
+                        val cols = TextEditing.normalizeColumnTexts(block.columns, count).toMutableList()
+                        val colSpans = List(count) { idx -> block.columnSpans.getOrElse(idx) { emptyList() } }.toMutableList()
+                        cols[columnIndex] = text
+                        colSpans[columnIndex] = spans
+                        block.copy(columns = cols, columnSpans = colSpans)
+                    }
+                }
+            })
         }
     }
     fun updateColumnSpans(id: String, columnIndex: Int, spans: List<InlineSpan>) {
@@ -302,12 +335,11 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
             document = null
             history.clear()
             redo.clear()
+            syncUndoFlags()
         }
-        tabs = tabs - id
-        persistTabs()
         viewModelScope.launch {
             try {
-                store.scope.async { }.await()
+                store.flushPendingSaves()
                 store.deleteDocument(id)
             } catch (e: Exception) {
                 error = "Cannot delete note: ${e.message}"
@@ -374,7 +406,7 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun removeProperty(propId: String) = change { doc ->
         DocumentPropertiesLogic.withProperties(doc, doc.properties.filterNot { it.id == propId })
     }
-    fun replaceRun(oldRunBlocks: List<TextBlock>, newRunBlocks: List<TextBlock>) = change { doc ->
+    fun replaceRun(oldRunBlocks: List<TextBlock>, newRunBlocks: List<TextBlock>) = change(coalesceKey = "run") { doc ->
         doc.copy(blocks = ContinuousRunCodec.replaceRunBlocks(doc.blocks, oldRunBlocks, newRunBlocks))
     }
     fun replaceBlocks(blocks: List<TextBlock>) = change { doc ->
@@ -383,8 +415,12 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     fun undo(forward: Boolean = false) {
         val from = if (forward) redo else history; val to = if (forward) history else redo
         if (from.isEmpty()) return
-        document?.let { to.addLast(it) }
+        document?.let {
+            to.addLast(it)
+            DocumentSyncUndoLogic.trimHistory(to)
+        }
         val restored = from.removeLast()
+        lastHistoryKey = null
         val normalizedBlocks = TextEditing.ensureTrailingEditableBlock(restored.blocks)
         dirtyGeneration++
         onLocalEdit?.invoke()
@@ -484,36 +520,154 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
     }
     @Suppress("DEPRECATION")
     private fun startRecordingNow(id: String, expectedDocId: String?) {
+        val targetDocId = expectedDocId ?: document?.id ?: return
         if (recordingId != null ||
-            (expectedDocId != null && document?.id != expectedDocId) ||
+            audioStartJob?.isActive == true ||
+            document?.id != targetDocId ||
             document?.blocks?.none { it.id == id } != false
         ) return
         onAudioWillStart?.invoke()
         stopPlayback()
         val name = "${UUID.randomUUID()}.m4a"
-        val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
-        try {
-            r.setAudioSource(MediaRecorder.AudioSource.MIC)
-            r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            r.setAudioEncodingBitRate(64_000); r.setAudioSamplingRate(44_100); r.setAudioChannels(1)
-            r.setOutputFile(store.attachment(name).absolutePath + ".recording")
-            r.prepare(); r.start()
-            recorder = r; recordingId = id; recordingName = name
-            recordingStarted = android.os.SystemClock.elapsedRealtime()
-        } catch (e: Exception) { r.release(); java.io.File(store.attachment(name).absolutePath + ".recording").delete(); error = "Recording could not start: ${e.message}" }
+        val dest = store.attachment(name)
+        val temp = File(dest.absolutePath + ".recording")
+        recordingId = id
+        recordingName = name
+        activeRecordingTemp = temp
+        audioStartJob = viewModelScope.launch {
+            var created: MediaRecorder? = null
+            try {
+                val startedRecorder = withContext(Dispatchers.IO) {
+                    val r = if (Build.VERSION.SDK_INT >= 31) MediaRecorder(context) else MediaRecorder()
+                    created = r
+                    r.setAudioSource(MediaRecorder.AudioSource.MIC)
+                    r.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
+                    r.setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
+                    r.setAudioEncodingBitRate(64_000)
+                    r.setAudioSamplingRate(44_100)
+                    r.setAudioChannels(1)
+                    r.setOutputFile(temp.absolutePath)
+                    r.prepare()
+                    r.start()
+                    r
+                }
+                if (recordingId != id || recordingName != name ||
+                    document?.id != targetDocId || document?.blocks?.none { it.id == id } != false
+                ) {
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        runCatching { startedRecorder.stop() }
+                        runCatching { startedRecorder.release() }
+                        temp.delete()
+                    }
+                    if (recordingName == name) {
+                        recordingId = null
+                        recordingName = null
+                        activeRecordingTemp = null
+                    }
+                    return@launch
+                }
+                recorder = startedRecorder
+                recordingStarted = SystemClock.elapsedRealtime()
+            } catch (e: CancellationException) {
+                val toRelease = created
+                withContext(NonCancellable + Dispatchers.IO) {
+                    if (toRelease != null) runCatching { toRelease.release() }
+                    temp.delete()
+                }
+                if (recordingName == name) {
+                    recordingId = null
+                    recordingName = null
+                    activeRecordingTemp = null
+                }
+                throw e
+            } catch (e: Exception) {
+                val toRelease = created
+                withContext(NonCancellable + Dispatchers.IO) {
+                    if (toRelease != null) runCatching { toRelease.release() }
+                    temp.delete()
+                }
+                if (recordingName == name) {
+                    recordingId = null
+                    recordingName = null
+                    activeRecordingTemp = null
+                }
+                error = "Recording could not start: ${e.message}"
+            } finally {
+                audioStartJob = null
+            }
+        }
     }
-    fun stopRecording() {
-        val r = recorder ?: return
-        val id = recordingId; val name = recordingName!!
-        recorder = null; recordingId = null; recordingName = null
-        val temp = java.io.File(store.attachment(name).absolutePath + ".recording")
-        try {
-            r.stop()
-            check(temp.renameTo(store.attachment(name))) { "Could not finalize audio" }
-            if (id != null) update(id) { it.copy(kind = TextBlockKind.AUDIO, attachment = name, durationMs = android.os.SystemClock.elapsedRealtime() - recordingStarted) }
-        } catch (e: Exception) { temp.delete(); error = "Recording was too short or could not be saved: ${e.message}" }
-        finally { r.release() }
+    fun stopRecording(forLeaveDocSnapshot: TextDocument? = null) {
+        audioStartJob?.cancel()
+        audioStartJob = null
+        val r = recorder
+        val id = recordingId
+        val name = recordingName
+        val temp = activeRecordingTemp
+        val started = recordingStarted
+        recorder = null
+        recordingId = null
+        recordingName = null
+        activeRecordingTemp = null
+        if (r == null || name == null) {
+            if (temp != null) {
+                audioCleanupScope.launch { runCatching { temp.delete() } }
+            }
+            return
+        }
+        val duration = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+        val dest = store.attachment(name)
+        val tempFile = temp ?: File(dest.absolutePath + ".recording")
+        val targetDocId = forLeaveDocSnapshot?.id ?: document?.id
+        audioCleanupScope.launch {
+            var finalized = false
+            var failureMessage: String? = null
+            try {
+                r.stop()
+                check(tempFile.renameTo(dest)) { "Could not finalize audio" }
+                finalized = true
+            } catch (e: Exception) {
+                runCatching { tempFile.delete() }
+                runCatching { if (dest.exists() && dest.length() == 0L) dest.delete() }
+                failureMessage = e.message
+            } finally {
+                runCatching { r.release() }
+            }
+            if (!finalized) {
+                if (forLeaveDocSnapshot == null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        error = "Recording was too short or could not be saved: $failureMessage"
+                    }
+                }
+                return@launch
+            }
+            withContext(Dispatchers.Main.immediate) {
+                val stillOpenAndHasBlock = id != null &&
+                    document?.id == targetDocId &&
+                    document?.blocks?.any { it.id == id } == true
+                when {
+                    forLeaveDocSnapshot != null && id != null && forLeaveDocSnapshot.blocks.any { it.id == id } -> {
+                        val updatedDoc = forLeaveDocSnapshot.copy(
+                            blocks = forLeaveDocSnapshot.blocks.map {
+                                if (it.id == id) it.copy(kind = TextBlockKind.AUDIO, attachment = name, durationMs = duration) else it
+                            },
+                            revision = UUID.randomUUID().toString(),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                        store.enqueueSave(updatedDoc)
+                        if (stillOpenAndHasBlock) {
+                            document = updatedDoc
+                        }
+                    }
+                    stillOpenAndHasBlock -> {
+                        update(id!!) { it.copy(kind = TextBlockKind.AUDIO, attachment = name, durationMs = duration) }
+                    }
+                    else -> {
+                        withContext(Dispatchers.IO) { runCatching { dest.delete() } }
+                    }
+                }
+            }
+        }
     }
     fun play(block: TextBlock) {
         if (playingId == block.id) { stopPlayback(); return }
@@ -521,28 +675,85 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         stopRecording()
         stopPlayback()
         val name = block.attachment ?: return
-        try {
-            val p = MediaPlayer(); player = p; playingId = block.id
-            p.setDataSource(store.attachment(name).absolutePath)
-            p.setOnPreparedListener { if (player === it) it.start() }
-            p.setOnCompletionListener { stopPlayback() }
-            p.setOnErrorListener { _, _, _ -> stopPlayback(); error = "Audio could not be played. Check attachment sync."; true }
-            p.prepareAsync() // Never create or prepare a player just to display an audio block.
-        } catch (e: Exception) { stopPlayback(); error = "Cannot play audio: ${e.message}" }
+        playingId = block.id
+        playJob = viewModelScope.launch {
+            var preparedPlayer: MediaPlayer? = null
+            try {
+                val created = withContext(Dispatchers.IO) {
+                    val file = store.attachment(name)
+                    if (!file.exists()) return@withContext null
+                    val p = MediaPlayer()
+                    preparedPlayer = p
+                    p.setDataSource(file.absolutePath)
+                    p
+                }
+                if (created == null) {
+                    if (playingId == block.id) {
+                        playingId = null
+                        error = "Audio file not found. Check attachment sync."
+                    }
+                    return@launch
+                }
+                if (playingId != block.id) {
+                    audioCleanupScope.launch { runCatching { created.release() } }
+                    return@launch
+                }
+                player = created
+                created.setOnPreparedListener { if (player === it) it.start() }
+                created.setOnCompletionListener { if (player === it) stopPlayback() }
+                created.setOnErrorListener { mp, _, _ ->
+                    if (player === mp) {
+                        stopPlayback()
+                        error = "Audio could not be played. Check attachment sync."
+                    }
+                    true
+                }
+                created.prepareAsync() // Never create or prepare a player just to display an audio block.
+            } catch (e: CancellationException) {
+                val toRelease = preparedPlayer
+                if (toRelease != null) audioCleanupScope.launch { runCatching { toRelease.release() } }
+                throw e
+            } catch (e: Exception) {
+                val toRelease = preparedPlayer
+                if (toRelease != null) audioCleanupScope.launch { runCatching { toRelease.release() } }
+                if (playingId == block.id) {
+                    stopPlayback()
+                    error = "Cannot play audio: ${e.message}"
+                }
+            } finally {
+                playJob = null
+            }
+        }
     }
-    fun stopPlayback() { player?.release(); player = null; playingId = null }
+    fun stopPlayback() {
+        playJob?.cancel()
+        playJob = null
+        val p = player
+        player = null
+        playingId = null
+        if (p != null) {
+            audioCleanupScope.launch { runCatching { p.release() } }
+        }
+    }
     fun leave() {
-        stopRecording(); stopPlayback()
+        val snapshotBeforeLeave = if (recorder != null) document else null
+        stopRecording(forLeaveDocSnapshot = snapshotBeforeLeave)
+        stopPlayback()
         val needsSave = hasPendingLocalEdits()
         saveJob?.cancel()
         val gen = dirtyGeneration
         document?.let {
             positions[it.id] = scrollIndex to focusId
             store.syncPrefs.edit().putInt("scroll-${it.id}", scrollIndex).putString("focus-${it.id}", focusId).apply()
-            if (needsSave) {
+            if (snapshotBeforeLeave == null && needsSave && gen > maxOf(lastSavedGeneration, lastEnqueuedSaveGeneration)) {
+                lastEnqueuedSaveGeneration = gen
                 store.enqueueSave(it) { lastSavedGeneration = maxOf(lastSavedGeneration, gen) }
             }
         }
+    }
+    fun dispose() {
+        leave()
+        viewModelScope.cancel()
     }
     override fun onCleared() { leave() }
 }

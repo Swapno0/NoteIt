@@ -640,6 +640,7 @@ private fun CustomizeToolbarButton(onClick: () -> Unit) {
 
 @Composable
 private fun DragHandle(onDragDelta: (Float, Float) -> Unit) {
+    val latestOnDragDelta by rememberUpdatedState(onDragDelta)
     Box(
         modifier = Modifier
             .size(28.dp)
@@ -647,7 +648,7 @@ private fun DragHandle(onDragDelta: (Float, Float) -> Unit) {
             .pointerInput(Unit) {
                 detectDragGestures { change, dragAmount ->
                     change.consume()
-                    onDragDelta(dragAmount.x, dragAmount.y)
+                    latestOnDragDelta(dragAmount.x, dragAmount.y)
                 }
             },
         contentAlignment = Alignment.Center

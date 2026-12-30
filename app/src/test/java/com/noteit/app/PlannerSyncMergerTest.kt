@@ -3,12 +3,16 @@ package com.noteit.app
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.repository.PlannerRepository
 import com.noteit.app.model.CalendarEventSyncRecord
+import com.noteit.app.model.CellValue
 import com.noteit.app.model.DatabaseFactory
 import com.noteit.app.model.DatabaseRowSyncRecord
+import com.noteit.app.model.DatabaseSchema
 import com.noteit.app.model.FolderSyncRecord
 import com.noteit.app.model.PlannerEngine
+import com.noteit.app.model.PlannerSerializer
 import com.noteit.app.model.RecurrenceRule
 import com.noteit.app.model.RecurrenceSpec
+import com.noteit.app.model.SavedDatabaseView
 import com.noteit.app.model.UserDatabaseExportBundle
 import com.noteit.app.sync.DriveSyncManager
 import com.noteit.app.sync.DriveSyncPlanner
@@ -382,5 +386,17 @@ class PlannerSyncMergerTest {
         val merged = PlannerEngine.mergeDatabaseBundles(local, remote)
         assertNull(merged.folderId)
         assertEquals(201L, merged.metaUpdatedAt)
+    }
+
+    @Test
+    fun strictPlannerDecodersThrowOnCorruptJsonAndAllowBlank() {
+        assertEquals(DatabaseSchema(), PlannerSerializer.decodeSchemaStrict(""))
+        assertEquals(emptyList<SavedDatabaseView>(), PlannerSerializer.decodeViewsStrict("   "))
+        assertEquals(emptyMap<String, CellValue>(), PlannerSerializer.decodePropsStrict("{}"))
+        assertEquals(emptyMap<String, CellValue>(), PlannerSerializer.decodePropsStrict(""))
+
+        assertTrue(runCatching { PlannerSerializer.decodeSchemaStrict("{corrupt") }.exceptionOrNull() is IllegalStateException)
+        assertTrue(runCatching { PlannerSerializer.decodeViewsStrict("{corrupt") }.exceptionOrNull() is IllegalStateException)
+        assertTrue(runCatching { PlannerSerializer.decodePropsStrict("{corrupt") }.exceptionOrNull() is IllegalStateException)
     }
 }

@@ -14,6 +14,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
  * Lightweight app-level manager for Flexcil-style notebook & PDF editor tabs.
@@ -26,11 +28,25 @@ class EditorTabsManager(
     private val sessionStore: NotebookUiSessionStore? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistMutex = Mutex()
     private val _state = MutableStateFlow(EditorTabsState())
     val state: StateFlow<EditorTabsState> = _state.asStateFlow()
 
     @Volatile private var hydrated = false
+    @Volatile private var lastPersisted: EditorTabsState? = null
     private var pageIndexPersistJob: Job? = null
+
+    private suspend fun persistLatest() {
+        persistMutex.withLock {
+            val latest = _state.value
+            if (latest != lastPersisted) {
+                runCatching {
+                    prefsRepo.setEditorTabs(latest)
+                    lastPersisted = latest
+                }
+            }
+        }
+    }
 
     init {
         scope.launch {
@@ -47,10 +63,12 @@ class EditorTabsManager(
                 if (next != current) {
                     _state.value = next
                 }
-                if (strippedLegacyDocs || next != rawRestored && current.tabs.isNotEmpty()) next else null
+                if (strippedLegacyDocs || next != restored) next else null
             }
             if (toPersistAfterHydration != null) {
-                runCatching { prefsRepo.setEditorTabs(toPersistAfterHydration) }
+                persistLatest()
+            } else {
+                persistMutex.withLock { lastPersisted = restored }
             }
 
             noteRepository.observeNotebooks().collect { activeNotebooks ->
@@ -70,7 +88,7 @@ class EditorTabsManager(
             } else null
         }
         if (updated != null) {
-            runCatching { prefsRepo.setEditorTabs(updated) }
+            persistLatest()
         }
     }
 
@@ -110,8 +128,7 @@ class EditorTabsManager(
             pageIndexPersistJob?.cancel()
             pageIndexPersistJob = scope.launch {
                 delay(250L)
-                val latest = synchronized(this@EditorTabsManager) { _state.value }
-                runCatching { prefsRepo.setEditorTabs(latest) }
+                persistLatest()
             }
         }
     }
@@ -155,7 +172,7 @@ class EditorTabsManager(
         if (changed && hydrated) {
             pageIndexPersistJob?.cancel()
             scope.launch {
-                runCatching { prefsRepo.setEditorTabs(next) }
+                persistLatest()
             }
         }
         return next

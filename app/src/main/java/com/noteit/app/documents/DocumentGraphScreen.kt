@@ -3,10 +3,17 @@ package com.noteit.app.documents
 import android.graphics.Paint
 import android.graphics.Typeface
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.res.stringResource
+import com.noteit.app.R
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -67,6 +74,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -234,6 +242,7 @@ fun DocumentGraphScreen(
         )
     }
 
+    val simLock = remember { Any() }
     val simHolder = remember { arrayOfNulls<ForceGraphSimulation>(1) }
     val simulation = remember(graphData) {
         val next = ForceGraphSimulation(graphData)
@@ -241,8 +250,11 @@ fun DocumentGraphScreen(
         simHolder[0] = next
         next
     }
+    val renderXState = remember(simulation) { mutableStateOf(simulation.x.copyOf()) }
+    val renderYState = remember(simulation) { mutableStateOf(simulation.y.copyOf()) }
 
-    var frameTick by remember { mutableIntStateOf(0) }
+    val frameTickState = remember { mutableIntStateOf(0) }
+    var reheatEpoch by remember { mutableIntStateOf(0) }
     var viewportSize by remember { mutableStateOf(IntSize.Zero) }
     var selectedNodeId by remember { mutableStateOf<String?>(null) }
     var hoveredNodeId by remember { mutableStateOf<String?>(null) }
@@ -269,12 +281,18 @@ fun DocumentGraphScreen(
         label = "graphSpotlight"
     )
 
-    val camX = remember { Animatable(0f) }
-    val camY = remember { Animatable(0f) }
-    val camZoom = remember { Animatable(1f) }
+    val camXState = remember { mutableFloatStateOf(0f) }
+    val camYState = remember { mutableFloatStateOf(0f) }
+    val camZoomState = remember { mutableFloatStateOf(1f) }
+    val fitAnimJobHolder = remember { arrayOfNulls<Job>(1) }
+
+    fun cancelFitAnim() {
+        fitAnimJobHolder[0]?.cancel()
+        fitAnimJobHolder[0] = null
+    }
 
     fun fitToViewport(animated: Boolean = true) {
-        val bounds = simulation.computeBounds() ?: return
+        val bounds = synchronized(simLock) { simulation.computeBounds() } ?: return
         val w = viewportSize.width.toFloat()
         val h = viewportSize.height.toFloat()
         if (w <= 1f || h <= 1f) return
@@ -284,16 +302,26 @@ fun DocumentGraphScreen(
         val targetZoom = minOf((w * padding) / contentW, (h * padding) / contentH).coerceIn(0.18f, 2.2f)
         val targetX = (bounds.minX + bounds.maxX) * 0.5f
         val targetY = (bounds.minY + bounds.maxY) * 0.5f
-        scope.launch {
-            if (animated) {
-                launch { camX.animateTo(targetX, tween(340, easing = FastOutSlowInEasing)) }
-                launch { camY.animateTo(targetY, tween(340, easing = FastOutSlowInEasing)) }
-                launch { camZoom.animateTo(targetZoom, tween(340, easing = FastOutSlowInEasing)) }
-            } else {
-                camX.snapTo(targetX)
-                camY.snapTo(targetY)
-                camZoom.snapTo(targetZoom)
+        cancelFitAnim()
+        if (animated) {
+            val startX = camXState.floatValue
+            val startY = camYState.floatValue
+            val startZoom = camZoomState.floatValue
+            fitAnimJobHolder[0] = scope.launch {
+                animate(
+                    initialValue = 0f,
+                    targetValue = 1f,
+                    animationSpec = tween(340, easing = FastOutSlowInEasing)
+                ) { frac, _ ->
+                    camXState.floatValue = startX + (targetX - startX) * frac
+                    camYState.floatValue = startY + (targetY - startY) * frac
+                    camZoomState.floatValue = startZoom + (targetZoom - startZoom) * frac
+                }
             }
+        } else {
+            camXState.floatValue = targetX
+            camYState.floatValue = targetY
+            camZoomState.floatValue = targetZoom
         }
     }
 
@@ -304,24 +332,33 @@ fun DocumentGraphScreen(
         settings.linkForce,
         settings.linkDistance
     ) {
-        simulation.reheat(0.55f)
-        frameTick++
+        synchronized(simLock) { simulation.reheat(0.55f) }
+        reheatEpoch++
+        frameTickState.intValue++
     }
 
-    // Tick physics ONLY while active; suspends cleanly to 0% CPU once settled.
+    // Tick physics off the Main thread ONLY while active; suspends cleanly to 0% CPU once settled.
     val latestSettings by rememberUpdatedState(settings)
-    LaunchedEffect(simulation, draggedNodeIdx, frameTick > -1) {
+    LaunchedEffect(simulation, draggedNodeIdx, reheatEpoch) {
         var stepsSinceBuild = 0
-        while (!simulation.isSettled || draggedNodeIdx >= 0) {
-            withFrameNanos {
-                simulation.step(latestSettings)
-                stepsSinceBuild++
-                if (autoFitPending && stepsSinceBuild == 18 && viewportSize.width > 0 && viewportSize.height > 0) {
-                    autoFitPending = false
-                    fitToViewport(animated = true)
+        while (true) {
+            val keepRunning = synchronized(simLock) { !simulation.isSettled || draggedNodeIdx >= 0 }
+            if (!keepRunning) break
+            val snapshot = withContext(Dispatchers.Default) {
+                synchronized(simLock) {
+                    simulation.step(latestSettings)
+                    Pair(simulation.x.copyOf(), simulation.y.copyOf())
                 }
-                frameTick++
             }
+            renderXState.value = snapshot.first
+            renderYState.value = snapshot.second
+            stepsSinceBuild++
+            if (autoFitPending && stepsSinceBuild == 18 && viewportSize.width > 0 && viewportSize.height > 0) {
+                autoFitPending = false
+                fitToViewport(animated = true)
+            }
+            frameTickState.intValue++
+            withFrameNanos { }
         }
         if (autoFitPending && viewportSize.width > 0 && viewportSize.height > 0) {
             autoFitPending = false
@@ -343,6 +380,18 @@ fun DocumentGraphScreen(
             typeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
         }
     }
+    val ambientGlowBrush = remember(viewportSize, docTheme.linkColor) {
+        val w = viewportSize.width.toFloat().coerceAtLeast(1f)
+        val h = viewportSize.height.toFloat().coerceAtLeast(1f)
+        Brush.radialGradient(
+            colors = listOf(docTheme.linkColor.copy(alpha = 0.045f), Color.Transparent),
+            center = Offset(w * 0.5f, h * 0.5f),
+            radius = maxOf(w, h) * 0.6f
+        )
+    }
+    val unresolvedStroke = remember(density) { Stroke(width = 1.4f * density) }
+    val focusedStroke = remember(density) { Stroke(width = 2.2f * density) }
+    val activeStroke = remember(density) { Stroke(width = 1.4f * density) }
 
     // Precompute node colors whenever graph or color mode/theme changes.
     LaunchedEffect(graphData, settings.colorMode, docTheme) {
@@ -350,30 +399,33 @@ fun DocumentGraphScreen(
         for (i in graphData.nodes.indices) {
             drawScratch.nodeColors[i] = resolveNodeColor(graphData.nodes[i], settings.colorMode, docTheme).toArgb()
         }
-        frameTick++
+        frameTickState.intValue++
     }
 
     fun screenToWorldX(sx: Float): Float =
-        (sx - viewportSize.width * 0.5f) / camZoom.value + camX.value
+        (sx - viewportSize.width * 0.5f) / camZoomState.floatValue + camXState.floatValue
 
     fun screenToWorldY(sy: Float): Float =
-        (sy - viewportSize.height * 0.5f) / camZoom.value + camY.value
+        (sy - viewportSize.height * 0.5f) / camZoomState.floatValue + camYState.floatValue
 
     fun findNodeAtScreen(pos: Offset): Int {
         val nodes = graphData.nodes
         if (nodes.isEmpty()) return -1
         val cx = viewportSize.width * 0.5f
         val cy = viewportSize.height * 0.5f
-        val zoom = camZoom.value
-        val curCamX = camX.value
-        val curCamY = camY.value
+        val zoom = camZoomState.floatValue
+        val curCamX = camXState.floatValue
+        val curCamY = camYState.floatValue
+        val xs = renderXState.value
+        val ys = renderYState.value
         val minHitPx = 22f * density
         val extraPadPx = 14f * density
         var bestIdx = -1
         var bestDistSq = Float.POSITIVE_INFINITY
         for (i in nodes.indices) {
-            val sx = (simulation.x[i] - curCamX) * zoom + cx
-            val sy = (simulation.y[i] - curCamY) * zoom + cy
+            if (i >= xs.size || i >= ys.size) break
+            val sx = (xs[i] - curCamX) * zoom + cx
+            val sy = (ys[i] - curCamY) * zoom + cy
             val radiusPx = (nodes[i].baseRadius * settings.nodeSizeScale * zoom).coerceAtLeast(3.5f * density)
             val hitR = maxOf(radiusPx + extraPadPx, minHitPx)
             val dx = pos.x - sx
@@ -430,9 +482,9 @@ fun DocumentGraphScreen(
                 val pressed = event.changes.filter { it.pressed }
                 if (pressed.isEmpty()) {
                     if (isDraggingNode) {
-                        latestSim.releaseDrag()
+                        synchronized(simLock) { latestSim.releaseDrag() }
                         draggedNodeIdx = -1
-                        frameTick++
+                        frameTickState.intValue++
                     } else if (!isPanning && !wasMultiTouch) {
                         if (hitIdx in latestGraph.nodes.indices) {
                             val node = latestGraph.nodes[hitIdx]
@@ -450,7 +502,7 @@ fun DocumentGraphScreen(
 
                 if (pressed.size >= 2) {
                     if (isDraggingNode) {
-                        latestSim.releaseDrag()
+                        synchronized(simLock) { latestSim.releaseDrag() }
                         draggedNodeIdx = -1
                         isDraggingNode = false
                     }
@@ -463,20 +515,17 @@ fun DocumentGraphScreen(
                         prevCentroid = centroid
                         prevSpan = span
                     } else {
-                        val oldZoom = camZoom.value
+                        cancelFitAnim()
+                        val oldZoom = camZoomState.floatValue
                         val factor = (span / prevSpan).coerceIn(0.75f, 1.35f)
                         val newZoom = (oldZoom * factor).coerceIn(0.15f, 5.0f)
                         val halfW = viewportSize.width * 0.5f
                         val halfH = viewportSize.height * 0.5f
-                        val worldAnchorX = (prevCentroid.x - halfW) / oldZoom + camX.value
-                        val worldAnchorY = (prevCentroid.y - halfH) / oldZoom + camY.value
-                        val nextCamX = worldAnchorX - (centroid.x - halfW) / newZoom
-                        val nextCamY = worldAnchorY - (centroid.y - halfH) / newZoom
-                        scope.launch {
-                            camZoom.snapTo(newZoom)
-                            camX.snapTo(nextCamX)
-                            camY.snapTo(nextCamY)
-                        }
+                        val worldAnchorX = (prevCentroid.x - halfW) / oldZoom + camXState.floatValue
+                        val worldAnchorY = (prevCentroid.y - halfH) / oldZoom + camYState.floatValue
+                        camZoomState.floatValue = newZoom
+                        camXState.floatValue = worldAnchorX - (centroid.x - halfW) / newZoom
+                        camYState.floatValue = worldAnchorY - (centroid.y - halfH) / newZoom
                         prevCentroid = centroid
                         prevSpan = span
                     }
@@ -502,8 +551,16 @@ fun DocumentGraphScreen(
                         selectedNodeId = latestGraph.nodes[hitIdx].id
                     }
                     if (isDraggingNode) {
-                        latestSim.dragNode(hitIdx, screenToWorldX(curPos.x), screenToWorldY(curPos.y))
-                        frameTick++
+                        val wx = screenToWorldX(curPos.x)
+                        val wy = screenToWorldY(curPos.y)
+                        synchronized(simLock) { latestSim.dragNode(hitIdx, wx, wy) }
+                        val xs = renderXState.value
+                        val ys = renderYState.value
+                        if (hitIdx in xs.indices && hitIdx in ys.indices) {
+                            xs[hitIdx] = wx
+                            ys[hitIdx] = wy
+                        }
+                        frameTickState.intValue++
                         cur.consume()
                     }
                 } else {
@@ -512,14 +569,13 @@ fun DocumentGraphScreen(
                         prevCentroid = curPos
                     }
                     if (isPanning) {
+                        cancelFitAnim()
                         val dx = curPos.x - prevCentroid.x
                         val dy = curPos.y - prevCentroid.y
                         prevCentroid = curPos
-                        val z = camZoom.value
-                        scope.launch {
-                            camX.snapTo(camX.value - dx / z)
-                            camY.snapTo(camY.value - dy / z)
-                        }
+                        val z = camZoomState.floatValue
+                        camXState.floatValue -= dx / z
+                        camYState.floatValue -= dy / z
                         cur.consume()
                     }
                 }
@@ -533,7 +589,18 @@ fun DocumentGraphScreen(
 
     val selectedNode = if (selectedIndex in graphData.nodes.indices) graphData.nodes[selectedIndex] else null
     val docCount = remember(graphData) { graphData.nodes.count { it.kind == GraphNodeKind.DOCUMENT } }
-    val edgeCount = graphData.edges.size
+    val drawEdges = remember(graphData) {
+        val seen = HashSet<Long>(graphData.edges.size)
+        ArrayList<GraphEdge>(graphData.edges.size).also { out ->
+            for (e in graphData.edges) {
+                val a = minOf(e.sourceIndex, e.targetIndex)
+                val b = maxOf(e.sourceIndex, e.targetIndex)
+                val key = (a.toLong() shl 32) or (b.toLong() and 0xFFFFFFFFL)
+                if (seen.add(key)) out.add(e)
+            }
+        }
+    }
+    val edgeCount = drawEdges.size
 
     Box(
         modifier = modifier
@@ -542,31 +609,24 @@ fun DocumentGraphScreen(
             .onSizeChanged { viewportSize = it }
     ) {
         // Full-bleed interactive hardware-accelerated Canvas.
+        val graphCanvasDesc = stringResource(R.string.cd_graph_canvas, docCount, edgeCount)
         Canvas(
             modifier = Modifier
                 .fillMaxSize()
+                .semantics { contentDescription = graphCanvasDesc }
                 .then(hoverModifier)
                 .then(touchModifier)
         ) {
-            // Observe frameTick to redraw on physics ticks without recomposing HUD chrome.
-            val tick = frameTick
+            // Observe frameTickState strictly inside draw scope so HUD chrome never recomposes on physics ticks.
+            val tick = frameTickState.intValue
             if (tick < 0) return@Canvas
 
             val w = size.width
             val h = size.height
             if (w <= 1f || h <= 1f) return@Canvas
 
-            // Subtle Obsidian-like ambient glow behind center.
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        docTheme.linkColor.copy(alpha = 0.045f),
-                        Color.Transparent
-                    ),
-                    center = Offset(w * 0.5f, h * 0.5f),
-                    radius = maxOf(w, h) * 0.6f
-                )
-            )
+            // Subtle Obsidian-like ambient glow behind center (pre-allocated brush).
+            drawRect(brush = ambientGlowBrush)
 
             val nodes = graphData.nodes
             val edges = graphData.edges
@@ -585,9 +645,9 @@ fun DocumentGraphScreen(
 
             val cx = w * 0.5f
             val cy = h * 0.5f
-            val zoom = camZoom.value
-            val curCamX = camX.value
-            val curCamY = camY.value
+            val zoom = camZoomState.floatValue
+            val curCamX = camXState.floatValue
+            val curCamY = camYState.floatValue
             val viewPad = 140f / zoom
             val viewMinX = curCamX - (cx / zoom) - viewPad
             val viewMaxX = curCamX + (cx / zoom) + viewPad
@@ -616,11 +676,12 @@ fun DocumentGraphScreen(
             var normalLen = 0
             var highlightLen = 0
 
-            val xs = simulation.x
-            val ys = simulation.y
-            for (e in edges) {
+            val xs = renderXState.value
+            val ys = renderYState.value
+            for (e in drawEdges) {
                 val s = e.sourceIndex
                 val t = e.targetIndex
+                if (s >= xs.size || t >= xs.size || s >= ys.size || t >= ys.size) continue
                 val wx1 = xs[s]
                 val wy1 = ys[s]
                 val wx2 = xs[t]
@@ -749,7 +810,7 @@ fun DocumentGraphScreen(
                             color = baseColor.copy(alpha = baseColor.alpha * nodeAlpha),
                             radius = radiusPx,
                             center = Offset(sx, sy),
-                            style = Stroke(width = 1.4f * density)
+                            style = unresolvedStroke
                         )
                     }
                     GraphNodeKind.TAG -> {
@@ -775,7 +836,7 @@ fun DocumentGraphScreen(
                                 color = (if (isFocused) linkAccent else linkAccent.copy(alpha = 0.7f)).copy(alpha = nodeAlpha),
                                 radius = radiusPx + 1.2f * density,
                                 center = Offset(sx, sy),
-                                style = Stroke(width = if (isFocused) 2.2f * density else 1.4f * density)
+                                style = if (isFocused) focusedStroke else activeStroke
                             )
                         }
                     }
@@ -973,7 +1034,7 @@ fun DocumentGraphScreen(
                 IconButton(onClick = { fitToViewport(animated = true) }, modifier = Modifier.size(40.dp)) {
                     Icon(
                         imageVector = Icons.Default.MyLocation,
-                        contentDescription = "Fit graph to screen",
+                        contentDescription = stringResource(R.string.cd_fit_graph),
                         tint = docTheme.bodyTextColor,
                         modifier = Modifier.size(19.dp)
                     )
@@ -988,7 +1049,7 @@ fun DocumentGraphScreen(
                 IconButton(onClick = { controlsExpanded = !controlsExpanded }, modifier = Modifier.size(40.dp)) {
                     Icon(
                         imageVector = Icons.Default.Tune,
-                        contentDescription = "Graph filters and forces",
+                        contentDescription = stringResource(R.string.cd_graph_controls),
                         tint = if (controlsExpanded) docTheme.linkColor else docTheme.bodyTextColor,
                         modifier = Modifier.size(19.dp)
                     )
@@ -1017,8 +1078,9 @@ fun DocumentGraphScreen(
                         nodeSizeScale = 1.0f,
                         textFadeThreshold = 0.78f
                     )
-                    simulation.reheat(0.85f)
-                    frameTick++
+                    synchronized(simLock) { simulation.reheat(0.85f) }
+                    reheatEpoch++
+                    frameTickState.intValue++
                 },
                 onClose = { controlsExpanded = false }
             )

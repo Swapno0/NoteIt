@@ -58,11 +58,22 @@ class NoteItApplication : Application() {
         container.pageTileCache.configureMemoryBudget(DeviceMemoryBudgets.pageTileCacheBytes(memoryProfile))
         container.pageRasterCache.configureMemoryBudget(DeviceMemoryBudgets.pageRasterCacheBytes(memoryProfile))
         appScope.launch {
+            ThemeTypefaces.preload()
             container.noteRepository.externalizeOversizedPageRows()
             container.noteRepository.backfillStrokeCountsIfNeeded()
             container.noteRepository.cleanupOrphanedPageFiles()
-            container.noteRepository.cleanupOrphanedImages()
-            container.noteRepository.cleanupOrphanedPdfs()
+            val protectedImages = when (val clip = container.clipboard.value) {
+                is com.noteit.app.model.AppClipboardItem.CapturedImage -> setOf(clip.fileName)
+                is com.noteit.app.model.AppClipboardItem.Selection ->
+                    clip.content.images.mapTo(HashSet()) { it.fileName }
+                null -> emptySet()
+            }
+            val isSafeForCleanup = { container.sharedEditorResources.registry.activePaneCount() == 0 }
+            container.noteRepository.cleanupOrphanedImages(
+                protectedFileNames = protectedImages,
+                isSafeToRun = isSafeForCleanup
+            )
+            container.noteRepository.cleanupOrphanedPdfs(isSafeToRun = isSafeForCleanup)
             cleanupStaleCacheFiles()
             NoteItDatabase.seedIfNeeded(container.database)
             val prefs = container.preferencesRepository.current()
@@ -134,7 +145,8 @@ class NoteItApplication : Application() {
                 StrokeCanvasRenderer.trimStrokePathCache(0.1f)
                 StrokeCanvasRenderer.clearImageCache()
                 if (::container.isInitialized) {
-                    container.pdfPageCache.clear()
+                    container.pdfPageCache.evictMemoryCacheOnly()
+                    appScope.launch { container.pdfPageCache.clear() }
                     container.pageTileCache.clear()
                     container.pdfTextService.trimMemory()
                     container.pageRasterCache.trimMemory(0.25f)

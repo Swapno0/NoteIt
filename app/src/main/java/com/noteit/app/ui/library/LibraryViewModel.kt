@@ -84,7 +84,8 @@ data class LibraryUiState(
     val pdfCount: Int = 0,
     val preferences: UserPreferences = UserPreferences(),
     val syncState: SyncUiState = SyncUiState(),
-    val statusMessage: String? = null
+    val statusMessage: String? = null,
+    val todayEpochDay: Long = java.time.LocalDate.now().toEpochDay()
 )
 
 class LibraryViewModel(private val container: AppContainer) : ViewModel() {
@@ -142,6 +143,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         viewModelScope.launch {
             if (folder.parentFolderId != targetParentId) {
                 if (!repo.moveFolderToFolder(folderId, targetParentId)) return@launch
+                val remainingOldSiblings = allFolders
+                    .filter { it.parentFolderId == folder.parentFolderId && it.id != folderId }
+                    .map { it.id }
+                library.reorder(folder.parentFolderId, remainingOldSiblings)
             }
             library.reorder(targetParentId, newIds)
             syncManager.markFoldersDirty()
@@ -158,7 +163,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         repo.observeTrash(),
         plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
-        syncManager.uiState
+        syncManager.uiState,
+        container.todayEpochDay
     ) { arr ->
         val params = arr[0] as FilterParams
         @Suppress("UNCHECKED_CAST")
@@ -171,6 +177,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val databases = arr[4] as List<UserDatabaseEntity>
         val prefs = arr[5] as UserPreferences
         val syncState = arr[6] as SyncUiState
+        val todayEpochDay = arr[7] as Long
 
         val folderMap = allFolders.associateBy { it.id }
         val effectiveFolderId = params.folderId?.takeIf { it in folderMap }
@@ -235,7 +242,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             favCount = allNotebooks.count { it.isFavorite },
             pdfCount = allNotebooks.count { it.pdfFileName != null },
             preferences = prefs,
-            syncState = syncState
+            syncState = syncState,
+            todayEpochDay = todayEpochDay
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LibraryUiState())
 
@@ -483,7 +491,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                 _statusMessage.value = "Imported \"${nb.title}\" (${nb.pageCount} pages)"
                 onImported(nb.id)
             } else {
-                _statusMessage.value = "Could not import PDF file"
+                _statusMessage.value = container.pdfImportManager.lastErrorMessage ?: "Could not import PDF file"
             }
         }
     }

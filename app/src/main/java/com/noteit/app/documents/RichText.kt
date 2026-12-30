@@ -45,7 +45,8 @@ object RichText {
 
     fun normalize(spans: List<InlineSpan>, textLength: Int): List<InlineSpan> {
         if (textLength <= 0 || spans.isEmpty()) return emptyList()
-        val clamped = spans.mapNotNull { sp ->
+        val clamped = ArrayList<InlineSpan>(spans.size)
+        for (sp in spans) {
             val s = sp.start.coerceIn(0, textLength)
             val e = sp.end.coerceIn(s, textLength)
             val c = sp.color.cleanColor()
@@ -53,81 +54,118 @@ object RichText {
             val url = sp.linkUrl.cleanMeta()
             val docId = sp.linkedDocId.cleanMeta()
             if (s < e && hasAnyStyle(sp.bold, sp.italic, c, sp.underline, sp.strikethrough, sp.code, hl, url, docId)) {
-                InlineSpan(
-                    start = s,
-                    end = e,
-                    bold = sp.bold,
-                    italic = sp.italic,
-                    color = c,
-                    underline = sp.underline,
-                    strikethrough = sp.strikethrough,
-                    code = sp.code,
-                    highlight = hl,
-                    linkUrl = url,
-                    linkedDocId = docId
-                )
-            } else null
-        }
-        if (clamped.isEmpty()) return emptyList()
-        val points = sortedSetOf<Int>()
-        for (sp in clamped) {
-            points.add(sp.start)
-            points.add(sp.end)
-        }
-        val pts = points.toIntArray()
-        val result = ArrayList<InlineSpan>(pts.size)
-        for (i in 0 until pts.lastIndex) {
-            val a = pts[i]
-            val b = pts[i + 1]
-            if (a >= b) continue
-            var bold = false
-            var italic = false
-            var color: String? = null
-            var underline = false
-            var strikethrough = false
-            var code = false
-            var highlight: String? = null
-            var linkUrl: String? = null
-            var linkedDocId: String? = null
-            for (sp in clamped) {
-                if (sp.start <= a && sp.end >= b) {
-                    if (sp.bold) bold = true
-                    if (sp.italic) italic = true
-                    if (sp.color != null) color = sp.color
-                    if (sp.underline) underline = true
-                    if (sp.strikethrough) strikethrough = true
-                    if (sp.code) code = true
-                    if (sp.highlight != null) highlight = sp.highlight
-                    if (sp.linkUrl != null) linkUrl = sp.linkUrl
-                    if (sp.linkedDocId != null) linkedDocId = sp.linkedDocId
-                }
-            }
-            if (!hasAnyStyle(bold, italic, color, underline, strikethrough, code, highlight, linkUrl, linkedDocId)) continue
-            val prev = result.lastOrNull()
-            if (prev != null && prev.end == a &&
-                prev.bold == bold && prev.italic == italic && prev.color == color &&
-                prev.underline == underline && prev.strikethrough == strikethrough &&
-                prev.code == code && prev.highlight == highlight &&
-                prev.linkUrl == linkUrl && prev.linkedDocId == linkedDocId
-            ) {
-                result[result.lastIndex] = prev.copy(end = b)
-            } else {
-                result.add(
+                clamped.add(
                     InlineSpan(
-                        start = a,
-                        end = b,
-                        bold = bold,
-                        italic = italic,
-                        color = color,
-                        underline = underline,
-                        strikethrough = strikethrough,
-                        code = code,
-                        highlight = highlight,
-                        linkUrl = linkUrl,
-                        linkedDocId = linkedDocId
+                        start = s,
+                        end = e,
+                        bold = sp.bold,
+                        italic = sp.italic,
+                        color = c,
+                        underline = sp.underline,
+                        strikethrough = sp.strikethrough,
+                        code = sp.code,
+                        highlight = hl,
+                        linkUrl = url,
+                        linkedDocId = docId
                     )
                 )
             }
+        }
+        if (clamped.isEmpty()) return emptyList()
+        // Sweep-line O(S log S): encode each endpoint event as ((pos << 32) | ...) isn't needed;
+        // simple sorted IntArray of (pos, delta, spanIdx) objects or parallel arrays.
+        val n = clamped.size
+        val eventCount = n * 2
+        val events = ArrayList<Long>(eventCount)
+        // Pack: bits [63..32] = position (non-negative), bit 31 = isStart (1) vs isEnd (0), bits [30..0] = spanIdx
+        for (idx in 0 until n) {
+            val sp = clamped[idx]
+            events.add((sp.start.toLong() shl 32) or (1L shl 31) or idx.toLong())
+            events.add((sp.end.toLong() shl 32) or idx.toLong())
+        }
+        events.sort()
+
+        var boldCount = 0
+        var italicCount = 0
+        var underlineCount = 0
+        var strikeCount = 0
+        var codeCount = 0
+        val activeColors = java.util.TreeMap<Int, String>()
+        val activeHighlights = java.util.TreeMap<Int, String>()
+        val activeLinks = java.util.TreeMap<Int, String>()
+        val activeDocIds = java.util.TreeMap<Int, String>()
+
+        val result = ArrayList<InlineSpan>(n)
+        var ei = 0
+        var prevPos = -1
+        while (ei < eventCount) {
+            val pos = (events[ei] ushr 32).toInt()
+            if (prevPos >= 0 && pos > prevPos) {
+                val bold = boldCount > 0
+                val italic = italicCount > 0
+                val underline = underlineCount > 0
+                val strikethrough = strikeCount > 0
+                val code = codeCount > 0
+                val color = activeColors.lastEntry()?.value
+                val highlight = activeHighlights.lastEntry()?.value
+                val linkUrl = activeLinks.lastEntry()?.value
+                val linkedDocId = activeDocIds.lastEntry()?.value
+                if (hasAnyStyle(bold, italic, color, underline, strikethrough, code, highlight, linkUrl, linkedDocId)) {
+                    val prev = result.lastOrNull()
+                    if (prev != null && prev.end == prevPos &&
+                        prev.bold == bold && prev.italic == italic && prev.color == color &&
+                        prev.underline == underline && prev.strikethrough == strikethrough &&
+                        prev.code == code && prev.highlight == highlight &&
+                        prev.linkUrl == linkUrl && prev.linkedDocId == linkedDocId
+                    ) {
+                        result[result.lastIndex] = prev.copy(end = pos)
+                    } else {
+                        result.add(
+                            InlineSpan(
+                                start = prevPos,
+                                end = pos,
+                                bold = bold,
+                                italic = italic,
+                                color = color,
+                                underline = underline,
+                                strikethrough = strikethrough,
+                                code = code,
+                                highlight = highlight,
+                                linkUrl = linkUrl,
+                                linkedDocId = linkedDocId
+                            )
+                        )
+                    }
+                }
+            }
+            while (ei < eventCount && (events[ei] ushr 32).toInt() == pos) {
+                val ev = events[ei++]
+                val isStart = (ev and (1L shl 31)) != 0L
+                val idx = (ev and 0x7FFFFFFFL).toInt()
+                val sp = clamped[idx]
+                if (isStart) {
+                    if (sp.bold) boldCount++
+                    if (sp.italic) italicCount++
+                    if (sp.underline) underlineCount++
+                    if (sp.strikethrough) strikeCount++
+                    if (sp.code) codeCount++
+                    sp.color?.let { activeColors[idx] = it }
+                    sp.highlight?.let { activeHighlights[idx] = it }
+                    sp.linkUrl?.let { activeLinks[idx] = it }
+                    sp.linkedDocId?.let { activeDocIds[idx] = it }
+                } else {
+                    if (sp.bold) boldCount--
+                    if (sp.italic) italicCount--
+                    if (sp.underline) underlineCount--
+                    if (sp.strikethrough) strikeCount--
+                    if (sp.code) codeCount--
+                    if (sp.color != null) activeColors.remove(idx)
+                    if (sp.highlight != null) activeHighlights.remove(idx)
+                    if (sp.linkUrl != null) activeLinks.remove(idx)
+                    if (sp.linkedDocId != null) activeDocIds.remove(idx)
+                }
+            }
+            prevPos = pos
         }
         return result
     }
@@ -174,7 +212,9 @@ object RichText {
         val s = minOf(start, end)
         val e = maxOf(start, end)
         if (s == e) return styleAt(spans, s)
-        val overlapping = spans.filter { it.end > s && it.start < e }.sortedBy { it.start }
+        val maxSpanEnd = spans.maxOfOrNull { it.end } ?: 0
+        val base = normalize(spans, maxOf(e, maxSpanEnd))
+        val overlapping = base.filter { it.end > s && it.start < e }.sortedBy { it.start }
         if (overlapping.isEmpty()) return InlineStyle()
         var pos = s
         var allBold = true
@@ -188,6 +228,7 @@ object RichText {
         var commonDocId: String? = null
         var metaSeen = false
         for (sp in overlapping) {
+            if (sp.end <= pos) continue
             if (sp.start > pos) return InlineStyle()
             val segEnd = minOf(sp.end, e)
             if (!sp.bold) allBold = false
@@ -211,7 +252,7 @@ object RichText {
                 if (commonLink != url) commonLink = null
                 if (commonDocId != docId) commonDocId = null
             }
-            pos = segEnd
+            pos = maxOf(pos, segEnd)
             if (pos >= e) break
         }
         if (pos < e) return InlineStyle()
@@ -239,34 +280,37 @@ object RichText {
         val e = maxOf(start, end).coerceIn(s, textLength)
         val base = normalize(spans, textLength)
         if (s == e) return base
-        val points = sortedSetOf(s, e)
-        for (sp in base) {
-            points.add(sp.start)
-            points.add(sp.end)
-        }
-        val pts = points.toIntArray()
-        val out = ArrayList<InlineSpan>(pts.size)
-        for (i in 0 until pts.lastIndex) {
-            val a = pts[i]
-            val b = pts[i + 1]
-            if (a >= b) continue
-            val existing = styleAt(base, a + 1)
-            val updated = if (a >= s && b <= e) transform(existing) else existing
-            val c = updated.color.cleanColor()
-            val hl = updated.highlight.cleanColor()
-            val url = updated.linkUrl.cleanMeta()
-            val docId = updated.linkedDocId.cleanMeta()
-            if (hasAnyStyle(updated.bold, updated.italic, c, updated.underline, updated.strikethrough, updated.code, hl, url, docId)) {
+        val out = ArrayList<InlineSpan>(base.size + 3)
+        var pos = 0
+        var idx = 0
+        val emptyStyle = InlineStyle()
+
+        fun emit(segStart: Int, segEnd: Int, style: InlineStyle) {
+            if (segStart >= segEnd) return
+            val c = style.color.cleanColor()
+            val hl = style.highlight.cleanColor()
+            val url = style.linkUrl.cleanMeta()
+            val docId = style.linkedDocId.cleanMeta()
+            if (!hasAnyStyle(style.bold, style.italic, c, style.underline, style.strikethrough, style.code, hl, url, docId)) return
+            val prev = out.lastOrNull()
+            if (prev != null && prev.end == segStart &&
+                prev.bold == style.bold && prev.italic == style.italic && prev.color == c &&
+                prev.underline == style.underline && prev.strikethrough == style.strikethrough &&
+                prev.code == style.code && prev.highlight == hl &&
+                prev.linkUrl == url && prev.linkedDocId == docId
+            ) {
+                out[out.lastIndex] = prev.copy(end = segEnd)
+            } else {
                 out.add(
                     InlineSpan(
-                        start = a,
-                        end = b,
-                        bold = updated.bold,
-                        italic = updated.italic,
+                        start = segStart,
+                        end = segEnd,
+                        bold = style.bold,
+                        italic = style.italic,
                         color = c,
-                        underline = updated.underline,
-                        strikethrough = updated.strikethrough,
-                        code = updated.code,
+                        underline = style.underline,
+                        strikethrough = style.strikethrough,
+                        code = style.code,
                         highlight = hl,
                         linkUrl = url,
                         linkedDocId = docId
@@ -274,7 +318,50 @@ object RichText {
                 )
             }
         }
-        return normalize(out, textLength)
+
+        val transformedEmpty by lazy(LazyThreadSafetyMode.NONE) { transform(emptyStyle) }
+
+        while (idx < base.size) {
+            val sp = base[idx++]
+            if (sp.start > pos) {
+                val gStart = pos
+                val gEnd = sp.start
+                if (gEnd <= s || gStart >= e) {
+                    // Gap outside transform range stays empty.
+                } else {
+                    val oStart = maxOf(gStart, s)
+                    val oEnd = minOf(gEnd, e)
+                    emit(oStart, oEnd, transformedEmpty)
+                }
+                pos = gEnd
+            }
+            val spStyle = InlineStyle(
+                bold = sp.bold,
+                italic = sp.italic,
+                color = sp.color,
+                underline = sp.underline,
+                strikethrough = sp.strikethrough,
+                code = sp.code,
+                highlight = sp.highlight,
+                linkUrl = sp.linkUrl,
+                linkedDocId = sp.linkedDocId
+            )
+            if (sp.end <= s || sp.start >= e) {
+                emit(sp.start, sp.end, spStyle)
+            } else {
+                if (sp.start < s) emit(sp.start, s, spStyle)
+                val oStart = maxOf(sp.start, s)
+                val oEnd = minOf(sp.end, e)
+                emit(oStart, oEnd, transform(spStyle))
+                if (sp.end > e) emit(e, sp.end, spStyle)
+            }
+            pos = sp.end
+        }
+        if (pos < e) {
+            val oStart = maxOf(pos, s)
+            emit(oStart, e, transformedEmpty)
+        }
+        return out
     }
 
     fun toggleBold(spans: List<InlineSpan>, start: Int, end: Int, textLength: Int): List<InlineSpan> {
@@ -341,7 +428,8 @@ object RichText {
         oldText: String,
         oldSpans: List<InlineSpan>,
         newText: String,
-        activeStyle: InlineStyle
+        activeStyle: InlineStyle,
+        newCursor: Int = -1
     ): List<InlineSpan> {
         if (oldText == newText) return normalize(oldSpans, newText.length)
         val oldLen = oldText.length
@@ -354,6 +442,26 @@ object RichText {
             suffix < newLen - prefix &&
             oldText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix]
         ) suffix++
+        if (newCursor >= 0) {
+            if (prefix + suffix == oldLen && newLen > oldLen) {
+                val insertedLen = newLen - oldLen
+                val expectedStart = newCursor - insertedLen
+                if (expectedStart in 0 until prefix &&
+                    oldText.substring(expectedStart, prefix) == newText.substring(expectedStart + insertedLen, prefix + insertedLen)
+                ) {
+                    prefix = expectedStart
+                    suffix = oldLen - prefix
+                }
+            } else if (prefix + suffix == newLen && oldLen > newLen) {
+                val deletedLen = oldLen - newLen
+                if (newCursor in 0 until prefix &&
+                    oldText.substring(newCursor + deletedLen, prefix + deletedLen) == newText.substring(newCursor, prefix)
+                ) {
+                    prefix = newCursor
+                    suffix = newLen - prefix
+                }
+            }
+        }
         val removedStart = prefix
         val removedEnd = oldLen - suffix
         val insertedEnd = newLen - suffix
@@ -433,42 +541,39 @@ object RichText {
         fun applyReplacement(
             matchStart: Int,
             matchEnd: Int,
+            innerStart: Int,
             inner: String,
             styleApply: (InlineStyle) -> InlineStyle
         ): InlineMarkdownResult {
             val newText = text.substring(0, matchStart) + inner + suffix
             val innerLen = inner.length
+            val innerEnd = (innerStart + innerLen).coerceIn(innerStart, matchEnd)
             val delta = innerLen - (matchEnd - matchStart)
             val adjusted = ArrayList<InlineSpan>(spans.size + 1)
             for (sp in spans) {
-                when {
-                    sp.end <= matchStart -> adjusted.add(sp)
-                    sp.start >= matchEnd -> adjusted.add(sp.copy(start = sp.start + delta, end = sp.end + delta))
-                    else -> {
-                        if (sp.start < matchStart) adjusted.add(sp.copy(start = sp.start, end = matchStart))
-                        if (sp.end > matchEnd) adjusted.add(sp.copy(start = matchStart + innerLen, end = sp.end + delta))
-                    }
+                // Before matched token
+                if (sp.start < matchStart) {
+                    adjusted.add(sp.copy(start = sp.start, end = minOf(sp.end, matchStart)))
+                }
+                // Overlapping inner content — shift into [matchStart, matchStart + innerLen)
+                val ovStart = maxOf(sp.start, innerStart)
+                val ovEnd = minOf(sp.end, innerEnd)
+                if (ovStart < ovEnd) {
+                    val shift = matchStart - innerStart
+                    adjusted.add(sp.copy(start = ovStart + shift, end = ovEnd + shift))
+                }
+                // After matched token
+                if (sp.end > matchEnd) {
+                    adjusted.add(sp.copy(start = maxOf(sp.start, matchEnd) + delta, end = sp.end + delta))
                 }
             }
-            val addedStyle = styleApply(InlineStyle())
             val normalized = transformRange(
-                adjusted + InlineSpan(
-                    start = matchStart,
-                    end = matchStart + innerLen,
-                    bold = addedStyle.bold,
-                    italic = addedStyle.italic,
-                    color = addedStyle.color,
-                    underline = addedStyle.underline,
-                    strikethrough = addedStyle.strikethrough,
-                    code = addedStyle.code,
-                    highlight = addedStyle.highlight,
-                    linkUrl = addedStyle.linkUrl,
-                    linkedDocId = addedStyle.linkedDocId
-                ),
+                adjusted,
                 matchStart,
                 matchStart + innerLen,
-                newText.length
-            ) { it }
+                newText.length,
+                styleApply
+            )
             return InlineMarkdownResult(newText, normalized, matchStart + innerLen)
         }
 
@@ -477,37 +582,37 @@ object RichText {
             val label = m.groupValues[1]
             val url = m.groupValues[2]
             if (label.isNotEmpty() && url.isNotEmpty()) {
-                return applyReplacement(m.range.first, cursorPos, label) { it.copy(linkUrl = url) }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 1, label) { it.copy(linkUrl = url) }
             }
         }
         INLINE_BOLD_END.find(prefix)?.let { m ->
             val inner = m.groupValues[1]
             if (inner.isNotBlank()) {
-                return applyReplacement(m.range.first, cursorPos, inner) { it.copy(bold = true) }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 2, inner) { it.copy(bold = true) }
             }
         }
         INLINE_STRIKE_END.find(prefix)?.let { m ->
             val inner = m.groupValues[1]
             if (inner.isNotBlank()) {
-                return applyReplacement(m.range.first, cursorPos, inner) { it.copy(strikethrough = true) }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 2, inner) { it.copy(strikethrough = true) }
             }
         }
         INLINE_HIGHLIGHT_END.find(prefix)?.let { m ->
             val inner = m.groupValues[1]
             if (inner.isNotBlank()) {
-                return applyReplacement(m.range.first, cursorPos, inner) { it.copy(highlight = "yellow") }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 2, inner) { it.copy(highlight = "yellow") }
             }
         }
         INLINE_CODE_END.find(prefix)?.let { m ->
             val inner = m.groupValues[1]
             if (inner.isNotEmpty()) {
-                return applyReplacement(m.range.first, cursorPos, inner) { it.copy(code = true) }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 1, inner) { it.copy(code = true) }
             }
         }
         INLINE_ITALIC_END.find(prefix)?.let { m ->
             val inner = m.groupValues[1].ifEmpty { m.groupValues[2] }
             if (inner.isNotEmpty()) {
-                return applyReplacement(m.range.first, cursorPos, inner) { it.copy(italic = true) }
+                return applyReplacement(m.range.first, cursorPos, m.range.first + 1, inner) { it.copy(italic = true) }
             }
         }
         return null

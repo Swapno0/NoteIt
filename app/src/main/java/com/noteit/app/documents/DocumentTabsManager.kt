@@ -10,6 +10,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -76,10 +78,24 @@ class DocumentTabsManager(
     private val documentStore: DocumentStore
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistMutex = Mutex()
     private val _state = MutableStateFlow(DocumentTabsState())
     val state: StateFlow<DocumentTabsState> = _state.asStateFlow()
 
     @Volatile private var hydrated = false
+    @Volatile private var lastPersisted: DocumentTabsState? = null
+
+    private suspend fun persistLatest() {
+        persistMutex.withLock {
+            val latest = _state.value
+            if (latest != lastPersisted) {
+                runCatching {
+                    prefsRepo.setDocumentTabs(latest)
+                    lastPersisted = latest
+                }
+            }
+        }
+    }
 
     init {
         scope.launch {
@@ -114,7 +130,9 @@ class DocumentTabsManager(
                 if (migrated || next != restored) next else null
             }
             if (seedToPersist != null) {
-                runCatching { prefsRepo.setDocumentTabs(seedToPersist) }
+                persistLatest()
+            } else {
+                persistMutex.withLock { lastPersisted = restored }
             }
 
             runCatching { documentStore.refresh() }
@@ -131,7 +149,7 @@ class DocumentTabsManager(
                         } else null
                     }
                     if (updated != null) {
-                        runCatching { prefsRepo.setDocumentTabs(updated) }
+                        persistLatest()
                     }
                 }
             }
@@ -173,7 +191,7 @@ class DocumentTabsManager(
         }
         if (changed && hydrated) {
             scope.launch {
-                runCatching { prefsRepo.setDocumentTabs(next) }
+                persistLatest()
             }
         }
         return next

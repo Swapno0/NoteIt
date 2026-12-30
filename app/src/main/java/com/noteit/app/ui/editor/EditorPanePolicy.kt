@@ -161,6 +161,10 @@ class SharedPaneRegistry {
         activePageByPane.values.any { it == pageId }
     }
 
+    fun activePaneCount(): Int = synchronized(lock) {
+        activePageByPane.size
+    }
+
     fun setOpenPdfs(paneId: String, pdfNames: Set<String>) {
         synchronized(lock) {
             if (pdfNames.isEmpty()) {

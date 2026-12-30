@@ -2,8 +2,6 @@ package com.noteit.app
 
 import com.noteit.app.data.local.PageEntity
 import com.noteit.app.model.*
-import com.noteit.app.sync.DriveSyncPlanner
-import com.noteit.app.sync.LocalPageSnapshot
 import com.noteit.app.ui.editor.EditorUiState
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.*
@@ -61,16 +59,6 @@ class WorkspaceFeaturesTest {
         assertNull(old.bookmarkLabel)
         val moved = old.copy(pageIndex = 8, bookmarkLabel = "Diagrams", bookmarkColorHex = "#AB1221")
         assertEquals(moved, json.decodeFromString<PageExportBundle>(json.encodeToString(moved)))
-        val remote = NotebookExportBundle(
-            id = "n", title = "Book", folderId = null, coverColorHex = "#123456", coverStyle = "MINIMAL",
-            defaultTemplate = "BLANK", defaultPaperColorHex = "#FFFFFF", isFavorite = false,
-            hasPdfBackground = true, pdfFileName = "book.pdf", createdAt = 1, updatedAt = 2, pages = listOf(moved)
-        )
-        val local = LocalPageSnapshot(8, "BLANK", "#FFFFFF", "{}", "Diagrams", "#AB1221")
-        fun identical(p: LocalPageSnapshot) = DriveSyncPlanner.hasIdenticalNotebookContent("Book", listOf(p), remote)
-        assertTrue(identical(local))
-        assertFalse(identical(local.copy(bookmarkColorHex = "#000000")))
-        assertFalse(identical(local.copy(bookmarkLabel = null, bookmarkColorHex = null)))
     }
 
     @Test fun slashCommandsFilterAndSelectCorrectBlocks() {

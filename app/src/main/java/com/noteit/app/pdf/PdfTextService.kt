@@ -11,9 +11,11 @@ import io.legere.pdfiumandroid.PdfDocument
 import io.legere.pdfiumandroid.PdfPage
 import io.legere.pdfiumandroid.PdfTextPage
 import io.legere.pdfiumandroid.PdfiumCore
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.asCoroutineDispatcher
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.concurrent.Executors
@@ -81,6 +83,9 @@ internal fun computeHandleDragRange(
     }
 }
 
+internal fun isPdfWordChar(ch: Char): Boolean =
+    ch.isLetterOrDigit() || ch == '\'' || ch == '\u2019' || ch == '-' || ch == '_'
+
 /** A single low-priority worker, no rendered bitmaps and no document-wide text cache. */
 class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
     companion object {
@@ -132,6 +137,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
     }
 
     private var activeSession: ActivePageSession? = null
+    private val nativeMutex = Mutex()
     private val pageLinksCache = LruCache<String, List<PdfPageLinkTarget>>(24)
 
     data class Cursor(val page: Int = 0, val character: Int = 0)
@@ -166,12 +172,28 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         workerExecutor.execute { closeSelectionSessionLocked() }
     }
 
+    fun evictNotebook(pdfFileName: String) {
+        val prefix = "$pdfFileName:"
+        val keys = pageLinksCache.snapshot().keys
+        for (k in keys) {
+            if (k.startsWith(prefix)) {
+                pageLinksCache.remove(k)
+            }
+        }
+        workerExecutor.execute {
+            if (activeSession?.fileName == pdfFileName) {
+                closeSelectionSessionLocked()
+            }
+        }
+    }
+
     suspend fun loadOutline(
         pages: List<PageEntity>,
         fallback: String?
     ): List<PdfOutlineEntry> = withContext(worker) {
+        nativeMutex.withLock {
         val pdfNames = pages.mapNotNull { it.effectivePdfFileName(fallback) }.distinct()
-        if (pdfNames.isEmpty()) return@withContext emptyList()
+        if (pdfNames.isEmpty()) return@withLock emptyList()
 
         val perPdfOutlines = ArrayList<Pair<String, List<PdfOutlineEntry>>>()
         var nodeBudget = MAX_OUTLINE_NODES
@@ -203,14 +225,21 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
                         val ptr = bm.mNativePtr
                         if (ptr != 0L && !visitedPtrs.add(ptr)) continue
                         nodeBudget--
-                        val pdfIdx = bm.pageIdx.toInt().coerceAtLeast(0)
-                        val title = bm.title?.trim().orEmpty().ifEmpty { "Page ${pdfIdx + 1}" }
-                        val mappedPage = PdfNavigationHelper.mapPdfPageToNotebookIndex(
-                            pages = pages,
-                            fallbackPdfFileName = fallback,
-                            pdfFileName = fileName,
-                            pdfPageIndex = pdfIdx
-                        )
+                        val rawIdx = bm.pageIdx.toInt()
+                        val pdfIdx = if (rawIdx >= 0) rawIdx else -1
+                        val title = bm.title?.trim().orEmpty().ifEmpty {
+                            if (pdfIdx >= 0) "Page ${pdfIdx + 1}" else "Section"
+                        }
+                        val mappedPage = if (pdfIdx >= 0) {
+                            PdfNavigationHelper.mapPdfPageToNotebookIndex(
+                                pages = pages,
+                                fallbackPdfFileName = fallback,
+                                pdfFileName = fileName,
+                                pdfPageIndex = pdfIdx
+                            )
+                        } else {
+                            null
+                        }
                         val id = "$fileName:${seq++}:$pdfIdx"
                         val children = convert(bm.children, depth + 1, baseDepth)
                         list.add(
@@ -257,6 +286,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
                 )
             }
         }
+        }
     }
 
     private fun bumpOutlineDepth(entries: List<PdfOutlineEntry>, delta: Int): List<PdfOutlineEntry> =
@@ -271,13 +301,14 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         pageEntity: PageEntity,
         fallback: String?
     ): List<PdfPageLinkTarget> = withContext(worker) {
-        val name = pageEntity.effectivePdfFileName(fallback) ?: return@withContext emptyList()
-        val pdfIdx = pageEntity.pdfPageIndex ?: return@withContext emptyList()
+        nativeMutex.withLock {
+        val name = pageEntity.effectivePdfFileName(fallback) ?: return@withLock emptyList()
+        val pdfIdx = pageEntity.pdfPageIndex ?: return@withLock emptyList()
         val cacheKey = "$name:$pdfIdx"
-        pageLinksCache.get(cacheKey)?.let { return@withContext it }
+        pageLinksCache.get(cacheKey)?.let { return@withLock it }
 
         val file = pdfFile(name)
-        if (!file.exists()) return@withContext emptyList()
+        if (!file.exists()) return@withLock emptyList()
 
         val result = ArrayList<PdfPageLinkTarget>()
         val existingSession = activeSession?.takeIf { it.fileName == name && it.pdfPageIndex == pdfIdx }
@@ -336,7 +367,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
                 }
             }
         } catch (_: Throwable) {
-            return@withContext emptyList()
+            return@withLock emptyList()
         } finally {
             if (existingSession == null) {
                 runCatching { openedPage?.close() }
@@ -347,6 +378,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
 
         pageLinksCache.put(cacheKey, result)
         result
+        }
     }
 
     private fun mapNormalizedRect(page: PdfPage, rect: RectF): RectF? {
@@ -429,8 +461,12 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
             (clampedX * COORD_SCALE).toInt(),
             (clampedY * COORD_SCALE).toInt()
         )
+        val pageW = page.getPageWidthPoint().coerceAtLeast(72).toDouble()
+        val pageH = page.getPageHeightPoint().coerceAtLeast(72).toDouble()
+        val scaleX = (pageW / 612.0).coerceIn(0.4, 4.0)
+        val scaleY = (pageH / 792.0).coerceIn(0.4, 4.0)
         for ((tx, ty) in tolerances) {
-            val idx = text.textPageGetCharIndexAtPos(point.x.toDouble(), point.y.toDouble(), tx, ty)
+            val idx = text.textPageGetCharIndexAtPos(point.x.toDouble(), point.y.toDouble(), tx * scaleX, ty * scaleY)
             if (idx in 0 until count) return idx
         }
         return -1
@@ -444,6 +480,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         cursor: Cursor,
         matchCase: Boolean = false
     ): Batch = withContext(worker) {
+        nativeMutex.withLock {
         require(query.isNotBlank() && query.length <= 200)
         // Release any active selection page so search and selection never hold concurrent native handles.
         closeSelectionSessionLocked()
@@ -457,63 +494,89 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
             for (index in cursor.page until pages.size) {
                 ensureActive()
                 val name = pages[index].effectivePdfFileName(fallback)
-                if (name != null) {
+                val pdfIdx = pages[index].pdfPageIndex
+                if (name != null && pdfIdx != null && pdfIdx >= 0) {
+                    val file = pdfFile(name)
+                    if (!file.exists()) {
+                        scanned++
+                        continue
+                    }
                     if (name != openedName) {
                         runCatching { opened?.close() }; opened = null
                         runCatching { descriptor?.close() }; descriptor = null
-                        descriptor = ParcelFileDescriptor.open(pdfFile(name), ParcelFileDescriptor.MODE_READ_ONLY)
-                        opened = core.newDocument(descriptor)
+                        val openResult = runCatching {
+                            val fd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                            descriptor = fd
+                            core.newDocument(fd)
+                        }
+                        val doc = openResult.getOrNull()
+                        if (doc == null) {
+                            runCatching { descriptor?.close() }; descriptor = null
+                            openedName = null
+                            scanned++
+                            continue
+                        }
+                        opened = doc
                         openedName = name
                     }
                     var resume: Cursor? = null
-                    val pdfIdx = pages[index].pdfPageIndex!!
-                    opened!!.openPage(pdfIdx).use { page ->
-                        page.openTextPage().use { text ->
-                            val startChar = if (index == cursor.page) cursor.character else 0
-                            text.findStart(query, flags, startChar)?.use { found ->
-                                while (found.findNext()) {
-                                    ensureActive()
-                                    val start = found.getSchResultIndex()
-                                    val length = found.getSchCount().coerceAtLeast(1)
-                                    val previewStart = (start - 35).coerceAtLeast(0)
-                                    val totalChars = text.textPageCountChars()
-                                    val previewCount = (length + 70)
-                                        .coerceAtMost(MAX_PREVIEW_CHARS)
-                                        .coerceAtMost((totalChars - previewStart).coerceAtLeast(0))
-                                    val preview = text.textPageGetText(previewStart, previewCount)
-                                        .orEmpty()
-                                        .replace('\n', ' ')
-                                        .replace('\r', ' ')
-                                        .trim()
-                                    matches += Match(
-                                        pageId = pages[index].id,
-                                        pageIndex = index,
-                                        start = start,
-                                        length = length,
-                                        preview = preview,
-                                        rects = rectangles(page, text, start, length, MAX_SEARCH_RECTS_PER_MATCH)
-                                    )
-                                    if (matches.size >= MAX_MATCHES_PER_BATCH) {
-                                        resume = Cursor(index, start + length)
-                                        break
+                    val doc = opened
+                    val pageCount = if (doc != null) runCatching { doc.getPageCount() }.getOrDefault(0) else 0
+                    if (doc != null && pdfIdx < pageCount) {
+                        try {
+                            doc.openPage(pdfIdx).use { page ->
+                                page.openTextPage().use { text ->
+                                    val startChar = if (index == cursor.page) cursor.character else 0
+                                    text.findStart(query, flags, startChar)?.use { found ->
+                                        while (found.findNext()) {
+                                            ensureActive()
+                                            val start = found.getSchResultIndex()
+                                            val length = found.getSchCount().coerceAtLeast(1)
+                                            val previewStart = (start - 35).coerceAtLeast(0)
+                                            val totalChars = text.textPageCountChars()
+                                            val previewCount = (length + 70)
+                                                .coerceAtMost(MAX_PREVIEW_CHARS)
+                                                .coerceAtMost((totalChars - previewStart).coerceAtLeast(0))
+                                            val preview = text.textPageGetText(previewStart, previewCount)
+                                                .orEmpty()
+                                                .replace('\n', ' ')
+                                                .replace('\r', ' ')
+                                                .trim()
+                                            matches += Match(
+                                                pageId = pages[index].id,
+                                                pageIndex = index,
+                                                start = start,
+                                                length = length,
+                                                preview = preview,
+                                                rects = rectangles(page, text, start, length, MAX_SEARCH_RECTS_PER_MATCH)
+                                            )
+                                            if (matches.size >= MAX_MATCHES_PER_BATCH) {
+                                                resume = Cursor(index, start + length)
+                                                break
+                                            }
+                                        }
                                     }
                                 }
                             }
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (_: Throwable) {
+                            // Skip unreadable/corrupt page without aborting search across remaining pages.
                         }
                     }
-                    if (resume != null) return@withContext Batch(matches, resume, index + 1)
+                    if (resume != null) return@withLock Batch(matches, resume, index + 1)
                 }
                 scanned++
                 if (scanned >= MAX_PAGES_PER_BATCH) {
                     val nextCursor = if (index + 1 < pages.size) Cursor(index + 1) else null
-                    return@withContext Batch(matches, nextCursor, index + 1)
+                    return@withLock Batch(matches, nextCursor, index + 1)
                 }
-                delay(2)
             }
             Batch(matches, null, pages.size)
         } finally {
             runCatching { opened?.close() }
             runCatching { descriptor?.close() }
+        }
         }
     }
 
@@ -523,6 +586,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         normX: Float,
         normY: Float
     ): Selection? = withContext(worker) {
+        nativeMutex.withLock {
         ensureActive()
         val session = try {
             getOrOpenSessionLocked(pageEntity, fallback)
@@ -533,7 +597,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         val text = session.text
         val page = session.page
         val count = text.textPageCountChars()
-        if (count <= 0) return@withContext null
+        if (count <= 0) return@withLock null
         val hitIndex = hitTestCharIndex(
             page = page,
             text = text,
@@ -542,20 +606,25 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
             count = count,
             tolerances = arrayOf(10.0 to 10.0)
         )
-        if (hitIndex < 0) return@withContext null
+        if (hitIndex < 0) return@withLock null
 
-        fun isWord(i: Int) = i in 0 until count && !text.textPageGetUnicode(i).isWhitespace()
+        fun isWord(i: Int) = i in 0 until count && isPdfWordChar(text.textPageGetUnicode(i))
+        val hitChar = text.textPageGetUnicode(hitIndex)
+        if (hitChar.isWhitespace()) return@withLock null
         var start = hitIndex
         var end = hitIndex + 1
-        var budget = MAX_WORD_CHARS
-        while (start > 0 && isWord(start - 1) && budget-- > 0) start--
-        while (end < count && isWord(end) && budget-- > 0) end++
+        if (isPdfWordChar(hitChar)) {
+            var budget = MAX_WORD_CHARS
+            while (start > 0 && isWord(start - 1) && budget-- > 0) start--
+            while (end < count && isWord(end) && budget-- > 0) end++
+        }
         end = end.coerceAtMost(start + MAX_WORD_CHARS)
         val selectedText = text.textPageGetText(start, end - start).orEmpty()
-        if (selectedText.isBlank()) return@withContext null
+        if (selectedText.isBlank()) return@withLock null
         val rects = rectangles(page, text, start, end - start, MAX_SELECTION_RECTS)
-        if (rects.isEmpty()) return@withContext null
+        if (rects.isEmpty()) return@withLock null
         Selection(pageEntity, start, end, selectedText, rects)
+        }
     }
 
     suspend fun updateSelectionRange(
@@ -567,6 +636,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         normX: Float,
         normY: Float
     ): Selection? = withContext(worker) {
+        nativeMutex.withLock {
         ensureActive()
         val session = try {
             getOrOpenSessionLocked(pageEntity, fallback)
@@ -577,7 +647,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         val text = session.text
         val page = session.page
         val count = text.textPageCountChars()
-        if (count <= 0) return@withContext null
+        if (count <= 0) return@withLock null
         val hitIndex = hitTestCharIndex(
             page = page,
             text = text,
@@ -590,7 +660,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
                 140.0 to 18.0
             )
         )
-        if (hitIndex < 0) return@withContext null
+        if (hitIndex < 0) return@withLock null
 
         val range = when (mode) {
             DragSelectionMode.LONG_PRESS_DRAG ->
@@ -602,11 +672,12 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
         }
         val start = range.first
         val end = range.last + 1
-        if (end <= start) return@withContext null
+        if (end <= start) return@withLock null
         val selectedText = text.textPageGetText(start, end - start).orEmpty()
         val rects = rectangles(page, text, start, end - start, MAX_SELECTION_RECTS)
-        if (rects.isEmpty()) return@withContext null
+        if (rects.isEmpty()) return@withLock null
         Selection(pageEntity, start, end, selectedText, rects)
+        }
     }
 
     suspend fun select(
@@ -621,13 +692,14 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
             return startSelection(pageEntity, fallback, x, y)
         }
         return withContext(worker) {
+            nativeMutex.withLock {
             ensureActive()
             val session = getOrOpenSessionLocked(pageEntity, fallback)
             val page = session.page
             val text = session.text
             val count = text.textPageCountChars()
-            if (count <= 0) return@withContext null
-            fun isWord(i: Int) = i in 0 until count && !text.textPageGetUnicode(i).isWhitespace()
+            if (count <= 0) return@withLock null
+            fun isWord(i: Int) = i in 0 until count && isPdfWordChar(text.textPageGetUnicode(i))
             var start = previous.start
             var end = previous.end
             if (extend < 0) {
@@ -648,6 +720,7 @@ class PdfTextService(context: Context, private val pdfFile: (String) -> File) {
                 text.textPageGetText(start, end - start).orEmpty(),
                 rectangles(page, text, start, end - start, MAX_SELECTION_RECTS)
             )
+            }
         }
     }
 }

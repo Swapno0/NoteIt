@@ -1,165 +1,247 @@
 package com.noteit.app.sync
 
 import android.content.Context
+import androidx.room.withTransaction
+import com.noteit.app.data.local.NoteItDatabase
+import com.noteit.app.data.local.SyncMetadataEntity
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /**
- * Room v7–safe sync metadata store backed by private SharedPreferences.
- * Stores Drive revision identifiers, explicit local dirty flags, per-database metadata timestamps,
- * and durable database purge tombstones without modifying the Room database schema.
+ * Room-backed sync metadata store (`sync_metadata` table in NoteItDatabase v8).
+ *
+ * All reads/writes are `suspend` so they run off the Main UI thread and automatically participate
+ * in any enclosing `db.withTransaction { ... }` (eliminating Room/SharedPreferences split-brain).
+ * Performs a one-time idempotent migration from legacy `noteit_sync_meta` SharedPreferences.
  */
-class SyncMetadataStore(context: Context) {
-    private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+class SyncMetadataStore(
+    context: Context,
+    private val db: NoteItDatabase
+) {
+    private val legacyPrefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val dao = db.syncMetadataDao()
+    private val migrationMutex = Mutex()
+    @Volatile private var migrated = false
 
-    fun getFoldersRevision(): String? = prefs.getString(KEY_FOLDERS_REV, null)
-    fun setFoldersRevision(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) remove(KEY_FOLDERS_REV) else putString(KEY_FOLDERS_REV, rev)
-        }.commit()
-    }
-    fun isFoldersDirty(): Boolean = prefs.getBoolean(KEY_FOLDERS_DIRTY, false)
-    fun markFoldersDirty() { prefs.edit().putBoolean(KEY_FOLDERS_DIRTY, true).commit() }
-    fun clearFoldersDirty() { prefs.edit().putBoolean(KEY_FOLDERS_DIRTY, false).commit() }
-
-    fun getCalendarRevision(): String? = prefs.getString(KEY_CALENDAR_REV, null)
-    fun setCalendarRevision(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) remove(KEY_CALENDAR_REV) else putString(KEY_CALENDAR_REV, rev)
-        }.commit()
-    }
-    @Synchronized
-    fun getCalendarDirtyGeneration(): Long = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L)
-    @Synchronized
-    fun isCalendarDirty(): Boolean = prefs.getBoolean(KEY_CALENDAR_DIRTY, false)
-    @Synchronized
-    fun markCalendarDirty() {
-        val nextGen = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L) + 1L
-        prefs.edit()
-            .putBoolean(KEY_CALENDAR_DIRTY, true)
-            .putLong(KEY_CALENDAR_DIRTY_GEN, nextGen)
-            .commit()
-    }
-    @Synchronized
-    fun clearCalendarDirty() { prefs.edit().putBoolean(KEY_CALENDAR_DIRTY, false).commit() }
-    @Synchronized
-    fun clearCalendarDirtyIfUnchanged(expectedGeneration: Long): Boolean {
-        val current = prefs.getLong(KEY_CALENDAR_DIRTY_GEN, 0L)
-        if (!shouldClearDirty(current, expectedGeneration)) return false
-        prefs.edit().putBoolean(KEY_CALENDAR_DIRTY, false).commit()
-        return true
-    }
-
-    fun getSyncedBlocksRevision(): String? = prefs.getString(KEY_SYNCED_BLOCKS_REV, null)
-    fun setSyncedBlocksRevision(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) remove(KEY_SYNCED_BLOCKS_REV) else putString(KEY_SYNCED_BLOCKS_REV, rev)
-        }.commit()
-    }
-    fun isSyncedBlocksDirty(): Boolean = prefs.getBoolean(KEY_SYNCED_BLOCKS_DIRTY, false)
-    fun markSyncedBlocksDirty() { prefs.edit().putBoolean(KEY_SYNCED_BLOCKS_DIRTY, true).commit() }
-    fun clearSyncedBlocksDirty() { prefs.edit().putBoolean(KEY_SYNCED_BLOCKS_DIRTY, false).commit() }
-
-    fun getDatabaseRevision(dbId: String): String? = prefs.getString("$PREFIX_DB_REV$dbId", null)
-    fun setDatabaseRevision(dbId: String, rev: String?) {
-        val key = "$PREFIX_DB_REV$dbId"
-        prefs.edit().apply {
-            if (rev == null) remove(key) else putString(key, rev)
-        }.commit()
-    }
-    fun clearDatabaseRevision(dbId: String) {
-        prefs.edit().remove("$PREFIX_DB_REV$dbId").commit()
-    }
-
-    fun getDatabaseMetaUpdatedAt(dbId: String): Long? {
-        val key = "$PREFIX_DB_META_TS$dbId"
-        return if (prefs.contains(key)) prefs.getLong(key, 0L) else null
-    }
-    fun setDatabaseMetaUpdatedAt(dbId: String, ts: Long) {
-        prefs.edit().putLong("$PREFIX_DB_META_TS$dbId", ts).commit()
-    }
-    fun clearDatabaseMetaUpdatedAt(dbId: String) {
-        prefs.edit().remove("$PREFIX_DB_META_TS$dbId").commit()
-    }
-
-    fun getPurgedDatabaseIds(): Set<String> = parseIdSet(prefs.getString(KEY_PURGED_DB_IDS, null))
-    fun markDatabasePurged(dbId: String) {
-        val updated = appendId(prefs.getString(KEY_PURGED_DB_IDS, null), dbId)
-        prefs.edit().putString(KEY_PURGED_DB_IDS, updated).commit()
-    }
-    fun removePurgedDatabaseIds(ids: Set<String>) {
-        if (ids.isEmpty()) return
-        val (updated, changed) = removeIds(prefs.getString(KEY_PURGED_DB_IDS, null), ids)
-        if (!changed) return
-        prefs.edit().apply {
-            if (updated.isEmpty()) remove(KEY_PURGED_DB_IDS) else putString(KEY_PURGED_DB_IDS, updated)
-        }.commit()
-    }
-
-    fun getHistoryArchiveRevision(): String? = prefs.getString(KEY_HISTORY_ARCHIVE_REV, null)
-    fun setHistoryArchiveRevision(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) remove(KEY_HISTORY_ARCHIVE_REV) else putString(KEY_HISTORY_ARCHIVE_REV, rev)
-        }.commit()
-    }
-
-    fun getCleanedVisibleBackupArchiveRev(): String? =
-        prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV, null)
-    fun setCleanedVisibleBackupArchiveRev(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) {
-                remove(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV)
-            } else {
-                putString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV, rev)
+    private suspend fun ensureMigrated() {
+        if (migrated) return
+        migrationMutex.withLock {
+            if (migrated) return
+            db.withTransaction {
+                if (dao.getValue(KEY_MIGRATED_FROM_PREFS) == "1") {
+                    migrated = true
+                    return@withTransaction
+                }
+                val entries = ArrayList<SyncMetadataEntity>()
+                for ((k, v) in legacyPrefs.all) {
+                    if (k == KEY_MIGRATED_FROM_PREFS || v == null) continue
+                    entries.add(SyncMetadataEntity(k, v.toString()))
+                }
+                entries.add(SyncMetadataEntity(KEY_MIGRATED_FROM_PREFS, "1"))
+                dao.upsertAll(entries)
+                migrated = true
             }
-        }.commit()
+        }
     }
 
-    fun getDocumentFoldersRevision(): String? = prefs.getString(KEY_DOC_FOLDERS_REV, null)
-    fun setDocumentFoldersRevision(rev: String?) {
-        prefs.edit().apply {
-            if (rev == null) remove(KEY_DOC_FOLDERS_REV) else putString(KEY_DOC_FOLDERS_REV, rev)
-        }.commit()
+    private suspend fun getString(key: String): String? {
+        ensureMigrated()
+        return dao.getValue(key)
     }
-    fun isDocumentFoldersDirty(): Boolean = prefs.getBoolean(KEY_DOC_FOLDERS_DIRTY, false)
-    fun markDocumentFoldersDirty() { prefs.edit().putBoolean(KEY_DOC_FOLDERS_DIRTY, true).commit() }
-    fun clearDocumentFoldersDirty() { prefs.edit().putBoolean(KEY_DOC_FOLDERS_DIRTY, false).commit() }
 
-    fun getCleanedVisibleBackupPurgeIds(): Set<String> =
-        parseIdSet(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null))
+    private suspend fun putString(key: String, value: String?) {
+        ensureMigrated()
+        if (value == null) dao.deleteKey(key) else dao.upsert(SyncMetadataEntity(key, value))
+    }
 
-    fun markVisibleBackupPurgeIdsCleaned(ids: Set<String>) {
+    private suspend fun getBoolean(key: String): Boolean = getString(key) == "true"
+
+    private suspend fun getLong(key: String): Long? = getString(key)?.toLongOrNull()
+
+    private suspend fun markCategoryDirty(dirtyKey: String, genKey: String) {
+        ensureMigrated()
+        db.withTransaction {
+            val nextGen = (dao.getValue(genKey)?.toLongOrNull() ?: 0L) + 1L
+            dao.upsertAll(
+                listOf(
+                    SyncMetadataEntity(dirtyKey, "true"),
+                    SyncMetadataEntity(genKey, nextGen.toString())
+                )
+            )
+        }
+    }
+
+    private suspend fun clearCategoryDirtyIfUnchanged(
+        dirtyKey: String,
+        genKey: String,
+        expectedGeneration: Long
+    ): Boolean {
+        ensureMigrated()
+        return db.withTransaction {
+            val current = dao.getValue(genKey)?.toLongOrNull() ?: 0L
+            if (!shouldClearDirty(current, expectedGeneration)) return@withTransaction false
+            dao.upsert(SyncMetadataEntity(dirtyKey, "false"))
+            true
+        }
+    }
+
+    suspend fun getFoldersRevision(): String? = getString(KEY_FOLDERS_REV)
+    suspend fun setFoldersRevision(rev: String?) = putString(KEY_FOLDERS_REV, rev)
+    suspend fun getFoldersDirtyGeneration(): Long = getLong(KEY_FOLDERS_DIRTY_GEN) ?: 0L
+    suspend fun isFoldersDirty(): Boolean = getBoolean(KEY_FOLDERS_DIRTY)
+    suspend fun markFoldersDirty() = markCategoryDirty(KEY_FOLDERS_DIRTY, KEY_FOLDERS_DIRTY_GEN)
+    suspend fun clearFoldersDirty() = putString(KEY_FOLDERS_DIRTY, "false")
+    suspend fun clearFoldersDirtyIfUnchanged(expectedGeneration: Long): Boolean =
+        clearCategoryDirtyIfUnchanged(KEY_FOLDERS_DIRTY, KEY_FOLDERS_DIRTY_GEN, expectedGeneration)
+
+    suspend fun getCalendarRevision(): String? = getString(KEY_CALENDAR_REV)
+    suspend fun setCalendarRevision(rev: String?) = putString(KEY_CALENDAR_REV, rev)
+    suspend fun getCalendarDirtyGeneration(): Long = getLong(KEY_CALENDAR_DIRTY_GEN) ?: 0L
+    suspend fun isCalendarDirty(): Boolean = getBoolean(KEY_CALENDAR_DIRTY)
+    suspend fun markCalendarDirty() = markCategoryDirty(KEY_CALENDAR_DIRTY, KEY_CALENDAR_DIRTY_GEN)
+    suspend fun clearCalendarDirty() = putString(KEY_CALENDAR_DIRTY, "false")
+    suspend fun clearCalendarDirtyIfUnchanged(expectedGeneration: Long): Boolean =
+        clearCategoryDirtyIfUnchanged(KEY_CALENDAR_DIRTY, KEY_CALENDAR_DIRTY_GEN, expectedGeneration)
+
+    suspend fun getSyncedBlocksRevision(): String? = getString(KEY_SYNCED_BLOCKS_REV)
+    suspend fun setSyncedBlocksRevision(rev: String?) = putString(KEY_SYNCED_BLOCKS_REV, rev)
+    suspend fun getSyncedBlocksDirtyGeneration(): Long = getLong(KEY_SYNCED_BLOCKS_DIRTY_GEN) ?: 0L
+    suspend fun isSyncedBlocksDirty(): Boolean = getBoolean(KEY_SYNCED_BLOCKS_DIRTY)
+    suspend fun markSyncedBlocksDirty() = markCategoryDirty(KEY_SYNCED_BLOCKS_DIRTY, KEY_SYNCED_BLOCKS_DIRTY_GEN)
+    suspend fun clearSyncedBlocksDirty() = putString(KEY_SYNCED_BLOCKS_DIRTY, "false")
+    suspend fun clearSyncedBlocksDirtyIfUnchanged(expectedGeneration: Long): Boolean =
+        clearCategoryDirtyIfUnchanged(KEY_SYNCED_BLOCKS_DIRTY, KEY_SYNCED_BLOCKS_DIRTY_GEN, expectedGeneration)
+
+    suspend fun getDatabaseRevision(dbId: String): String? = getString("$PREFIX_DB_REV$dbId")
+    suspend fun setDatabaseRevision(dbId: String, rev: String?) = putString("$PREFIX_DB_REV$dbId", rev)
+    suspend fun clearDatabaseRevision(dbId: String) = putString("$PREFIX_DB_REV$dbId", null)
+
+    suspend fun getDatabaseMetaUpdatedAt(dbId: String): Long? = getLong("$PREFIX_DB_META_TS$dbId")
+    suspend fun setDatabaseMetaUpdatedAt(dbId: String, ts: Long) = putString("$PREFIX_DB_META_TS$dbId", ts.toString())
+    suspend fun bumpDatabaseMetaUpdatedAt(dbId: String, now: Long = System.currentTimeMillis()): Long {
+        ensureMigrated()
+        return db.withTransaction {
+            val key = "$PREFIX_DB_META_TS$dbId"
+            val prev = dao.getValue(key)?.toLongOrNull()
+            val next = nextMonotonicTimestamp(now, prev)
+            dao.upsert(SyncMetadataEntity(key, next.toString()))
+            next
+        }
+    }
+    suspend fun clearDatabaseMetaUpdatedAt(dbId: String) = putString("$PREFIX_DB_META_TS$dbId", null)
+
+    suspend fun getPurgedDatabaseIds(): Set<String> = parseIdSet(getString(KEY_PURGED_DB_IDS))
+    suspend fun markDatabasePurged(dbId: String) {
+        ensureMigrated()
+        db.withTransaction {
+            val updated = appendId(dao.getValue(KEY_PURGED_DB_IDS), dbId)
+            dao.upsert(SyncMetadataEntity(KEY_PURGED_DB_IDS, updated))
+        }
+    }
+    suspend fun removePurgedDatabaseIds(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val (updated, changed) = appendIds(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null), ids)
-        if (!changed) return
-        prefs.edit().putString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated).commit()
+        ensureMigrated()
+        db.withTransaction {
+            val (updated, changed) = removeIds(dao.getValue(KEY_PURGED_DB_IDS), ids)
+            if (!changed) return@withTransaction
+            if (updated.isEmpty()) dao.deleteKey(KEY_PURGED_DB_IDS)
+            else dao.upsert(SyncMetadataEntity(KEY_PURGED_DB_IDS, updated))
+        }
     }
 
-    fun removeCleanedVisibleBackupPurgeIds(ids: Set<String>) {
+    suspend fun getHistoryArchiveRevision(): String? = getString(KEY_HISTORY_ARCHIVE_REV)
+    suspend fun setHistoryArchiveRevision(rev: String?) = putString(KEY_HISTORY_ARCHIVE_REV, rev)
+
+    suspend fun getCleanedVisibleBackupArchiveRev(): String? =
+        getString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV)
+    suspend fun setCleanedVisibleBackupArchiveRev(rev: String?) =
+        putString(KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV, rev)
+
+    suspend fun getDocumentFoldersRevision(): String? = getString(KEY_DOC_FOLDERS_REV)
+    suspend fun setDocumentFoldersRevision(rev: String?) = putString(KEY_DOC_FOLDERS_REV, rev)
+    suspend fun getDocumentFoldersDirtyGeneration(): Long = getLong(KEY_DOC_FOLDERS_DIRTY_GEN) ?: 0L
+    suspend fun isDocumentFoldersDirty(): Boolean = getBoolean(KEY_DOC_FOLDERS_DIRTY)
+    suspend fun markDocumentFoldersDirty() = markCategoryDirty(KEY_DOC_FOLDERS_DIRTY, KEY_DOC_FOLDERS_DIRTY_GEN)
+    suspend fun clearDocumentFoldersDirty() = putString(KEY_DOC_FOLDERS_DIRTY, "false")
+    suspend fun clearDocumentFoldersDirtyIfUnchanged(expectedGeneration: Long): Boolean =
+        clearCategoryDirtyIfUnchanged(KEY_DOC_FOLDERS_DIRTY, KEY_DOC_FOLDERS_DIRTY_GEN, expectedGeneration)
+
+    suspend fun getPenPresetsRevision(): String? = getString(KEY_PEN_PRESETS_REV)
+    suspend fun setPenPresetsRevision(rev: String?) = putString(KEY_PEN_PRESETS_REV, rev)
+
+    suspend fun getCleanedVisibleBackupPurgeIds(): Set<String> =
+        parseIdSet(getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS))
+
+    suspend fun markVisibleBackupPurgeIdsCleaned(ids: Set<String>) {
         if (ids.isEmpty()) return
-        val (updated, changed) = removeIds(prefs.getString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, null), ids)
-        if (!changed) return
-        prefs.edit().apply {
-            if (updated.isEmpty()) {
-                remove(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS)
-            } else {
-                putString(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated)
+        ensureMigrated()
+        db.withTransaction {
+            val (updated, changed) = appendIds(dao.getValue(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS), ids)
+            if (!changed) return@withTransaction
+            dao.upsert(SyncMetadataEntity(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated))
+        }
+    }
+
+    suspend fun removeCleanedVisibleBackupPurgeIds(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        ensureMigrated()
+        db.withTransaction {
+            val (updated, changed) = removeIds(dao.getValue(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS), ids)
+            if (!changed) return@withTransaction
+            if (updated.isEmpty()) dao.deleteKey(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS)
+            else dao.upsert(SyncMetadataEntity(KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS, updated))
+        }
+    }
+
+    suspend fun clearSessionCaches() {
+        ensureMigrated()
+        db.withTransaction {
+            val keysToDelete = mutableListOf(
+                KEY_FOLDERS_REV,
+                KEY_CALENDAR_REV,
+                KEY_SYNCED_BLOCKS_REV,
+                KEY_PEN_PRESETS_REV,
+                KEY_HISTORY_ARCHIVE_REV,
+                KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV,
+                KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS,
+                KEY_DOC_FOLDERS_REV
+            )
+            dao.getAll().forEach { entry ->
+                if (entry.key.startsWith(PREFIX_DB_REV)) {
+                    keysToDelete.add(entry.key)
+                }
             }
-        }.commit()
+            keysToDelete.forEach { dao.deleteKey(it) }
+        }
+    }
+
+    suspend fun clearAll() {
+        ensureMigrated()
+        db.withTransaction {
+            dao.clearAll()
+            dao.upsert(SyncMetadataEntity(KEY_MIGRATED_FROM_PREFS, "1"))
+        }
     }
 
     companion object {
         private const val PREFS_NAME = "noteit_sync_meta"
+        private const val KEY_MIGRATED_FROM_PREFS = "__migrated_from_prefs_v1"
         private const val KEY_FOLDERS_REV = "folders_rev"
         private const val KEY_FOLDERS_DIRTY = "folders_dirty"
+        private const val KEY_FOLDERS_DIRTY_GEN = "folders_dirty_gen"
         private const val KEY_CALENDAR_REV = "calendar_rev"
         private const val KEY_CALENDAR_DIRTY = "calendar_dirty"
         private const val KEY_CALENDAR_DIRTY_GEN = "calendar_dirty_gen"
         private const val KEY_SYNCED_BLOCKS_REV = "synced_blocks_rev"
         private const val KEY_SYNCED_BLOCKS_DIRTY = "synced_blocks_dirty"
+        private const val KEY_SYNCED_BLOCKS_DIRTY_GEN = "synced_blocks_dirty_gen"
         private const val KEY_PURGED_DB_IDS = "purged_db_ids"
         private const val KEY_HISTORY_ARCHIVE_REV = "history_archive_rev"
         private const val KEY_CLEANED_VISIBLE_BACKUP_ARCHIVE_REV = "cleaned_visible_backup_archive_rev"
         private const val KEY_DOC_FOLDERS_REV = "doc_folders_rev"
         private const val KEY_DOC_FOLDERS_DIRTY = "doc_folders_dirty"
+        private const val KEY_DOC_FOLDERS_DIRTY_GEN = "doc_folders_dirty_gen"
+        private const val KEY_PEN_PRESETS_REV = "pen_presets_rev"
         private const val KEY_CLEANED_VISIBLE_BACKUP_PURGE_IDS = "cleaned_visible_backup_purge_ids"
         private const val PREFIX_DB_REV = "db_rev_"
         private const val PREFIX_DB_META_TS = "db_meta_ts_"

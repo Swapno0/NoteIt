@@ -15,7 +15,8 @@ class DocumentMarkdownImporter(private val context: Context) {
     suspend fun importFromUri(
         uri: Uri,
         folderId: String? = null,
-        titleToDocId: Map<String, String> = emptyMap()
+        titleToDocId: Map<String, String> = emptyMap(),
+        attachmentExists: (String) -> Boolean = { false }
     ): TextDocument? =
         withContext(Dispatchers.IO) {
             runCatching {
@@ -28,17 +29,25 @@ class DocumentMarkdownImporter(private val context: Context) {
                     ?.takeIf { it.isNotEmpty() }
                     ?: "Imported document"
                 val content = context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val buffer = ByteArray(MAX_IMPORT_BYTES + 1)
+                    val buffer = ByteArray(8 * 1024)
+                    val out = java.io.ByteArrayOutputStream()
                     var total = 0
-                    while (total < buffer.size) {
-                        val read = stream.read(buffer, total, buffer.size - total)
+                    while (true) {
+                        val read = stream.read(buffer)
                         if (read <= 0) break
                         total += read
+                        require(total <= MAX_IMPORT_BYTES) { "Markdown file is too large (max 4 MB)" }
+                        out.write(buffer, 0, read)
                     }
-                    require(total <= MAX_IMPORT_BYTES) { "Markdown file is too large (max 4 MB)" }
-                    String(buffer, 0, total, Charsets.UTF_8)
+                    out.toString(Charsets.UTF_8.name())
                 } ?: return@runCatching null
-                parseMarkdown(content, fallbackTitle = fallbackTitle, folderId = folderId, titleToDocId = titleToDocId)
+                parseMarkdown(
+                    markdown = content,
+                    fallbackTitle = fallbackTitle,
+                    folderId = folderId,
+                    titleToDocId = titleToDocId,
+                    attachmentExists = attachmentExists
+                )
             }.getOrNull()
         }
 
@@ -57,13 +66,48 @@ class DocumentMarkdownImporter(private val context: Context) {
         private val TODO_CHECKED_REGEX = Regex("^(\\s*)[-*+]\\s+\\[[xX]]\\s+(.*)$")
         private val TODO_OPEN_REGEX = Regex("^(\\s*)[-*+]\\s+\\[\\s?]\\s+(.*)$")
         private val BULLET_REGEX = Regex("^(\\s*)[-*+]\\s+(.*)$")
+        private val TOGGLE_REGEX = Regex("^(\\s*)>>\\s+(.*)$")
+        private val DETAILS_SUMMARY_REGEX = Regex("^<summary>(.*)</summary>$", RegexOption.IGNORE_CASE)
+        private val TABLE_SEP_CELL_REGEX = Regex("^:?-{3,}:?$")
         private val CALLOUT_HEADER_REGEX = Regex("^>\\s*\\[!([A-Za-z]+)]\\s*(.*)$")
+
+        private fun splitPipeCells(line: String): List<String>? {
+            val trimmed = line.trim()
+            if (!trimmed.startsWith("|") || !trimmed.endsWith("|") || trimmed.length < 2) return null
+            val inner = trimmed.substring(1, trimmed.length - 1)
+            val cells = mutableListOf<String>()
+            val sb = StringBuilder()
+            var escaped = false
+            for (ch in inner) {
+                if (escaped) {
+                    if (ch == '|') sb.append('|') else { sb.append('\\'); sb.append(ch) }
+                    escaped = false
+                } else if (ch == '\\') {
+                    escaped = true
+                } else if (ch == '|') {
+                    cells.add(sb.toString().trim())
+                    sb.clear()
+                } else {
+                    sb.append(ch)
+                }
+            }
+            if (escaped) sb.append('\\')
+            cells.add(sb.toString().trim())
+            return cells
+        }
+
+        private fun isColumnSeparatorRow(line: String, expectedCount: Int): Boolean {
+            if (expectedCount !in 2..3) return false
+            val cells = splitPipeCells(line) ?: return false
+            return cells.size == expectedCount && cells.all { TABLE_SEP_CELL_REGEX.matches(it) }
+        }
 
         fun parseMarkdown(
             markdown: String,
             fallbackTitle: String = "Untitled document",
             folderId: String? = null,
-            titleToDocId: Map<String, String> = emptyMap()
+            titleToDocId: Map<String, String> = emptyMap(),
+            attachmentExists: (String) -> Boolean = { true }
         ): TextDocument {
             val cleaned = markdown
                 .removePrefix("\uFEFF")
@@ -84,27 +128,80 @@ class DocumentMarkdownImporter(private val context: Context) {
 
             var title = fallbackTitle.trim().ifEmpty { "Untitled document" }
             var titleConsumed = false
-            var lastWasBlank = false
+            var blankRunCount = 0
             val blocks = mutableListOf<TextBlock>()
 
             while (lineIdx < lines.size) {
                 val rawLine = lines[lineIdx]
                 val trimmed = rawLine.trim()
 
-                // Fenced code block: ```lang ... ```
-                if (trimmed.startsWith("```")) {
-                    val lang = trimmed.removePrefix("```").trim()
+                // Fenced code block: dynamic backtick count (3+)
+                val fenceLen = trimmed.takeWhile { it == '`' }.length
+                if (fenceLen >= 3) {
+                    val lang = trimmed.drop(fenceLen).trim()
                     val codeLines = mutableListOf<String>()
                     lineIdx++
-                    while (lineIdx < lines.size && !lines[lineIdx].trim().startsWith("```")) {
+                    while (lineIdx < lines.size) {
+                        val candidate = lines[lineIdx].trim()
+                        val closeLen = candidate.takeWhile { it == '`' }.length
+                        if (closeLen >= fenceLen && candidate.drop(closeLen).isEmpty()) {
+                            lineIdx++
+                            break
+                        }
                         codeLines.add(lines[lineIdx])
                         lineIdx++
                     }
-                    if (lineIdx < lines.size) lineIdx++ // consume closing fence
                     blocks.add(TextBlock(kind = TextBlockKind.CODE, text = codeLines.joinToString("\n"), language = lang))
-                    lastWasBlank = false
+                    blankRunCount = 0
                     titleConsumed = true
                     continue
+                }
+
+                // HTML <details><summary>...</summary>...</details> toggle block
+                if (trimmed.equals("<details>", ignoreCase = true)) {
+                    lineIdx++
+                    var summaryText = "Toggle"
+                    val summaryLine = lines.getOrNull(lineIdx)?.trim().orEmpty()
+                    val sumMatch = DETAILS_SUMMARY_REGEX.matchEntire(summaryLine)
+                    if (sumMatch != null) {
+                        summaryText = sumMatch.groupValues[1].trim().ifEmpty { "Toggle" }
+                        lineIdx++
+                    }
+                    val (tText, tSpans) = parseInlineSpans(summaryText, titleToDocId)
+                    blocks.add(TextBlock(kind = TextBlockKind.TOGGLE, text = tText, spans = tSpans))
+                    while (lineIdx < lines.size && !lines[lineIdx].trim().equals("</details>", ignoreCase = true)) {
+                        val childRaw = lines[lineIdx].trim()
+                        if (childRaw.isNotEmpty()) {
+                            val (cText, cSpans) = parseInlineSpans(childRaw, titleToDocId)
+                            blocks.add(TextBlock(kind = TextBlockKind.TEXT, text = cText, depth = 1, spans = cSpans))
+                        }
+                        lineIdx++
+                    }
+                    if (lineIdx < lines.size) lineIdx++ // consume </details>
+                    blankRunCount = 0
+                    titleConsumed = true
+                    continue
+                }
+
+                // 2/3-column pipe table exported from COLUMNS_2 / COLUMNS_3
+                if (trimmed.startsWith("|") && trimmed.endsWith("|") && lineIdx + 1 < lines.size) {
+                    val cells = splitPipeCells(trimmed)
+                    if (cells != null && cells.size in 2..3 && isColumnSeparatorRow(lines[lineIdx + 1], cells.size)) {
+                        val parsedTexts = ArrayList<String>(cells.size)
+                        val parsedSpans = ArrayList<List<InlineSpan>>(cells.size)
+                        for (cell in cells) {
+                            val unescaped = cell.replace("<br>", "\n", ignoreCase = true)
+                            val (ct, cs) = parseInlineSpans(unescaped, titleToDocId)
+                            parsedTexts.add(ct)
+                            parsedSpans.add(cs)
+                        }
+                        val colKind = if (cells.size == 2) TextBlockKind.COLUMNS_2 else TextBlockKind.COLUMNS_3
+                        blocks.add(TextBlock(kind = colKind, columns = parsedTexts, columnSpans = parsedSpans))
+                        lineIdx += 2
+                        blankRunCount = 0
+                        titleConsumed = true
+                        continue
+                    }
                 }
 
                 // Callout: > [!TYPE]
@@ -120,20 +217,20 @@ class DocumentMarkdownImporter(private val context: Context) {
                     }
                     val (text, spans) = parseInlineSpans(bodyLines.joinToString("\n"), titleToDocId)
                     blocks.add(TextBlock(kind = TextBlockKind.CALLOUT, text = text, language = calloutType, spans = spans))
-                    lastWasBlank = false
+                    blankRunCount = 0
                     titleConsumed = true
                     continue
                 }
 
                 if (trimmed.isEmpty()) {
-                    if (blocks.isNotEmpty() && !lastWasBlank) {
+                    blankRunCount++
+                    if (blocks.isNotEmpty() && blankRunCount >= 2) {
                         blocks.add(TextBlock(kind = TextBlockKind.TEXT, text = ""))
-                        lastWasBlank = true
                     }
                     lineIdx++
                     continue
                 }
-                lastWasBlank = false
+                blankRunCount = 0
 
                 // First top-level `# Title` becomes the document title.
                 if (!titleConsumed && blocks.isEmpty() && trimmed.startsWith("# ") && !trimmed.startsWith("## ")) {
@@ -159,6 +256,12 @@ class DocumentMarkdownImporter(private val context: Context) {
                     trimmed.startsWith("# ") -> {
                         val (text, spans) = parseInlineSpans(trimmed.removePrefix("# ").trim(), titleToDocId)
                         blocks.add(TextBlock(kind = TextBlockKind.H1, text = text, spans = spans))
+                    }
+                    TOGGLE_REGEX.matches(rawLine) -> {
+                        val toggle = TOGGLE_REGEX.matchEntire(rawLine)!!
+                        val depth = (toggle.groupValues[1].length / 2).coerceIn(0, 6)
+                        val (text, spans) = parseInlineSpans(toggle.groupValues[2], titleToDocId)
+                        blocks.add(TextBlock(kind = TextBlockKind.TOGGLE, text = text, depth = depth, spans = spans))
                     }
                     trimmed.startsWith("> ") || trimmed == ">" -> {
                         val leadingSpaces = rawLine.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
@@ -197,7 +300,7 @@ class DocumentMarkdownImporter(private val context: Context) {
                             image != null -> {
                                 val caption = image.groupValues[1].trim()
                                 val target = image.groupValues[2].trim()
-                                if (SAFE_ATTACHMENT_REGEX.matches(target)) {
+                                if (SAFE_ATTACHMENT_REGEX.matches(target) && attachmentExists(target)) {
                                     blocks.add(TextBlock(kind = TextBlockKind.IMAGE, text = caption, attachment = target))
                                 } else {
                                     val fallback = if (caption.isNotEmpty() && target.isNotEmpty()) "$caption ($target)"
@@ -231,6 +334,37 @@ class DocumentMarkdownImporter(private val context: Context) {
             return DocumentPropertiesLogic.syncTags(baseDoc)
         }
 
+        private fun unquoteYamlScalar(raw: String): String {
+            val s = raw.trim()
+            if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+                val inner = s.substring(1, s.length - 1)
+                val sb = StringBuilder(inner.length)
+                var i = 0
+                while (i < inner.length) {
+                    val ch = inner[i]
+                    if (ch == '\\' && i + 1 < inner.length) {
+                        when (val next = inner[i + 1]) {
+                            'n' -> sb.append('\n')
+                            'r' -> sb.append('\r')
+                            't' -> sb.append('\t')
+                            '"' -> sb.append('"')
+                            '\\' -> sb.append('\\')
+                            else -> sb.append(next)
+                        }
+                        i += 2
+                    } else {
+                        sb.append(ch)
+                        i++
+                    }
+                }
+                return sb.toString()
+            }
+            if (s.length >= 2 && s.startsWith('\'') && s.endsWith('\'')) {
+                return s.substring(1, s.length - 1).replace("''", "'")
+            }
+            return s
+        }
+
         private fun parseFrontmatter(lines: List<String>): List<DocumentProperty> {
             val out = mutableListOf<DocumentProperty>()
             var i = 0
@@ -247,7 +381,7 @@ class DocumentMarkdownImporter(private val context: Context) {
                     val items = mutableListOf<String>()
                     var j = i + 1
                     while (j < lines.size && lines[j].trimStart().startsWith("- ")) {
-                        items.add(lines[j].trimStart().removePrefix("- ").trim())
+                        items.add(unquoteYamlScalar(lines[j].trimStart().removePrefix("- ")))
                         j++
                     }
                     if (items.isNotEmpty() || rawValue == "[]" || key.equals("tags", ignoreCase = true)) {
@@ -256,16 +390,17 @@ class DocumentMarkdownImporter(private val context: Context) {
                         continue
                     }
                 }
+                val unquoted = unquoteYamlScalar(rawValue)
                 val inferredType = when {
                     rawValue.startsWith("[") && rawValue.endsWith("]") -> DocumentPropertyType.LIST
-                    rawValue.equals("true", true) || rawValue.equals("false", true) -> DocumentPropertyType.CHECKBOX
-                    rawValue.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) -> DocumentPropertyType.DATE
-                    rawValue.toDoubleOrNull() != null -> DocumentPropertyType.NUMBER
+                    unquoted.equals("true", true) || unquoted.equals("false", true) -> DocumentPropertyType.CHECKBOX
+                    unquoted.matches(Regex("^\\d{4}-\\d{2}-\\d{2}$")) -> DocumentPropertyType.DATE
+                    unquoted.toDoubleOrNull() != null -> DocumentPropertyType.NUMBER
                     else -> DocumentPropertyType.TEXT
                 }
                 val cleanVal = if (inferredType == DocumentPropertyType.LIST && rawValue.startsWith("[") && rawValue.endsWith("]")) {
-                    rawValue.removePrefix("[").removeSuffix("]").split(',').map { it.trim() }.filter { it.isNotEmpty() }.joinToString(", ")
-                } else rawValue
+                    rawValue.removePrefix("[").removeSuffix("]").split(',').map { unquoteYamlScalar(it) }.filter { it.isNotEmpty() }.joinToString(", ")
+                } else unquoted
                 out.add(DocumentProperty(key = key, value = cleanVal, type = inferredType))
                 i++
             }
@@ -273,17 +408,39 @@ class DocumentMarkdownImporter(private val context: Context) {
         }
 
         private val EXTENDED_INLINE = Regex(
-            """\[\[([^\]\n|]+)(?:\|([^\]\n]+))?]]|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|`([^`\n]+)`|==([^=\n]+)==|~~([^~\n]+)~~|<u>([^<\n]+)</u>|(\*\*\*|\*\*|\*)(?!\s)([^*]+?)(?<!\s)\9"""
+            """\[\[([^\]\n|]+)(?:\|([^\]\n]+))?]]|\[([^\]\n]+)\]\((https?://[^\s)]+)\)|`([^`\n]+)`|==([^=\n]+)==|~~([^~\n]+)~~|<u>([^<\n]+)</u>|(\*\*\*|\*\*|\*)(?!\s)((?:(?!\9)[^\n])+?)(?<!\s)\9"""
         )
 
         private fun parseInlineSpans(
             source: String,
-            titleToDocId: Map<String, String> = emptyMap()
+            titleToDocId: Map<String, String> = emptyMap(),
+            depth: Int = 0
         ): Pair<String, List<InlineSpan>> {
             if (source.isEmpty()) return "" to emptyList()
             val sb = StringBuilder(source.length)
             val spans = mutableListOf<InlineSpan>()
             var cursor = 0
+
+            fun appendNested(innerSource: String, styleApply: (InlineStyle) -> InlineStyle) {
+                val start = sb.length
+                if (depth < 6) {
+                    val (nestedText, nestedSpans) = parseInlineSpans(innerSource, titleToDocId, depth + 1)
+                    sb.append(nestedText)
+                    val end = sb.length
+                    if (end > start) {
+                        val shifted = nestedSpans.map { it.copy(start = it.start + start, end = it.end + start) }
+                        val merged = RichText.transformRange(shifted, start, end, end, styleApply)
+                        spans.addAll(merged)
+                    }
+                } else {
+                    sb.append(innerSource)
+                    val end = sb.length
+                    if (end > start) {
+                        spans.addAll(RichText.transformRange(emptyList(), start, end, end, styleApply))
+                    }
+                }
+            }
+
             for (m in EXTENDED_INLINE.findAll(source)) {
                 if (m.range.first < cursor) continue
                 sb.append(source, cursor, m.range.first)
@@ -303,36 +460,28 @@ class DocumentMarkdownImporter(private val context: Context) {
                     m.groupValues[3].isNotEmpty() -> {
                         val label = m.groupValues[3]
                         val url = m.groupValues[4]
-                        sb.append(label)
-                        spans.add(InlineSpan(start, sb.length, linkUrl = url))
+                        appendNested(label) { it.copy(linkUrl = url) }
                     }
                     m.groupValues[5].isNotEmpty() -> {
                         sb.append(m.groupValues[5])
                         spans.add(InlineSpan(start, sb.length, code = true))
                     }
                     m.groupValues[6].isNotEmpty() -> {
-                        sb.append(m.groupValues[6])
-                        spans.add(InlineSpan(start, sb.length, highlight = "yellow"))
+                        appendNested(m.groupValues[6]) { it.copy(highlight = "yellow") }
                     }
                     m.groupValues[7].isNotEmpty() -> {
-                        sb.append(m.groupValues[7])
-                        spans.add(InlineSpan(start, sb.length, strikethrough = true))
+                        appendNested(m.groupValues[7]) { it.copy(strikethrough = true) }
                     }
                     m.groupValues[8].isNotEmpty() -> {
-                        sb.append(m.groupValues[8])
-                        spans.add(InlineSpan(start, sb.length, underline = true))
+                        appendNested(m.groupValues[8]) { it.copy(underline = true) }
                     }
                     m.groupValues[9].isNotEmpty() -> {
                         val marker = m.groupValues[9]
-                        sb.append(m.groupValues[10])
-                        spans.add(
-                            InlineSpan(
-                                start = start,
-                                end = sb.length,
-                                bold = marker.length >= 2,
-                                italic = marker.length == 1 || marker.length == 3
-                            )
-                        )
+                        val wantBold = marker.length >= 2
+                        val wantItalic = marker.length == 1 || marker.length == 3
+                        appendNested(m.groupValues[10]) {
+                            it.copy(bold = it.bold || wantBold, italic = it.italic || wantItalic)
+                        }
                     }
                 }
                 cursor = m.range.last + 1

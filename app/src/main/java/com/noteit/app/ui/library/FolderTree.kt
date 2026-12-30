@@ -3,12 +3,14 @@ package com.noteit.app.ui.library
 import com.noteit.app.data.local.FolderEntity
 import com.noteit.app.data.repository.NoteRepository
 import com.noteit.app.model.FolderOrder
+import com.noteit.app.model.FolderTreeSanitizer
 
 /** The DAO supplies alphabetical order. Unranked siblings keep that order after ranked ones. */
 internal fun orderedFolders(folders: List<FolderEntity>, orders: List<FolderOrder>): List<FolderEntity> {
     if (orders.isEmpty()) return folders
     val byParent = orders.associateBy { it.parentId }
-    return folders.groupBy { it.parentFolderId }.flatMap { (parentId, siblings) ->
+    val safeParents = FolderTreeSanitizer.sanitizeFolderParents(folders, { it.id }, { it.parentFolderId })
+    return folders.groupBy { safeParents[it.id] }.flatMap { (parentId, siblings) ->
         val order = byParent[parentId] ?: return@flatMap siblings
         val ranks = order.ids.withIndex().associate { it.value to it.index }
         siblings.sortedBy { ranks[it.id] ?: Int.MAX_VALUE }
@@ -22,13 +24,14 @@ internal fun folderRows(
     expanded: Set<String>? = null
 ): List<FolderRow> = buildList {
     val stack = ArrayDeque<FolderRow>()
+    val visited = HashSet<String>()
     fun push(parent: String?, depth: Int) {
         children[parent].orEmpty().asReversed().forEach { stack.addLast(FolderRow(it, depth)) }
     }
     push(null, 0)
-    // Each Room id has exactly one parent. Cycles cannot be reached from the root.
     while (stack.isNotEmpty()) {
         val row = stack.removeLast()
+        if (!visited.add(row.folder.id)) continue
         add(row)
         if (expanded == null || row.folder.id in expanded) push(row.folder.id, row.depth + 1)
     }

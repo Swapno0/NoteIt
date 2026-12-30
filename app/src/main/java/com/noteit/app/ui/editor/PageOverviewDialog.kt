@@ -41,10 +41,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,6 +103,9 @@ fun PageOverviewDialog(
     val gridState = rememberLazyGridState()
     val haptics = LocalHapticFeedback.current
     val thumbSemaphore = remember { Semaphore(2) }
+    val themeFontTag by ThemeTypefaces.fontTagFlow.collectAsState()
+    val latestPages by rememberUpdatedState(pages)
+    val latestOnMovePage by rememberUpdatedState(onMovePage)
 
     var localPages by remember { mutableStateOf(pages) }
     var draggingPageId by remember { mutableStateOf<String?>(null) }
@@ -277,9 +282,9 @@ fun PageOverviewDialog(
                                     draggingIndex = null
                                     dragOffset = Offset.Zero
                                     if (start != null && end != null && start != end) {
-                                        onMovePage(start, end)
+                                        latestOnMovePage(start, end)
                                     } else {
-                                        localPages = pages
+                                        localPages = latestPages
                                     }
                                 },
                                 onDragCancel = {
@@ -287,7 +292,7 @@ fun PageOverviewDialog(
                                     dragStartIndex = null
                                     draggingIndex = null
                                     dragOffset = Offset.Zero
-                                    localPages = pages
+                                    localPages = latestPages
                                 }
                             )
                         }
@@ -304,7 +309,6 @@ fun PageOverviewDialog(
                         val tpl = remember(page.template) {
                             PaperTemplate.entries.find { it.name == page.template } ?: PaperTemplate.RULED
                         }
-                        val themeFontTag = ThemeTypefaces.currentFontTag
                         val thumbKey = remember(
                             page.id,
                             page.contentJson,

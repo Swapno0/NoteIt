@@ -33,9 +33,10 @@ import kotlin.math.sin
         SyncedBlockEntity::class,
         UserDatabaseEntity::class,
         DatabaseRowEntity::class,
-        CalendarEventEntity::class
+        CalendarEventEntity::class,
+        SyncMetadataEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class NoteItDatabase : RoomDatabase() {
@@ -47,6 +48,7 @@ abstract class NoteItDatabase : RoomDatabase() {
     abstract fun userDatabaseDao(): UserDatabaseDao
     abstract fun databaseRowDao(): DatabaseRowDao
     abstract fun calendarEventDao(): CalendarEventDao
+    abstract fun syncMetadataDao(): SyncMetadataDao
 
     companion object {
         @Volatile
@@ -163,13 +165,19 @@ abstract class NoteItDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("CREATE TABLE IF NOT EXISTS sync_metadata (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
+            }
+        }
+
         fun getInstance(context: Context): NoteItDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     NoteItDatabase::class.java,
                     "noteit.db"
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
                     .build()
                     .also { INSTANCE = it }
             }
@@ -341,7 +349,7 @@ abstract class NoteItDatabase : RoomDatabase() {
                             x = 320f,
                             y = 755f,
                             width = 680f,
-                            text = "Quick Tips:\n• Pick a pen preset or drag the floating toolbar anywhere\n• Hold your stroke steady at the end to snap into shapes\n• Open the Split / Popup Note icon to study two notes side by side\n• Connect Google Drive in Settings to sync to My Drive / NoteIt",
+                            text = "Quick Tips:\n• Pick a pen preset or drag the floating toolbar anywhere\n• Hold your stroke steady at the end to snap into shapes\n• Open the Split / Popup Note icon to study two notes side by side\n• Connect Google Drive in Settings to sync privately with your Google Drive",
                             fontSizeSp = 22f,
                             colorArgb = 0xFF334155
                         )

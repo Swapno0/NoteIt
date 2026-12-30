@@ -45,13 +45,18 @@ object PageContentStorage {
     fun isBinaryRef(stored: String): Boolean =
         isExternalRef(stored) && fileNameFromRef(stored).endsWith(BINARY_GZIP_EXT)
 
+    internal fun isSafeFileName(name: String): Boolean =
+        name.isNotEmpty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\\')
+
     fun fileNameFromRef(stored: String): String =
         stored.removePrefix(FILE_PREFIX).substringBefore("?")
 
     fun resolveExternalFile(stored: String): File? {
         if (!isExternalRef(stored)) return null
         val dir = pagesDir ?: return null
-        return File(dir, fileNameFromRef(stored))
+        val name = fileNameFromRef(stored)
+        if (!isSafeFileName(name)) return null
+        return File(dir, name)
     }
 
     fun externalFileExists(stored: String): Boolean =
@@ -105,7 +110,8 @@ object PageContentStorage {
     // Stream large pages directly into the JSON decoder. Avoid simultaneous compressed,
     // expanded and string copies of the page. Missing or truncated files must fail the read.
     internal fun <T> readExternal(ref: String, read: (InputStream) -> T): T {
-        val file = File(checkNotNull(pagesDir), fileNameFromRef(ref))
+        val file = resolveExternalFile(ref)
+            ?: throw IllegalArgumentException("Unsafe external ref: $ref")
         return file.inputStream().buffered().use { stream ->
             stream.mark(2)
             val gzipped = stream.read() == 0x1f && stream.read() == 0x8b
@@ -119,7 +125,7 @@ object PageContentStorage {
      * Returns `null` on missing, truncated, or corrupted binary files (never confused with blank).
      */
     internal fun readExternalContent(ref: String, decodeJson: (InputStream) -> PageContent): PageContent? {
-        val file = File(checkNotNull(pagesDir), fileNameFromRef(ref))
+        val file = resolveExternalFile(ref) ?: return null
         return PushbackInputStream(BufferedInputStream(file.inputStream()), 4).use { outer ->
             val gzMagic = ByteArray(2)
             val gzRead = readUpTo(outer, gzMagic, 2)
@@ -260,6 +266,54 @@ object PageContentStorage {
         return "$FILE_PREFIX$binName?v=$versionNonce"
     }
 
+    /**
+     * Writes canonical page content to a fresh immutable versioned GZIP-compressed `NIB1` file.
+     * Never deletes any existing file before the caller commits the new Room pointer.
+     */
+    fun writeBinaryVersioned(
+        pageId: String,
+        content: PageContent,
+        versionNonce: Long = System.currentTimeMillis()
+    ): String {
+        if (content.isEmpty) return ""
+        val dir = pagesDir ?: return PageContentSerializer.encode(content)
+        val safe = safePageFileName(pageId)
+        val shortId = java.util.UUID.randomUUID().toString().take(8)
+        val binName = "${safe}_${versionNonce}_$shortId$BINARY_GZIP_EXT"
+        val binTarget = File(dir, binName)
+        if (!dir.exists()) dir.mkdirs()
+        writeAtomically(binTarget) { out ->
+            GZIPOutputStream(BufferedOutputStream(out)).use { gz ->
+                PageBinaryCache.writeContentToStream(gz, content)
+                gz.finish()
+            }
+        }
+        return "$FILE_PREFIX$binName?v=$versionNonce"
+    }
+
+    /**
+     * Writes an oversized raw JSON payload to a fresh immutable versioned `.json.gz` file
+     * without deleting any previously committed file before the DB CAS update succeeds.
+     */
+    fun writeIfLargeVersioned(
+        pageId: String,
+        rawJson: String,
+        versionNonce: Long = System.currentTimeMillis()
+    ): String {
+        val dir = pagesDir ?: return rawJson
+        if (rawJson.length < EXTERNALIZE_THRESHOLD_CHARS) return rawJson
+        val fileName = "${safePageFileName(pageId)}_ext_${versionNonce}$JSON_GZIP_EXT"
+        val target = File(dir, fileName)
+        return runCatching {
+            if (!dir.exists()) dir.mkdirs()
+            val compressed = GzipCodec.compress(rawJson.toByteArray(Charsets.UTF_8))
+            writeAtomically(target) { out ->
+                out.write(compressed)
+            }
+            "$FILE_PREFIX$fileName?v=$versionNonce"
+        }.getOrDefault(rawJson)
+    }
+
     fun writeIfLarge(
         pageId: String,
         rawJson: String,
@@ -300,10 +354,7 @@ object PageContentStorage {
     }
 
     fun deleteExternalFile(stored: String) {
-        if (!isExternalRef(stored)) return
-        val dir = pagesDir ?: return
-        runCatching {
-            File(dir, fileNameFromRef(stored)).delete()
-        }
+        val file = resolveExternalFile(stored) ?: return
+        runCatching { file.delete() }
     }
 }

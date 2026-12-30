@@ -4,7 +4,9 @@ package com.noteit.app.sync
 
 import android.content.Context
 import android.content.Intent
+import com.google.android.gms.auth.GoogleAuthException
 import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.signin.GoogleSignIn
 import com.google.android.gms.auth.api.signin.GoogleSignInAccount
 import com.google.android.gms.auth.api.signin.GoogleSignInClient
@@ -14,6 +16,7 @@ import com.google.android.gms.common.api.Scope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import kotlin.coroutines.resume
 
 sealed interface AuthResult {
@@ -21,7 +24,17 @@ sealed interface AuthResult {
     data class Error(val message: String, val isSetupRequired: Boolean = false) : AuthResult
 }
 
+sealed interface TokenResult {
+    data class Success(val token: String) : TokenResult
+    data class RecoverableError(val intent: Intent?, val message: String) : TokenResult
+    data class TransientNetworkError(val message: String) : TokenResult
+    data class SignInRequired(val message: String) : TokenResult
+}
+
 class GoogleDriveAuthManager(private val context: Context) {
+
+    @Volatile
+    private var lastIssuedToken: String? = null
 
     companion object {
         const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
@@ -74,16 +87,45 @@ class GoogleDriveAuthManager(private val context: Context) {
         }
     }
 
-    suspend fun getAccessToken(expectedEmail: String): String? = withContext(Dispatchers.IO) {
-        val account = getLastSignedInAccount()?.account ?: return@withContext null
-        if (!account.name.equals(expectedEmail, ignoreCase = true)) return@withContext null
-        runCatching {
-            GoogleAuthUtil.getToken(context, account, OAUTH_SCOPE_STRING)
-        }.getOrNull()
+    suspend fun requestAccessToken(expectedEmail: String): TokenResult = withContext(Dispatchers.IO) {
+        val account = getLastSignedInAccount()?.account
+            ?: return@withContext TokenResult.SignInRequired("Please sign in to Google Drive in Settings.")
+        if (!account.name.equals(expectedEmail, ignoreCase = true)) {
+            return@withContext TokenResult.SignInRequired("Reconnect the original Google account for this library.")
+        }
+        try {
+            val token = GoogleAuthUtil.getToken(context, account, OAUTH_SCOPE_STRING)
+            if (token.isNullOrBlank()) {
+                TokenResult.SignInRequired("Unable to obtain Google Drive access token. Please reconnect in Settings.")
+            } else {
+                lastIssuedToken = token
+                TokenResult.Success(token)
+            }
+        } catch (e: UserRecoverableAuthException) {
+            TokenResult.RecoverableError(e.intent, "Google Drive needs permission confirmation in Settings.")
+        } catch (_: IOException) {
+            TokenResult.TransientNetworkError("No internet connection — will retry automatically")
+        } catch (_: GoogleAuthException) {
+            TokenResult.SignInRequired("Google Drive authorization expired. Please sign in again.")
+        } catch (_: SecurityException) {
+            TokenResult.SignInRequired("Unable to access Google account. Please sign in again.")
+        }
     }
 
+    suspend fun getAccessToken(expectedEmail: String): String? =
+        (requestAccessToken(expectedEmail) as? TokenResult.Success)?.token
+
     suspend fun invalidateToken(token: String) = withContext(Dispatchers.IO) {
+        if (lastIssuedToken == token) lastIssuedToken = null
         runCatching { GoogleAuthUtil.clearToken(context, token) }
+    }
+
+    suspend fun clearCachedToken() = withContext(Dispatchers.IO) {
+        val token = lastIssuedToken
+        lastIssuedToken = null
+        if (!token.isNullOrBlank()) {
+            runCatching { GoogleAuthUtil.clearToken(context, token) }
+        }
     }
 
     suspend fun signOut() {

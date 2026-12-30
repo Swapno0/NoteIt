@@ -1,5 +1,6 @@
 package com.noteit.app.ui.settings
 
+import android.app.Activity
 import android.content.Intent
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,6 +30,7 @@ import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.CloudSync
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.SystemUpdate
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -85,6 +87,7 @@ fun SettingsScreen(
     val prefs by viewModel.preferences.collectAsState()
     val syncState by viewModel.syncState.collectAsState()
     val updateState by viewModel.updateState.collectAsState()
+    val pendingAccountSwitch by viewModel.pendingAccountSwitch.collectAsState()
     val message by viewModel.message.collectAsState()
     val context = LocalContext.current
     val snackbarHostState = remember { SnackbarHostState() }
@@ -102,6 +105,14 @@ fun SettingsScreen(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
         viewModel.handleSignInResult(result.data)
+    }
+
+    val recoveryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            viewModel.syncNow()
+        }
     }
 
     LaunchedEffect(message) {
@@ -188,6 +199,12 @@ fun SettingsScreen(
                         Button(onClick = { signInLauncher.launch(viewModel.getSignInIntent()) }) {
                             Text("Connect Google Drive")
                         }
+                    }
+                }
+                syncState.recoveryIntent?.let { intent ->
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(onClick = { recoveryLauncher.launch(intent) }) {
+                        Text("Grant Drive Permission")
                     }
                 }
 
@@ -513,6 +530,29 @@ fun SettingsScreen(
                 }
             }
         }
+    }
+
+    pendingAccountSwitch?.let { pending ->
+        AlertDialog(
+            onDismissRequest = viewModel::cancelAccountSwitch,
+            title = { Text("Switch Google Drive account?") },
+            text = {
+                Text(
+                    "This library was previously synced with ${pending.previousOwner}. " +
+                        "Switching to ${pending.newEmail} clears previous sync records and treats your local items as fresh for the new account."
+                )
+            },
+            confirmButton = {
+                Button(onClick = viewModel::confirmAccountSwitch) {
+                    Text("Switch to ${pending.newEmail}")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::cancelAccountSwitch) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 
     if (showCustomizeToolbar) {

@@ -23,6 +23,11 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
 
+data class PendingAccountSwitch(
+    val previousOwner: String,
+    val newEmail: String
+)
+
 class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     private val prefsRepo = container.preferencesRepository
@@ -35,6 +40,9 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
 
     val syncState: StateFlow<SyncUiState> = syncManager.uiState
     val updateState: StateFlow<UpdateCheckState> = updateManager.state
+
+    private val _pendingAccountSwitch = MutableStateFlow<PendingAccountSwitch?>(null)
+    val pendingAccountSwitch: StateFlow<PendingAccountSwitch?> = _pendingAccountSwitch.asStateFlow()
 
     fun checkForUpdates() {
         viewModelScope.launch { updateManager.checkForUpdates(silentIfNoRelease = false) }
@@ -57,6 +65,15 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         when (val result = authManager.handleSignInResult(data)) {
             is AuthResult.Success -> {
                 viewModelScope.launch {
+                    val existingOwner = prefsRepo.current().syncOwnerEmail
+                    if (existingOwner != null && !existingOwner.equals(result.email, ignoreCase = true)) {
+                        _pendingAccountSwitch.value = PendingAccountSwitch(
+                            previousOwner = existingOwner,
+                            newEmail = result.email
+                        )
+                        return@launch
+                    }
+                    prefsRepo.bindSyncAccount(result.email)
                     prefsRepo.setGoogleAccountEmail(result.email)
                     val prefs = prefsRepo.current()
                     if (prefs.autoSyncEnabled) {
@@ -72,11 +89,36 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun confirmAccountSwitch() {
+        val pending = _pendingAccountSwitch.value ?: return
+        _pendingAccountSwitch.value = null
+        viewModelScope.launch {
+            syncManager.disconnect(clearAllForAccountSwitch = true)
+            prefsRepo.clearSyncSessionPrefs()
+            prefsRepo.resetSyncOwner(pending.newEmail)
+            prefsRepo.setGoogleAccountEmail(pending.newEmail)
+            if (prefsRepo.current().autoSyncEnabled) {
+                syncManager.schedulePeriodicSync(true)
+            }
+            _message.value = "Switched Drive account to ${pending.newEmail}"
+            syncManager.startManualSync()
+        }
+    }
+
+    fun cancelAccountSwitch() {
+        val pending = _pendingAccountSwitch.value ?: return
+        _pendingAccountSwitch.value = null
+        viewModelScope.launch {
+            authManager.signOut()
+            _message.value = "Kept existing library owner (${pending.previousOwner})"
+        }
+    }
+
     fun signOut() {
         viewModelScope.launch {
-            syncManager.disconnect()
+            syncManager.disconnect(clearAllForAccountSwitch = false)
             authManager.signOut()
-            prefsRepo.setGoogleAccountEmail(null)
+            prefsRepo.clearSyncSessionPrefs()
             _message.value = "Disconnected Google Drive"
         }
     }

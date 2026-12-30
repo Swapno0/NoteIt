@@ -26,8 +26,10 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import com.noteit.app.R
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -195,9 +197,11 @@ internal fun LibrarySidebar(
     onDeleteFolder: (FolderEntity) -> Unit,
     onSyncNow: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOpenDocuments: () -> Unit = {}
+    onOpenDocuments: () -> Unit = {},
+    onNewDatabase: () -> Unit = {}
 ) {
     var expandedFolderIds by remember { mutableStateOf(setOf<String>()) }
+    var databasesExpanded by remember { mutableStateOf(true) }
 
     LaunchedEffect(state.selectedFolderId, state.breadcrumbs) {
         if (state.breadcrumbs.isNotEmpty()) {
@@ -215,7 +219,9 @@ internal fun LibrarySidebar(
     val isFullyCollapsed = expandFraction < 0.05f
 
     val foldersByParent = remember(state.folders, showFolders) {
-        if (showFolders) state.folders.groupBy { it.parentFolderId } else emptyMap()
+        if (showFolders) {
+            com.noteit.app.model.FolderTreeSanitizer.buildSafeChildrenMap(state.folders, { it.id }, { it.parentFolderId })
+        } else emptyMap()
     }
     val databasesByFolder = remember(state.databases, showDatabases) {
         if (showDatabases) state.databases.groupBy { it.folderId } else emptyMap()
@@ -287,7 +293,7 @@ internal fun LibrarySidebar(
                 }
                 item(key = "documents") {
                     SidebarNavItem(
-                        label = "Documents",
+                        label = stringResource(R.string.nav_documents),
                         icon = Icons.Outlined.Article,
                         selected = false,
                         labelAlpha = labelAlpha,
@@ -296,9 +302,9 @@ internal fun LibrarySidebar(
                 }
                 if (CALENDAR !in hidden) item(key = CALENDAR) {
                     SidebarNavItem(
-                        label = "Calendar",
+                        label = stringResource(R.string.nav_calendar),
                         icon = Icons.Outlined.CalendarMonth,
-                        count = java.time.LocalDate.now().dayOfMonth,
+                        count = java.time.LocalDate.ofEpochDay(state.todayEpochDay).dayOfMonth,
                         selected = activeDestination == WorkspaceDestination.Calendar,
                         labelAlpha = labelAlpha,
                         onClick = onSelectCalendar
@@ -337,7 +343,13 @@ internal fun LibrarySidebar(
                                     onManage()
                                 })
                                 val rows = remember(state.folders) {
-                                    folderRows(state.folders.groupBy { it.parentFolderId })
+                                    folderRows(
+                                        com.noteit.app.model.FolderTreeSanitizer.buildSafeChildrenMap(
+                                            state.folders,
+                                            { it.id },
+                                            { it.parentFolderId }
+                                        )
+                                    )
                                 }
                                 rows.forEach { (folder, depth) ->
                                     DropdownMenuItem(
@@ -369,7 +381,9 @@ internal fun LibrarySidebar(
                             }
                         }
 
+                        val visitedFolders = mutableSetOf<String>()
                         fun LazyListScope.branch(folder: FolderEntity, depth: Int) {
+                            if (!visitedFolders.add(folder.id)) return
                             item(key = "folder-${folder.id}") {
                                 Box(Modifier.animateItem().fillMaxWidth().clipToBounds()) {
                                     Box(
@@ -479,7 +493,11 @@ internal fun LibrarySidebar(
                                 count = state.databases.size.takeIf { it > 0 },
                                 selected = activeDestination is WorkspaceDestination.Database && isFullyCollapsed,
                                 labelAlpha = labelAlpha,
-                                onClick = { if (isFullyCollapsed) menuOpen = true }
+                                onClick = {
+                                    if (isFullyCollapsed) menuOpen = true
+                                    else if (state.databases.isEmpty()) onNewDatabase()
+                                    else databasesExpanded = !databasesExpanded
+                                }
                             )
                             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                 if (state.databases.isEmpty()) SidebarHint("No databases yet")
@@ -492,7 +510,7 @@ internal fun LibrarySidebar(
                             }
                         }
                     }
-                    if (showTreeItems) {
+                    if (showTreeItems && databasesExpanded) {
                         if (state.databases.isEmpty()) item(key = "dbs-empty") {
                             Box(Modifier.animateItem().fillMaxWidth().clipToBounds()) {
                                 Box(
@@ -535,8 +553,8 @@ internal fun LibrarySidebar(
                                             modifier = Modifier.weight(1f)
                                         )
                                         Box {
-                                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.size(24.dp)) {
-                                                Icon(Icons.Default.MoreVert, contentDescription = null, modifier = Modifier.size(15.dp))
+                                            IconButton(onClick = { menuOpen = true }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                                                Icon(Icons.Default.MoreVert, contentDescription = "Database options", modifier = Modifier.size(16.dp))
                                             }
                                             DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                                                 DropdownMenuItem(
@@ -622,15 +640,6 @@ internal fun LibrarySidebar(
                 }
             }
         }
-    }
-}
-
-@Composable
-private fun SidebarHeading(title: String) {
-    HorizontalDivider(Modifier.padding(top = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
-    Row(Modifier.fillMaxWidth().padding(start = 10.dp, top = 12.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-        Text(title, Modifier.weight(1f), style = MaterialTheme.typography.labelLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
@@ -755,7 +764,7 @@ private fun SidebarFolderTreeNode(
     ) {
         IconButton(
             onClick = { onToggleExpand(folder.id) },
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
         ) {
             Icon(
                 imageVector = if (isExpanded) Icons.Default.ExpandMore else Icons.Default.ChevronRight,

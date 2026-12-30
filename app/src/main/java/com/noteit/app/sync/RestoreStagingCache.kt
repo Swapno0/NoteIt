@@ -1,5 +1,6 @@
 package com.noteit.app.sync
 
+import com.noteit.app.model.PageContentStorage
 import java.io.File
 
 /**
@@ -12,8 +13,10 @@ internal class RestoreStagingCache(filesDir: File) {
     companion object {
         const val DEFAULT_MAX_AGE_MS: Long = 7L * 24L * 60L * 60L * 1000L
 
-        private fun safeSegment(raw: String): String =
-            raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        private fun safeSegment(raw: String): String {
+            val cleaned = raw.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            return if (cleaned.isBlank() || cleaned == "." || cleaned == "..") "_" else cleaned
+        }
 
         private fun baseAssetName(fileName: String): String = when {
             fileName.endsWith(".part.meta") -> fileName.removeSuffix(".part.meta")
@@ -43,13 +46,13 @@ internal class RestoreStagingCache(filesDir: File) {
     fun notebookDir(notebookId: String): File = File(rootDir, safeSegment(notebookId))
 
     fun pageFile(notebookId: String, pageBlobName: String): File {
-        require(pageBlobName.isNotBlank() && File(pageBlobName).name == pageBlobName)
+        require(PageContentStorage.isSafeFileName(pageBlobName)) { "Unsafe page blob name" }
         val pagesDir = File(notebookDir(notebookId), "pages").apply { mkdirs() }
         return File(pagesDir, pageBlobName)
     }
 
     fun imageFile(notebookId: String, imageName: String): File {
-        require(imageName.isNotBlank() && File(imageName).name == imageName)
+        require(PageContentStorage.isSafeFileName(imageName)) { "Unsafe image name" }
         val imagesDir = File(notebookDir(notebookId), "images").apply { mkdirs() }
         return File(imagesDir, imageName)
     }
@@ -87,6 +90,12 @@ internal class RestoreStagingCache(filesDir: File) {
         val dir = notebookDir(notebookId)
         if (dir.exists()) {
             runCatching { dir.deleteRecursively() }
+        }
+    }
+
+    fun clearAll() {
+        if (rootDir.exists()) {
+            runCatching { rootDir.deleteRecursively() }
         }
     }
 

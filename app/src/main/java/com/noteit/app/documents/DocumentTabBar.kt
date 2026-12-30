@@ -46,6 +46,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -79,6 +80,8 @@ fun DocumentTabBar(
     val docTheme = LocalDocumentTheme.current
     val listState = rememberLazyListState()
     val haptic = LocalHapticFeedback.current
+    val latestTabs by rememberUpdatedState(tabs)
+    val latestOnReorderTab by rememberUpdatedState(onReorderTab)
     val density = LocalDensity.current
     val edgeScrollThresholdPx = with(density) { 40.dp.toPx() }
     val edgeScrollStepPx = with(density) { 10.dp.toPx() }
@@ -211,9 +214,9 @@ fun DocumentTabBar(
                                 dragCurrentIndex = -1
                                 dragOffsetX = 0f
                                 if (from >= 0 && to >= 0 && from != to) {
-                                    onReorderTab(from, to)
+                                    latestOnReorderTab(from, to)
                                 } else {
-                                    localTabs = tabs
+                                    localTabs = latestTabs
                                 }
                             },
                             onDragCancel = {
@@ -221,7 +224,7 @@ fun DocumentTabBar(
                                 dragStartIndex = -1
                                 dragCurrentIndex = -1
                                 dragOffsetX = 0f
-                                localTabs = tabs
+                                localTabs = latestTabs
                             }
                         )
                     },

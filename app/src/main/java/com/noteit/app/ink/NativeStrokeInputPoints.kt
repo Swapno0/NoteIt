@@ -6,6 +6,7 @@ import androidx.ink.strokes.StrokeInputBatch
 import com.noteit.app.model.CompactStrokePointList
 import com.noteit.app.model.PackedStrokePoints
 import com.noteit.app.model.StrokePoint
+import java.lang.ref.WeakReference
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -22,9 +23,12 @@ class NativeStrokeInputPoints(
     override val boundsTop: Float,
     override val boundsRight: Float,
     override val boundsBottom: Float,
-    internal val ownedStroke: Stroke? = null,
+    ownedStroke: Stroke? = null,
     internal val brushSignature: Int = 0
 ) : AbstractList<StrokePoint>(), CompactStrokePointList {
+    // Weak reference lets the native LRU cache and GC reclaim C++ PartitionedMesh memory.
+    private val ownedStrokeRef: WeakReference<Stroke>? = ownedStroke?.let { WeakReference(it) }
+    internal val ownedStroke: Stroke? get() = ownedStrokeRef?.get()
 
     override val size: Int get() = inputs.size
 

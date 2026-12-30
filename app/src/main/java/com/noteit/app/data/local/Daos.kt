@@ -40,6 +40,9 @@ interface FolderDao {
 
     @Query("DELETE FROM folders WHERE id = :id")
     suspend fun hardDelete(id: String)
+
+    @Query("UPDATE folders SET driveFolderId = NULL, lastSyncedAt = 0, syncStatus = 'LOCAL_ONLY'")
+    suspend fun clearSyncBindings()
 }
 
 @Dao
@@ -142,9 +145,6 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun markDirty(id: String, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET thumbnailPath = :path WHERE id = :id")
-    suspend fun updateThumbnail(id: String, path: String?)
-
     @Query("UPDATE notebooks SET isDeleted = 1, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
     suspend fun markPendingDelete(id: String, status: String, now: Long)
 
@@ -153,6 +153,15 @@ interface NotebookDao {
 
     @Query("DELETE FROM notebooks WHERE isDeleted = 1 AND syncStatus != 'PENDING_DELETE'")
     suspend fun emptyTrash()
+
+    @Query("UPDATE notebooks SET driveFileId = NULL, remoteRevision = NULL, drivePdfFileId = NULL, driveSourcePdfFileId = NULL, lastSyncedAt = 0, syncStatus = 'LOCAL_ONLY'")
+    suspend fun clearSyncBindings()
+
+    @Query("DELETE FROM notebook_bases")
+    suspend fun clearAllBases()
+
+    @Query("DELETE FROM notebook_events")
+    suspend fun clearAllEvents()
 }
 
 data class PageDimensions(
@@ -320,6 +329,9 @@ interface UserDatabaseDao {
 
     @Query("DELETE FROM user_databases WHERE id = :id")
     suspend fun hardDelete(id: String)
+
+    @Query("UPDATE user_databases SET driveFileId = NULL, lastSyncedAt = 0, syncStatus = 'LOCAL_ONLY'")
+    suspend fun clearSyncBindings()
 }
 
 @Dao
@@ -394,4 +406,25 @@ interface CalendarEventDao {
 
     @Query("DELETE FROM calendar_events WHERE id = :id")
     suspend fun hardDelete(id: String)
+}
+
+@Dao
+interface SyncMetadataDao {
+    @Query("SELECT value FROM sync_metadata WHERE key = :key LIMIT 1")
+    suspend fun getValue(key: String): String?
+
+    @Query("SELECT * FROM sync_metadata")
+    suspend fun getAll(): List<SyncMetadataEntity>
+
+    @Upsert
+    suspend fun upsert(entry: SyncMetadataEntity)
+
+    @Upsert
+    suspend fun upsertAll(entries: List<SyncMetadataEntity>)
+
+    @Query("DELETE FROM sync_metadata WHERE key = :key")
+    suspend fun deleteKey(key: String)
+
+    @Query("DELETE FROM sync_metadata")
+    suspend fun clearAll()
 }

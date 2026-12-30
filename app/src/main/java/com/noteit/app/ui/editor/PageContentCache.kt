@@ -84,7 +84,8 @@ object PageContentCacheBudgets {
  */
 class WeightedPageContentCache(
     private val maxBytes: Int,
-    private val onEvicted: (pageId: String, content: PageContent) -> Unit = { _, _ -> }
+    private val onEvicted: (pageId: String, content: PageContent) -> Unit = { _, _ -> },
+    private val isProtectedOnPut: ((String) -> Boolean)? = null
 ) {
     private data class Entry(
         val content: PageContent,
@@ -108,7 +109,7 @@ class WeightedPageContentCache(
                 totalBytes -= prev.bytes
             }
             totalBytes += weight
-            evictToLimitLocked(maxBytes.toLong(), evicted, isProtected = null)
+            evictToLimitLocked(maxBytes.toLong(), evicted, isProtected = isProtectedOnPut)
             prev?.content
         }
         for ((evictedId, evictedContent) in evicted) {

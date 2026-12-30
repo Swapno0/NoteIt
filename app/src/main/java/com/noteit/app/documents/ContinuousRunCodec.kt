@@ -78,10 +78,11 @@ object ContinuousRunCodec {
         if (visibleBlocks.isEmpty()) return emptyList()
         val segments = ArrayList<EditorSegment>()
         val currentRun = ArrayList<TextBlock>()
+        var currentAnchorKey = "start"
         fun flushRun() {
             if (currentRun.isNotEmpty()) {
                 val copy = currentRun.toList()
-                segments.add(EditorSegment.TextRun(runKey = copy.first().id, blocks = copy))
+                segments.add(EditorSegment.TextRun(runKey = currentAnchorKey, blocks = copy))
                 currentRun.clear()
             }
         }
@@ -91,6 +92,7 @@ object ContinuousRunCodec {
             } else {
                 flushRun()
                 segments.add(EditorSegment.CardBlock(block))
+                currentAnchorKey = "after-${block.id}"
             }
         }
         flushRun()
@@ -118,12 +120,17 @@ object ContinuousRunCodec {
         newCursor: Int,
         activeStyle: InlineStyle,
         isFirstBlockInDoc: Boolean,
-        hasExistingProperties: Boolean
+        hasExistingProperties: Boolean,
+        precomputedJoined: JoinedRun? = null
     ): RunEditResult {
         if (oldBlocks.isEmpty()) return RunEditResult(oldBlocks)
         if (oldText == newText) return RunEditResult(oldBlocks)
 
-        val joined = join(oldBlocks)
+        val joined = if (precomputedJoined != null && precomputedJoined.text == oldText && precomputedJoined.ranges.size == oldBlocks.size) {
+            precomputedJoined
+        } else {
+            join(oldBlocks)
+        }
         val oldLen = oldText.length
         val newLen = newText.length
         var prefix = 0
@@ -170,7 +177,8 @@ object ContinuousRunCodec {
             val localStart = (removedStart - r.first).coerceIn(0, block.text.length)
             val localEnd = (removedEnd - r.first).coerceIn(localStart, block.text.length)
             val updatedLocalText = block.text.substring(0, localStart) + insertedText + block.text.substring(localEnd)
-            val updatedSpans = RichText.applyEdit(block.text, block.spans, updatedLocalText, activeStyle)
+            val localCursor = (newCursor - r.first).coerceIn(0, updatedLocalText.length)
+            val updatedSpans = RichText.applyEdit(block.text, block.spans, updatedLocalText, activeStyle, newCursor = localCursor)
 
             // 1. Check `---` on first block of document -> open Properties card.
             if (isFirstBlockInDoc && firstIdx == 0 && !hasExistingProperties && updatedLocalText == "---") {
@@ -183,8 +191,8 @@ object ContinuousRunCodec {
                 )
             }
 
-            // 2. Check leading Markdown block prefix shortcut (only when typing one character).
-            if (insertedText.length == 1 && removedText.isEmpty() && localEnd == block.text.length) {
+            // 2. Check leading Markdown block prefix shortcut (only when typing one character, skip in CODE).
+            if (block.kind != TextBlockKind.CODE && insertedText.length == 1 && removedText.isEmpty() && localEnd == block.text.length) {
                 val mdKind = TextEditing.markdown(updatedLocalText)
                 if (mdKind != null) {
                     if (TextEditing.isContinuousTextKind(mdKind)) {
@@ -206,9 +214,8 @@ object ContinuousRunCodec {
                 }
             }
 
-            // 3. Check live inline Markdown conversion when cursor is at closing token.
-            val localCursor = (newCursor - r.first).coerceIn(0, updatedLocalText.length)
-            if (insertedText.isNotEmpty() && insertedText.length <= 2 && removedText.isEmpty()) {
+            // 3. Check live inline Markdown conversion when cursor is at closing token (skip in CODE).
+            if (block.kind != TextBlockKind.CODE && insertedText.isNotEmpty() && insertedText.length <= 2 && removedText.isEmpty()) {
                 val converted = RichText.convertInlineMarkdown(updatedLocalText, updatedSpans, localCursor)
                 if (converted != null) {
                     val updatedBlock = block.copy(text = converted.text, spans = converted.spans)
@@ -255,7 +262,7 @@ object ContinuousRunCodec {
                 }
             }
 
-            // Enter on empty list/quote/toggle/callout line exits back to plain paragraph.
+            // Enter on empty list/quote/toggle/callout/code line exits back to plain paragraph.
             if (before.isBlank() && after.isEmpty() &&
                 block.kind in listOf(
                     TextBlockKind.BULLET,
@@ -263,7 +270,8 @@ object ContinuousRunCodec {
                     TextBlockKind.TODO,
                     TextBlockKind.TOGGLE,
                     TextBlockKind.QUOTE,
-                    TextBlockKind.CALLOUT
+                    TextBlockKind.CALLOUT,
+                    TextBlockKind.CODE
                 )
             ) {
                 val plain = block.copy(
@@ -272,7 +280,8 @@ object ContinuousRunCodec {
                     spans = emptyList(),
                     depth = 0,
                     checked = false,
-                    collapsed = false
+                    collapsed = false,
+                    language = ""
                 )
                 val nextBlocks = oldBlocks.toMutableList().apply { set(firstIdx, plain) }
                 return RunEditResult(nextBlocks, newSelection = r.first..r.first)
@@ -280,7 +289,7 @@ object ContinuousRunCodec {
 
             val (beforeSpans, afterSpans) = RichText.split(block.spans, splitAt, after.length)
             val nextKind = when (block.kind) {
-                TextBlockKind.BULLET, TextBlockKind.NUMBER, TextBlockKind.TODO -> block.kind
+                TextBlockKind.BULLET, TextBlockKind.NUMBER, TextBlockKind.TODO, TextBlockKind.CODE -> block.kind
                 else -> TextBlockKind.TEXT
             }
             val nextDepth = (block.depth + if (block.kind == TextBlockKind.TOGGLE) 1 else 0).coerceAtMost(6)
@@ -296,7 +305,8 @@ object ContinuousRunCodec {
                 depth = nextDepth,
                 textColor = block.textColor,
                 alignment = block.alignment,
-                spans = afterSpans
+                spans = afterSpans,
+                language = if (nextKind == TextBlockKind.CODE) block.language else ""
             )
             val nextBlocks = oldBlocks.toMutableList().apply {
                 set(firstIdx, updatedCurrent)
@@ -373,7 +383,11 @@ object ContinuousRunCodec {
                     spans = RichText.normalize(headSpans + firstMidSpans, firstMergedText.length)
                 )
             )
-            // Middle lines become new plain paragraphs inheriting depth.
+            // Middle lines inherit CODE/CALLOUT when pasting inside one, otherwise plain paragraphs.
+            val preserveBlockKind = firstIdx == lastIdx &&
+                (firstBlock.kind == TextBlockKind.CODE || firstBlock.kind == TextBlockKind.CALLOUT)
+            val midKind = if (preserveBlockKind) firstBlock.kind else TextBlockKind.TEXT
+            val midLang = if (preserveBlockKind) firstBlock.language else ""
             for (k in 1 until insertedLines.lastIndex) {
                 val line = insertedLines[k]
                 val spans = if (line.isNotEmpty() && !activeStyle.isEmpty) {
@@ -399,11 +413,12 @@ object ContinuousRunCodec {
                 replacement.add(
                     TextBlock(
                         id = UUID.randomUUID().toString(),
-                        kind = TextBlockKind.TEXT,
+                        kind = midKind,
                         text = line,
                         depth = firstBlock.depth,
                         alignment = firstBlock.alignment,
-                        spans = spans
+                        spans = spans,
+                        language = midLang
                     )
                 )
             }
@@ -437,11 +452,12 @@ object ContinuousRunCodec {
                 } else {
                     TextBlock(
                         id = UUID.randomUUID().toString(),
-                        kind = TextBlockKind.TEXT,
+                        kind = midKind,
                         text = lastMergedText,
                         depth = firstBlock.depth,
                         alignment = firstBlock.alignment,
-                        spans = normalizedLast
+                        spans = normalizedLast,
+                        language = midLang
                     )
                 }
             )
@@ -454,9 +470,14 @@ object ContinuousRunCodec {
         return RunEditResult(blocks = nextBlocks)
     }
 
-    fun styleForGlobalRange(blocks: List<TextBlock>, selStart: Int, selEnd: Int): InlineStyle {
+    fun styleForGlobalRange(
+        blocks: List<TextBlock>,
+        selStart: Int,
+        selEnd: Int,
+        precomputedJoined: JoinedRun? = null
+    ): InlineStyle {
         if (blocks.isEmpty()) return InlineStyle()
-        val joined = join(blocks)
+        val joined = precomputedJoined?.takeIf { it.ranges.size == blocks.size } ?: join(blocks)
         val s = minOf(selStart, selEnd).coerceIn(0, joined.text.length)
         val e = maxOf(selStart, selEnd).coerceIn(s, joined.text.length)
         if (s == e) {
@@ -496,9 +517,13 @@ object ContinuousRunCodec {
         )
     }
 
-    fun linkAtOffset(blocks: List<TextBlock>, offset: Int): Pair<IntRange, String>? {
+    fun linkAtOffset(
+        blocks: List<TextBlock>,
+        offset: Int,
+        precomputedJoined: JoinedRun? = null
+    ): Pair<IntRange, String>? {
         if (blocks.isEmpty()) return null
-        val joined = join(blocks)
+        val joined = precomputedJoined?.takeIf { it.ranges.size == blocks.size } ?: join(blocks)
         val idx = joined.blockIndexForOffset(offset)
         val block = blocks[idx]
         val r = joined.ranges[idx]
@@ -510,9 +535,13 @@ object ContinuousRunCodec {
         return (r.first + match.start)..(r.first + match.end) to url
     }
 
-    fun wikilinkAtOffset(blocks: List<TextBlock>, offset: Int): Pair<IntRange, String>? {
+    fun wikilinkAtOffset(
+        blocks: List<TextBlock>,
+        offset: Int,
+        precomputedJoined: JoinedRun? = null
+    ): Pair<IntRange, String>? {
         if (blocks.isEmpty()) return null
-        val joined = join(blocks)
+        val joined = precomputedJoined?.takeIf { it.ranges.size == blocks.size } ?: join(blocks)
         val idx = joined.blockIndexForOffset(offset)
         val block = blocks[idx]
         val r = joined.ranges[idx]
@@ -524,9 +553,13 @@ object ContinuousRunCodec {
         return (r.first + match.start)..(r.first + match.end) to docId
     }
 
-    fun detectWikilinkQuery(blocks: List<TextBlock>, cursor: Int): WikilinkTrigger? {
+    fun detectWikilinkQuery(
+        blocks: List<TextBlock>,
+        cursor: Int,
+        precomputedJoined: JoinedRun? = null
+    ): WikilinkTrigger? {
         if (blocks.isEmpty()) return null
-        val joined = join(blocks)
+        val joined = precomputedJoined?.takeIf { it.ranges.size == blocks.size } ?: join(blocks)
         val safeCursor = cursor.coerceIn(0, joined.text.length)
         val idx = joined.blockIndexForOffset(safeCursor)
         val block = blocks[idx]
@@ -678,7 +711,7 @@ object ContinuousRunCodec {
 
         val oldIds = oldRunBlocks.mapTo(HashSet()) { it.id }
         // Collect hidden blocks sitting between oldRunBlocks[i] and oldRunBlocks[i+1] in allBlocks.
-        val hiddenAfter = HashMap<String, MutableList<TextBlock>>()
+        val hiddenAfter = LinkedHashMap<String, MutableList<TextBlock>>()
         var currentOwnerId: String? = null
         for (idx in startIdx..endIdx) {
             val b = allBlocks[idx]
@@ -688,35 +721,43 @@ object ContinuousRunCodec {
                 hiddenAfter.getOrPut(currentOwnerId) { mutableListOf() }.add(b)
             }
         }
-        // Also collect trailing hidden descendants owned by the very last block in the run
-        // (e.g., when a collapsed heading or toggle is the last visible block in the segment).
+        // Only collapsed TOGGLE blocks hide trailing descendants (headings do not collapse children).
         val lastOld = oldRunBlocks.last()
         var trailingEnd = endIdx + 1
-        val lastHeadingLevel = TextEditing.headingLevel(lastOld.kind)
-        if (lastOld.collapsed && (lastHeadingLevel != null || lastOld.kind == TextBlockKind.TOGGLE)) {
+        if (lastOld.kind == TextBlockKind.TOGGLE && lastOld.collapsed) {
             while (trailingEnd < allBlocks.size) {
                 val candidate = allBlocks[trailingEnd]
-                val stopForHeading = lastHeadingLevel != null &&
-                    TextEditing.headingLevel(candidate.kind)?.let { it <= lastHeadingLevel } == true
-                val stopForToggle = lastHeadingLevel == null && candidate.depth <= lastOld.depth
-                if (stopForHeading || stopForToggle) break
+                if (candidate.depth <= lastOld.depth) break
                 hiddenAfter.getOrPut(lastOld.id) { mutableListOf() }.add(candidate)
                 trailingEnd++
             }
         }
 
         val newIds = newRunBlocks.mapTo(HashSet()) { it.id }
+        // Group hidden children of any removed owner onto the nearest preceding surviving owner (or leading list).
+        val leadingRescued = ArrayList<TextBlock>()
+        val rescuedAfter = HashMap<String, MutableList<TextBlock>>()
+        var lastSurvivingId: String? = null
+        for (oldBlock in oldRunBlocks) {
+            val children = hiddenAfter[oldBlock.id]
+            if (oldBlock.id in newIds) {
+                lastSurvivingId = oldBlock.id
+            } else if (!children.isNullOrEmpty()) {
+                val anchor = lastSurvivingId
+                if (anchor != null) {
+                    rescuedAfter.getOrPut(anchor) { mutableListOf() }.addAll(children)
+                } else {
+                    leadingRescued.addAll(children)
+                }
+            }
+        }
+
         val spliced = ArrayList<TextBlock>(newRunBlocks.size + hiddenAfter.values.sumOf { it.size })
+        spliced.addAll(leadingRescued)
         for (b in newRunBlocks) {
             spliced.add(b)
             hiddenAfter[b.id]?.let { spliced.addAll(it) }
-        }
-        // If an owner block was removed (e.g. merged by backspace), preserve its hidden children
-        // rather than silently discarding user notes.
-        for ((ownerId, children) in hiddenAfter) {
-            if (ownerId !in newIds) {
-                spliced.addAll(children)
-            }
+            rescuedAfter[b.id]?.let { spliced.addAll(it) }
         }
 
         val result = ArrayList<TextBlock>(allBlocks.size + spliced.size)

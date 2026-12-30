@@ -200,3 +200,9 @@ data class NotebookEvent(val notebookId: String, val operation: String, val tag:
 
 @Entity(tableName = "notebook_bases")
 data class NotebookBase(@PrimaryKey val notebookId: String, val fingerprints: String)
+
+@Entity(tableName = "sync_metadata")
+data class SyncMetadataEntity(
+    @PrimaryKey val key: String,
+    val value: String
+)

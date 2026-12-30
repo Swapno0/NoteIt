@@ -199,6 +199,18 @@ class DocumentIndexBuilder {
         return snapshot()
     }
 
+    /** Updates the index only when title, deleted flag, links, or tags actually changed; otherwise returns null. */
+    fun putIfChanged(doc: TextDocument): DocumentIndexSnapshot? {
+        if (doc.deleted) {
+            return if (docs.remove(doc.id) != null) snapshot() else null
+        }
+        val next = DocumentIndexLogic.extractDocData(doc)
+        val prev = docs[doc.id]
+        if (prev == next) return null
+        docs[doc.id] = next
+        return snapshot()
+    }
+
     fun remove(docId: String): DocumentIndexSnapshot {
         docs.remove(docId)
         return snapshot()

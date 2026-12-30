@@ -1,18 +1,7 @@
 package com.noteit.app.sync
 
 import com.noteit.app.data.local.NotebookEntity
-import com.noteit.app.model.NotebookExportBundle
-import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.SyncStatus
-
-data class LocalPageSnapshot(
-    val pageIndex: Int,
-    val template: String,
-    val paperColorHex: String,
-    val contentJson: String,
-    val bookmarkLabel: String? = null,
-    val bookmarkColorHex: String? = null
-)
 
 data class LocalFolderSnapshot(
     val id: String,
@@ -54,36 +43,8 @@ data class RemoteDriveItem(
     val md5Checksum: String? = null
 )
 
-sealed interface SyncAction {
-    data class CreateRemoteFolder(
-        val localFolderId: String,
-        val name: String,
-        val parentLocalFolderId: String?,
-        val colorHex: String = "#4F46E5",
-        val iconName: String = "folder"
-    ) : SyncAction
-
-    data class UpdateRemoteFolder(
-        val localFolderId: String,
-        val remoteId: String,
-        val name: String,
-        val colorHex: String,
-        val iconName: String,
-        val targetParentLocalFolderId: String?,
-        val currentRemoteParentId: String?
-    ) : SyncAction
-
-    data class PullRemoteFolder(val remote: RemoteDriveItem) : SyncAction
-    data class TrashRemoteFolder(val remoteId: String, val localFolderId: String) : SyncAction
-}
-
-data class SyncPlan(
-    val actions: List<SyncAction>
-)
-
 /**
- * Pure diff planner reconciling local Room state with remote Google Drive `NoteIt/` folder contents.
- * Uses topological parent-first ordering for folders and non-destructive conflict copies for notes.
+ * Pure diff helpers reconciling local Room state with remote Google Drive storage.
  */
 object DriveSyncPlanner {
     internal fun contentAction(
@@ -196,54 +157,6 @@ object DriveSyncPlanner {
         }
     }
 
-    const val MAX_VISIBLE_PDF_EXPORT_PAGES = 100
-
-    fun shouldSkipVisiblePdfExport(pageCount: Int): Boolean = pageCount > MAX_VISIBLE_PDF_EXPORT_PAGES
-
-    /**
-     * Determines whether a notebook's visible readable PDF backup in `My Drive / NoteIt/` needs uploading.
-     */
-    fun shouldUploadVisiblePdf(
-        notebookUpdatedAt: Long,
-        notebookLastSyncedAt: Long,
-        expectedPdfName: String,
-        existingPdf: RemoteDriveItem?,
-        uploadedInThisSync: Boolean,
-        pendingPdfRetry: Boolean,
-        manual: Boolean
-    ): Boolean {
-        if (existingPdf == null) return true
-        if (uploadedInThisSync || pendingPdfRetry) return true
-        if (existingPdf.name != expectedPdfName) return true
-        if (notebookUpdatedAt > existingPdf.modifiedTimeMs) return true
-        if (manual && notebookLastSyncedAt > existingPdf.modifiedTimeMs + 2000L) return true
-        return false
-    }
-
-    /**
-     * Returns true when local title and page contents are semantically identical to the downloaded remote bundle,
-     * avoiding spurious `(Conflict)` copies caused by timestamp skew or re-serialisation.
-     */
-    fun hasIdenticalNotebookContent(
-        localTitle: String,
-        localPages: List<LocalPageSnapshot>,
-        remoteBundle: NotebookExportBundle
-    ): Boolean {
-        if (localTitle != remoteBundle.title) return false
-        val sortedLocal = localPages.sortedBy { it.pageIndex }
-        val sortedRemote = remoteBundle.pages.sortedBy { it.pageIndex }
-        if (sortedLocal.size != sortedRemote.size) return false
-        return sortedLocal.indices.all { i ->
-            val l = sortedLocal[i]
-            val r = sortedRemote[i]
-            l.pageIndex == r.pageIndex &&
-                l.template == r.template &&
-                l.bookmarkLabel == r.bookmarkLabel && l.bookmarkColorHex == r.bookmarkColorHex &&
-                l.paperColorHex == r.paperColorHex &&
-                PageContentSerializer.decodeOrNull(l.contentJson) == r.content
-        }
-    }
-
     /**
      * Detects a brand-new reinstall state where local DB holds only the untouched default welcome sample
      * while the connected Google account already has saved folders/notebooks in Drive.
@@ -272,91 +185,5 @@ object DriveSyncPlanner {
                     item.name.endsWith(NOTEBOOK_SUFFIX))
         }
         return hasRemoteLibrary
-    }
-
-    /**
-     * Orders folders topologically parent-first so parent folders always exist on Drive before children.
-     */
-    fun sortFoldersParentFirst(folders: List<LocalFolderSnapshot>): List<LocalFolderSnapshot> {
-        val byId = folders.associateBy { it.id }
-        val depthCache = mutableMapOf<String, Int>()
-
-        fun depth(folder: LocalFolderSnapshot, visiting: MutableSet<String>): Int {
-            depthCache[folder.id]?.let { return it }
-            val parentId = folder.parentFolderId ?: return 0.also { depthCache[folder.id] = 0 }
-            val parent = byId[parentId] ?: return 0.also { depthCache[folder.id] = 0 }
-            if (!visiting.add(folder.id)) return 0
-            val d = depth(parent, visiting) + 1
-            visiting.remove(folder.id)
-            depthCache[folder.id] = d
-            return d
-        }
-
-        return folders.sortedWith(compareBy({ depth(it, mutableSetOf()) }, { it.name.lowercase() }))
-    }
-
-    fun planFolders(
-        localFolders: List<LocalFolderSnapshot>,
-        remoteItems: List<RemoteDriveItem>
-    ): SyncPlan {
-        val actions = mutableListOf<SyncAction>()
-
-        val remoteFolders = remoteItems.filter { it.mimeType == MIME_FOLDER && !it.trashed }
-        val remoteFolderById = remoteFolders.associateBy { it.id }
-        val remoteFolderByLocalId = remoteFolders.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
-
-        // 1. Folders (sorted parent-first for clean nested tree creation)
-        val matchedRemoteFolderIds = mutableSetOf<String>()
-        val orderedLocalFolders = sortFoldersParentFirst(localFolders)
-
-        for (folder in orderedLocalFolders) {
-            val remote = folder.driveFolderId?.let { remoteFolderById[it] }
-                ?: remoteFolderByLocalId[folder.id]
-
-            if (remote != null) matchedRemoteFolderIds.add(remote.id)
-
-            val localDirty = folder.syncStatus == SyncStatus.DIRTY ||
-                folder.updatedAt > folder.lastSyncedAt
-
-            when {
-                folder.isDeleted -> {
-                    if (remote != null && !remote.trashed) {
-                        actions.add(SyncAction.TrashRemoteFolder(remote.id, folder.id))
-                    }
-                }
-                remote == null -> {
-                    actions.add(
-                        SyncAction.CreateRemoteFolder(
-                            localFolderId = folder.id,
-                            name = folder.name,
-                            parentLocalFolderId = folder.parentFolderId,
-                            colorHex = folder.colorHex,
-                            iconName = folder.iconName
-                        )
-                    )
-                }
-                localDirty && (remote.name != folder.name || (remote.colorHex != null && remote.colorHex != folder.colorHex)) -> {
-                    actions.add(
-                        SyncAction.UpdateRemoteFolder(
-                            localFolderId = folder.id,
-                            remoteId = remote.id,
-                            name = folder.name,
-                            colorHex = folder.colorHex,
-                            iconName = folder.iconName,
-                            targetParentLocalFolderId = folder.parentFolderId,
-                            currentRemoteParentId = remote.parentId
-                        )
-                    )
-                }
-            }
-        }
-
-        for (remoteFolder in remoteFolders) {
-            if (remoteFolder.id !in matchedRemoteFolderIds) {
-                actions.add(SyncAction.PullRemoteFolder(remoteFolder))
-            }
-        }
-
-        return SyncPlan(actions)
     }
 }

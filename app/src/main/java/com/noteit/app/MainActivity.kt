@@ -45,9 +45,12 @@ class MainActivity : ComponentActivity() {
         val container = (application as NoteItApplication).container
 
         setContent {
-            val prefs by container.preferencesRepository.preferencesFlow
-                .collectAsState(initial = UserPreferences())
-            ThemeTypefaces.setThemeMode(prefs.themeMode)
+            val prefsOrNull by container.preferencesRepository.preferencesFlow
+                .collectAsState(initial = null)
+            val prefs = prefsOrNull ?: UserPreferences(themeMode = ThemeTypefaces.currentThemeMode)
+            LaunchedEffect(prefsOrNull?.themeMode) {
+                prefsOrNull?.let { ThemeTypefaces.setThemeMode(it.themeMode) }
+            }
             DisposableEffect(prefs.themeMode) {
                 val barStyle = if (prefs.themeMode == ThemeMode.LIGHT) {
                     SystemBarStyle.light(
@@ -67,7 +70,7 @@ class MainActivity : ComponentActivity() {
 
                 fun openNotebookInWorkspace(id: String) {
                     container.tabsManager.openTab(id, EditorTabKind.NOTEBOOK)
-                    navController.navigate("editor/$id")
+                    navController.navigate("editor/$id") { launchSingleTop = true }
                 }
 
                 NavHost(navController = navController, startDestination = "library") {
@@ -80,12 +83,12 @@ class MainActivity : ComponentActivity() {
                             openTabCount = tabsState.tabs.size,
                             onResumeTabs = {
                                 container.tabsManager.resumeTab()?.let { tab ->
-                                    navController.navigate("editor/${tab.notebookId}")
+                                    navController.navigate("editor/${tab.notebookId}") { launchSingleTop = true }
                                 }
                             },
                             onOpenNotebook = ::openNotebookInWorkspace,
-                            onOpenSettings = { navController.navigate("settings") },
-                            onOpenDocuments = { navController.navigate("documents") },
+                            onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
+                            onOpenDocuments = { navController.navigate("documents") { launchSingleTop = true } },
                             databaseContent = { dbId, isWide ->
                                 val dbVm: DatabaseViewModel = viewModel(
                                     key = "database-main",
@@ -111,7 +114,7 @@ class MainActivity : ComponentActivity() {
                                         if (pageIdx != null) {
                                             container.tabsManager.updatePageIndex(nbId, pageIdx)
                                         }
-                                        navController.navigate("editor/$nbId")
+                                        navController.navigate("editor/$nbId") { launchSingleTop = true }
                                     },
                                     onOpenDatabase = onOpenDatabase
                                 )

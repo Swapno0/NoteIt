@@ -108,24 +108,23 @@ class PlannerRepository(
             updatedAt = now,
             lastSyncedAt = 0L
         )
-        databaseDao.upsert(entity)
-        syncMeta?.setDatabaseMetaUpdatedAt(entity.id, now)
+        db.withTransaction {
+            databaseDao.upsert(entity)
+            syncMeta?.bumpDatabaseMetaUpdatedAt(entity.id, now)
+        }
         notifyChanged()
         return entity
     }
 
     suspend fun moveDatabase(id: String, folderId: String?) {
         val now = System.currentTimeMillis()
-        var changed = false
-        db.withTransaction {
-            if (folderId != null && db.folderDao().getById(folderId)?.isDeleted != false) return@withTransaction
+        val changed = db.withTransaction {
+            if (folderId != null && db.folderDao().getById(folderId)?.isDeleted != false) return@withTransaction false
             databaseDao.moveToFolder(id, folderId, SyncStatus.DIRTY.name, now)
-            changed = true
+            syncMeta?.bumpDatabaseMetaUpdatedAt(id, now)
+            true
         }
-        if (changed) {
-            syncMeta?.setDatabaseMetaUpdatedAt(id, now)
-            notifyChanged()
-        }
+        if (changed) notifyChanged()
     }
 
     suspend fun updateDatabaseAppearance(
@@ -134,34 +133,40 @@ class PlannerRepository(
         icon: String,
         colorHex: String
     ) {
-        val existing = databaseDao.getById(id) ?: return
-        val now = System.currentTimeMillis()
-        databaseDao.upsert(
-            existing.copy(
-                name = name.trim().ifEmpty { existing.name },
-                icon = icon.ifBlank { existing.icon },
-                colorHex = colorHex.ifBlank { existing.colorHex },
-                syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = now
+        val changed = db.withTransaction {
+            val existing = databaseDao.getById(id) ?: return@withTransaction false
+            val now = System.currentTimeMillis()
+            databaseDao.upsert(
+                existing.copy(
+                    name = name.trim().ifEmpty { existing.name },
+                    icon = icon.ifBlank { existing.icon },
+                    colorHex = colorHex.ifBlank { existing.colorHex },
+                    syncStatus = SyncStatus.DIRTY.name,
+                    updatedAt = now
+                )
             )
-        )
-        syncMeta?.setDatabaseMetaUpdatedAt(id, now)
-        notifyChanged()
+            syncMeta?.bumpDatabaseMetaUpdatedAt(id, now)
+            true
+        }
+        if (changed) notifyChanged()
     }
 
     suspend fun setDatabaseShowInCalendar(id: String, show: Boolean) {
-        val existing = databaseDao.getById(id) ?: return
-        if (existing.showInCalendar == show) return
-        val now = System.currentTimeMillis()
-        databaseDao.upsert(
-            existing.copy(
-                showInCalendar = show,
-                syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = now
+        val changed = db.withTransaction {
+            val existing = databaseDao.getById(id) ?: return@withTransaction false
+            if (existing.showInCalendar == show) return@withTransaction false
+            val now = System.currentTimeMillis()
+            databaseDao.upsert(
+                existing.copy(
+                    showInCalendar = show,
+                    syncStatus = SyncStatus.DIRTY.name,
+                    updatedAt = now
+                )
             )
-        )
-        syncMeta?.setDatabaseMetaUpdatedAt(id, now)
-        notifyChanged()
+            syncMeta?.bumpDatabaseMetaUpdatedAt(id, now)
+            true
+        }
+        if (changed) notifyChanged()
     }
 
     suspend fun updateSchema(databaseId: String, schema: DatabaseSchema) {
@@ -173,23 +178,42 @@ class PlannerRepository(
         makeVisibleInViewId: String? = null,
         transform: (DatabaseSchema) -> DatabaseSchema
     ) {
-        var changed = false
-        var metaTs = 0L
-        db.withTransaction {
-            val existing = databaseDao.getById(databaseId) ?: return@withTransaction
+        var trashedLinked = false
+        val changed = db.withTransaction {
+            val existing = databaseDao.getById(databaseId) ?: return@withTransaction false
             val now = System.currentTimeMillis()
-            metaTs = now
-            val oldSchema = PlannerSerializer.decodeSchema(existing.schemaJson)
+            val oldSchema = PlannerSerializer.decodeSchemaStrict(existing.schemaJson)
             val oldPropIds = oldSchema.properties.mapTo(HashSet()) { it.id }
             val transformed = transform(oldSchema)
-            val orderedProps = transformed.properties.mapIndexed { idx, p -> p.copy(sortOrder = idx) }
-            val updatedSchema = DatabaseSchema(orderedProps)
+            val rawOrderedProps = transformed.properties.mapIndexed { idx, p -> p.copy(sortOrder = idx) }
+            val validPropIds = rawOrderedProps.mapTo(HashSet()) { it.id }
+            val orderedProps = rawOrderedProps.map { prop ->
+                if (prop.type == PropertyType.DUE_COUNTDOWN &&
+                    prop.targetDatePropertyId != null &&
+                    prop.targetDatePropertyId !in validPropIds
+                ) {
+                    prop.copy(targetDatePropertyId = null)
+                } else {
+                    prop
+                }
+            }
             val addedPropIds = orderedProps.map { it.id }.filter { it !in oldPropIds }
-            val oldViews = PlannerSerializer.decodeViews(existing.viewsJson)
-            val validPropIds = orderedProps.mapTo(HashSet()) { it.id }
-            val cleanedViews = oldViews.map { view ->
-                val baseVisible = view.visiblePropertyIds.filter { it in validPropIds }
+            val oldViews = PlannerSerializer.decodeViewsPayloadStrict(existing.viewsJson)
+            val removedPropIds = oldPropIds - validPropIds
+            val wasReordered = oldPropIds == validPropIds && oldSchema.properties.map { it.id } != orderedProps.map { it.id }
+            val updatedSchema = DatabaseSchema(
+                properties = orderedProps,
+                deletedPropertyIds = (oldSchema.deletedPropertyIds + removedPropIds) - validPropIds
+            )
+            val cleanedViews = oldViews.views.map { view ->
+                val filteredVisible = view.visiblePropertyIds.filter { it in validPropIds }
                     .ifEmpty { orderedProps.map { it.id } }
+                val baseVisible = if (wasReordered) {
+                    val visSet = filteredVisible.toHashSet()
+                    orderedProps.map { it.id }.filter { it in visSet }
+                } else {
+                    filteredVisible
+                }
                 val finalVisible = if (
                     makeVisibleInViewId != null &&
                     view.id == makeVisibleInViewId &&
@@ -203,10 +227,30 @@ class PlannerRepository(
                     visiblePropertyIds = finalVisible,
                     filters = view.filters.filter { it.propertyId in validPropIds },
                     sorts = view.sorts.filter { it.propertyId in validPropIds },
+                    columnCalculations = view.columnCalculations.filterKeys { it in validPropIds },
                     groupByPropertyId = view.groupByPropertyId?.takeIf { it in validPropIds },
                     subGroupByPropertyId = view.subGroupByPropertyId?.takeIf { it in validPropIds },
                     calendarDatePropertyId = view.calendarDatePropertyId?.takeIf { it in validPropIds }
                 )
+            }
+
+            // Cascade trash hidden database notebooks attached to removed NOTEBOOK properties.
+            val removedNotebookPropIds = oldSchema.properties
+                .filter { it.id in removedPropIds && it.type == PropertyType.NOTEBOOK }
+                .mapTo(HashSet()) { it.id }
+            if (removedNotebookPropIds.isNotEmpty()) {
+                val linkedNotebookIds = LinkedHashSet<String>()
+                rowDao.getActiveByDatabase(databaseId).forEach { row ->
+                    val props = PlannerSerializer.decodePropsStrict(row.propsJson)
+                    removedNotebookPropIds.forEach { propId ->
+                        props[propId]?.notebookId?.takeIf { it.isNotBlank() }?.let { linkedNotebookIds.add(it) }
+                    }
+                }
+                linkedNotebookIds.forEach { nbId ->
+                    if (noteRepository.moveToTrashInTransaction(nbId)) {
+                        trashedLinked = true
+                    }
+                }
             }
 
             // Re-index primary date fields ONLY when the primary DATE property actually changed.
@@ -214,7 +258,7 @@ class PlannerRepository(
             val newPrimaryDatePropId = orderedProps.firstOrNull { it.type == PropertyType.DATE }?.id
             val updatedRows = if (oldPrimaryDatePropId != newPrimaryDatePropId) {
                 rowDao.getActiveByDatabase(databaseId).map { row ->
-                    val props = PlannerSerializer.decodeProps(row.propsJson)
+                    val props = PlannerSerializer.decodePropsStrict(row.propsJson)
                     val dateCell = newPrimaryDatePropId?.let { props[it] }
                     row.copy(
                         primaryDateEpochDay = dateCell?.dateEpochDay,
@@ -230,7 +274,12 @@ class PlannerRepository(
             databaseDao.upsert(
                 existing.copy(
                     schemaJson = PlannerSerializer.encodeSchema(updatedSchema),
-                    viewsJson = PlannerSerializer.encodeViews(cleanedViews),
+                    viewsJson = PlannerSerializer.encodeViewsPayload(
+                        com.noteit.app.model.DatabaseViewsPayload(
+                            views = cleanedViews,
+                            deletedViewIds = oldViews.deletedViewIds
+                        )
+                    ),
                     syncStatus = SyncStatus.DIRTY.name,
                     updatedAt = now
                 )
@@ -238,12 +287,11 @@ class PlannerRepository(
             if (updatedRows.isNotEmpty()) {
                 rowDao.upsertAll(updatedRows)
             }
-            changed = true
+            syncMeta?.bumpDatabaseMetaUpdatedAt(databaseId, now)
+            true
         }
-        if (changed) {
-            syncMeta?.setDatabaseMetaUpdatedAt(databaseId, metaTs)
-            notifyChanged()
-        }
+        if (trashedLinked) noteRepository.onHistoryChanged?.invoke()
+        if (changed) notifyChanged()
     }
 
     suspend fun updateViews(databaseId: String, views: List<SavedDatabaseView>) {
@@ -254,41 +302,45 @@ class PlannerRepository(
         databaseId: String,
         transform: (DatabaseSchema, List<SavedDatabaseView>) -> List<SavedDatabaseView>
     ) {
-        var changed = false
-        var metaTs = 0L
-        db.withTransaction {
-            val existing = databaseDao.getById(databaseId) ?: return@withTransaction
-            val schema = PlannerSerializer.decodeSchema(existing.schemaJson)
-            val currentViews = PlannerSerializer.decodeViews(existing.viewsJson)
-            val nextViews = transform(schema, currentViews)
+        val changed = db.withTransaction {
+            val existing = databaseDao.getById(databaseId) ?: return@withTransaction false
+            val schema = PlannerSerializer.decodeSchemaStrict(existing.schemaJson)
+            val currentPayload = PlannerSerializer.decodeViewsPayloadStrict(existing.viewsJson)
+            val oldViewIds = currentPayload.views.mapTo(HashSet()) { it.id }
+            val nextViews = transform(schema, currentPayload.views)
+            val nextViewIds = nextViews.mapTo(HashSet()) { it.id }
+            val removedViewIds = oldViewIds - nextViewIds
+            val nextDeletedViewIds = (currentPayload.deletedViewIds + removedViewIds) - nextViewIds
             val now = System.currentTimeMillis()
-            metaTs = now
             databaseDao.upsert(
                 existing.copy(
-                    viewsJson = PlannerSerializer.encodeViews(nextViews),
+                    viewsJson = PlannerSerializer.encodeViewsPayload(
+                        com.noteit.app.model.DatabaseViewsPayload(
+                            views = nextViews,
+                            deletedViewIds = nextDeletedViewIds
+                        )
+                    ),
                     syncStatus = SyncStatus.DIRTY.name,
                     updatedAt = now
                 )
             )
-            changed = true
+            syncMeta?.bumpDatabaseMetaUpdatedAt(databaseId, now)
+            true
         }
-        if (changed) {
-            syncMeta?.setDatabaseMetaUpdatedAt(databaseId, metaTs)
-            notifyChanged()
-        }
+        if (changed) notifyChanged()
     }
 
     suspend fun deleteDatabase(databaseId: String) {
-        val linkedNotebookIds = mutableSetOf<String>()
-        var changed = false
-        db.withTransaction {
-            val existing = databaseDao.getById(databaseId) ?: return@withTransaction
-            val schema = PlannerSerializer.decodeSchema(existing.schemaJson)
+        var trashedLinked = false
+        val changed = db.withTransaction {
+            val existing = databaseDao.getById(databaseId) ?: return@withTransaction false
+            val schema = PlannerSerializer.decodeSchemaStrict(existing.schemaJson)
             val notebookPropIds = schema.properties.filter { it.type == PropertyType.NOTEBOOK }.map { it.id }
             val activeRows = rowDao.getActiveByDatabase(databaseId)
+            val linkedNotebookIds = mutableSetOf<String>()
             if (notebookPropIds.isNotEmpty()) {
                 activeRows.forEach { row ->
-                    val props = PlannerSerializer.decodeProps(row.propsJson)
+                    val props = PlannerSerializer.decodePropsStrict(row.propsJson)
                     notebookPropIds.forEach { propId ->
                         props[propId]?.notebookId?.takeIf { it.isNotBlank() }?.let { linkedNotebookIds.add(it) }
                     }
@@ -296,13 +348,17 @@ class PlannerRepository(
             }
             val now = System.currentTimeMillis()
             databaseDao.markDeleted(databaseId, SyncStatus.DIRTY.name, now)
+            syncMeta?.bumpDatabaseMetaUpdatedAt(databaseId, now)
             syncMeta?.markDatabasePurged(databaseId)
-            changed = true
+            linkedNotebookIds.forEach { nbId ->
+                if (noteRepository.moveToTrashInTransaction(nbId)) {
+                    trashedLinked = true
+                }
+            }
+            true
         }
         if (!changed) return
-        linkedNotebookIds.forEach { nbId ->
-            noteRepository.moveToTrash(nbId)
-        }
+        if (trashedLinked) noteRepository.onHistoryChanged?.invoke()
         notifyChanged()
     }
 
@@ -320,30 +376,31 @@ class PlannerRepository(
         title: String,
         initialProps: Map<String, CellValue> = emptyMap()
     ): DatabaseRowEntity? {
-        val dbEntity = databaseDao.getById(databaseId) ?: return null
-        val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
-        val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
-        val primaryDateCell = primaryDatePropId?.let { initialProps[it] }
-        val now = System.currentTimeMillis()
-        val nextSort = (rowDao.maxSortOrder(databaseId) ?: -1) + 1
-        val row = DatabaseRowEntity(
-            id = UUID.randomUUID().toString(),
-            databaseId = databaseId,
-            title = title.trim().ifEmpty { "Untitled" },
-            propsJson = PlannerSerializer.encodeProps(initialProps),
-            primaryDateEpochDay = primaryDateCell?.dateEpochDay,
-            primaryEndDateEpochDay = primaryDateCell?.endDateEpochDay,
-            primaryStartTimeMinutes = primaryDateCell?.startTimeMinutes,
-            primaryEndTimeMinutes = primaryDateCell?.endTimeMinutes,
-            sortOrder = nextSort,
-            isDeleted = false,
-            createdAt = now,
-            updatedAt = now
-        )
-        db.withTransaction {
-            rowDao.upsert(row)
+        val row = db.withTransaction {
+            val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction null
+            val schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson)
+            val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
+            val primaryDateCell = primaryDatePropId?.let { initialProps[it] }
+            val now = System.currentTimeMillis()
+            val nextSort = (rowDao.maxSortOrder(databaseId) ?: -1) + 1
+            val created = DatabaseRowEntity(
+                id = UUID.randomUUID().toString(),
+                databaseId = databaseId,
+                title = title.trim().ifEmpty { "Untitled" },
+                propsJson = PlannerSerializer.encodeProps(initialProps),
+                primaryDateEpochDay = primaryDateCell?.dateEpochDay,
+                primaryEndDateEpochDay = primaryDateCell?.endDateEpochDay,
+                primaryStartTimeMinutes = primaryDateCell?.startTimeMinutes,
+                primaryEndTimeMinutes = primaryDateCell?.endTimeMinutes,
+                sortOrder = nextSort,
+                isDeleted = false,
+                createdAt = now,
+                updatedAt = now
+            )
+            rowDao.upsert(created)
             databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
-        }
+            created
+        } ?: return null
         notifyChanged()
         return row
     }
@@ -358,7 +415,7 @@ class PlannerRepository(
         db.withTransaction {
             val existing = rowDao.getById(rowId) ?: return@withTransaction
             val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction
-            val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+            val schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson)
             val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
             val primaryDateCell = primaryDatePropId?.let { props[it] }
             val now = System.currentTimeMillis()
@@ -388,13 +445,13 @@ class PlannerRepository(
         db.withTransaction {
             val existing = rowDao.getById(rowId) ?: return@withTransaction
             val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction
-            val currentProps = PlannerSerializer.decodeProps(existing.propsJson).toMutableMap()
+            val currentProps = PlannerSerializer.decodePropsStrict(existing.propsJson).toMutableMap()
             if (value == null) {
                 currentProps.remove(property.id)
             } else {
                 currentProps[property.id] = value
             }
-            val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+            val schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson)
             val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
             val primaryDateCell = primaryDatePropId?.let { currentProps[it] }
             val now = System.currentTimeMillis()
@@ -414,14 +471,14 @@ class PlannerRepository(
     }
 
     suspend fun deleteRow(databaseId: String, rowId: String) {
-        val linkedNotebookIds = mutableSetOf<String>()
-        var changed = false
-        db.withTransaction {
-            val existing = rowDao.getById(rowId) ?: return@withTransaction
+        var trashedLinked = false
+        val changed = db.withTransaction {
+            val existing = rowDao.getById(rowId) ?: return@withTransaction false
             val dbEntity = databaseDao.getById(databaseId)
+            val linkedNotebookIds = mutableSetOf<String>()
             if (dbEntity != null) {
-                val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
-                val props = PlannerSerializer.decodeProps(existing.propsJson)
+                val schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson)
+                val props = PlannerSerializer.decodePropsStrict(existing.propsJson)
                 schema.properties.filter { it.type == PropertyType.NOTEBOOK }.forEach { prop ->
                     props[prop.id]?.notebookId?.takeIf { it.isNotBlank() }?.let { linkedNotebookIds.add(it) }
                 }
@@ -429,18 +486,21 @@ class PlannerRepository(
             val now = System.currentTimeMillis()
             rowDao.markDeleted(rowId, now)
             databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
-            changed = true
+            linkedNotebookIds.forEach { nbId ->
+                if (noteRepository.moveToTrashInTransaction(nbId)) {
+                    trashedLinked = true
+                }
+            }
+            true
         }
         if (!changed) return
-        linkedNotebookIds.forEach { nbId ->
-            noteRepository.moveToTrash(nbId)
-        }
+        if (trashedLinked) noteRepository.onHistoryChanged?.invoke()
         notifyChanged()
     }
 
     /**
      * Atomically saves the row edits first and then returns or creates the attached hidden
-     * database-owned notebook so Save and Open can never race each other.
+     * database-owned notebook so Save and Open can never race each other or leak duplicates.
      */
     suspend fun saveRowAndCreateOrGetNotebook(
         databaseId: String,
@@ -450,24 +510,37 @@ class PlannerRepository(
         propertyId: String,
         coverColorHex: String? = null
     ): String? {
-        var existingNbId: String? = null
-        var dbColorHex: String? = null
-        var resolvedTitle = title
-        var exists = false
-        db.withTransaction {
-            val existing = rowDao.getById(rowId) ?: return@withTransaction
-            val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction
-            val schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson)
+        val prefs = preferencesRepository.current()
+        val nbId = db.withTransaction {
+            val existing = rowDao.getById(rowId) ?: return@withTransaction null
+            val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction null
+            val schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson)
             val primaryDatePropId = schema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
             val primaryDateCell = primaryDatePropId?.let { props[it] }
             val now = System.currentTimeMillis()
-            resolvedTitle = title.trim().ifEmpty { "Untitled" }
-            dbColorHex = dbEntity.colorHex
-            existingNbId = props[propertyId]?.notebookId
+            val resolvedTitle = title.trim().ifEmpty { "Untitled" }
+            val existingNbId = props[propertyId]?.notebookId
+            val validExisting = if (!existingNbId.isNullOrBlank()) {
+                noteRepository.getNotebookById(existingNbId)?.takeIf { !it.isDeleted }
+            } else null
+
+            val targetNbId = validExisting?.id ?: noteRepository.createNotebookInTransaction(
+                title = resolvedTitle.ifEmpty { "Untitled Note" },
+                folderId = null,
+                coverColorHex = coverColorHex ?: dbEntity.colorHex,
+                coverStyle = CoverStyle.MINIMAL,
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex,
+                isDatabaseNotebook = true
+            ).id
+
+            val finalProps = if (validExisting != null) props else props.toMutableMap().apply {
+                put(propertyId, CellValue(notebookId = targetNbId))
+            }
             rowDao.upsert(
                 existing.copy(
                     title = resolvedTitle,
-                    propsJson = PlannerSerializer.encodeProps(props),
+                    propsJson = PlannerSerializer.encodeProps(finalProps),
                     primaryDateEpochDay = primaryDateCell?.dateEpochDay,
                     primaryEndDateEpochDay = primaryDateCell?.endDateEpochDay,
                     primaryStartTimeMinutes = primaryDateCell?.startTimeMinutes,
@@ -476,48 +549,15 @@ class PlannerRepository(
                 )
             )
             databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
-            exists = true
-        }
-        if (!exists) return null
-
-        if (!existingNbId.isNullOrBlank()) {
-            val existingNb = noteRepository.getNotebookById(existingNbId!!)
-            if (existingNb != null && !existingNb.isDeleted) {
-                notifyChanged()
-                return existingNb.id
-            }
-        }
-
-        val prefs = preferencesRepository.current()
-        val nb = noteRepository.createNotebook(
-            title = resolvedTitle.ifEmpty { "Untitled Note" },
-            folderId = null,
-            coverColorHex = coverColorHex ?: dbColorHex ?: "#4F46E5",
-            coverStyle = CoverStyle.MINIMAL,
-            template = prefs.defaultTemplate,
-            paperColorHex = prefs.defaultPaperColorHex,
-            isDatabaseNotebook = true
-        )
-        db.withTransaction {
-            val latestRow = rowDao.getById(rowId) ?: return@withTransaction
-            val latestProps = PlannerSerializer.decodeProps(latestRow.propsJson).toMutableMap()
-            latestProps[propertyId] = CellValue(notebookId = nb.id)
-            val now = System.currentTimeMillis()
-            rowDao.upsert(
-                latestRow.copy(
-                    propsJson = PlannerSerializer.encodeProps(latestProps),
-                    updatedAt = now
-                )
-            )
-            databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
-        }
+            targetNbId
+        } ?: return null
         notifyChanged()
-        return nb.id
+        return nbId
     }
 
     /**
-     * Returns the existing valid notebook attached to a Notebook cell, or creates a new hidden
-     * database-owned notebook (`isDatabaseNotebook = true`) so it never appears in Library "All Notes".
+     * Returns the existing valid notebook attached to a Notebook cell, or atomically creates a new
+     * hidden database-owned notebook (`isDatabaseNotebook = true`) in a single transaction.
      */
     suspend fun createOrGetNotebookForCell(
         databaseId: String,
@@ -526,64 +566,53 @@ class PlannerRepository(
         defaultTitle: String? = null,
         coverColorHex: String? = null
     ): String? {
-        var existingNbId: String? = null
-        var rowTitle = ""
-        var dbColorHex = "#4F46E5"
-        var exists = false
-        db.withTransaction {
-            val row = rowDao.getById(rowId) ?: return@withTransaction
-            val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction
-            val props = PlannerSerializer.decodeProps(row.propsJson)
-            existingNbId = props[propertyId]?.notebookId
-            rowTitle = row.title
-            dbColorHex = dbEntity.colorHex
-            exists = true
-        }
-        if (!exists) return null
-
-        if (!existingNbId.isNullOrBlank()) {
-            val existingNb = noteRepository.getNotebookById(existingNbId!!)
-            if (existingNb != null && !existingNb.isDeleted) {
-                return existingNb.id
-            }
-        }
-
         val prefs = preferencesRepository.current()
-        val nbTitle = (defaultTitle ?: rowTitle).trim().ifEmpty { "Untitled Note" }
-        val nb = noteRepository.createNotebook(
-            title = nbTitle,
-            folderId = null,
-            coverColorHex = coverColorHex ?: dbColorHex,
-            coverStyle = CoverStyle.MINIMAL,
-            template = prefs.defaultTemplate,
-            paperColorHex = prefs.defaultPaperColorHex,
-            isDatabaseNotebook = true
-        )
-        db.withTransaction {
-            val latestRow = rowDao.getById(rowId) ?: return@withTransaction
-            val latestProps = PlannerSerializer.decodeProps(latestRow.propsJson).toMutableMap()
-            latestProps[propertyId] = CellValue(notebookId = nb.id)
+        var created = false
+        val nbId = db.withTransaction {
+            val row = rowDao.getById(rowId) ?: return@withTransaction null
+            val dbEntity = databaseDao.getById(databaseId) ?: return@withTransaction null
+            val props = PlannerSerializer.decodePropsStrict(row.propsJson).toMutableMap()
+            val existingNbId = props[propertyId]?.notebookId
+            if (!existingNbId.isNullOrBlank()) {
+                val existingNb = noteRepository.getNotebookById(existingNbId)
+                if (existingNb != null && !existingNb.isDeleted) {
+                    return@withTransaction existingNb.id
+                }
+            }
+            val nbTitle = (defaultTitle ?: row.title).trim().ifEmpty { "Untitled Note" }
+            val nb = noteRepository.createNotebookInTransaction(
+                title = nbTitle,
+                folderId = null,
+                coverColorHex = coverColorHex ?: dbEntity.colorHex,
+                coverStyle = CoverStyle.MINIMAL,
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex,
+                isDatabaseNotebook = true
+            )
+            props[propertyId] = CellValue(notebookId = nb.id)
             val now = System.currentTimeMillis()
             rowDao.upsert(
-                latestRow.copy(
-                    propsJson = PlannerSerializer.encodeProps(latestProps),
+                row.copy(
+                    propsJson = PlannerSerializer.encodeProps(props),
                     updatedAt = now
                 )
             )
             databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
+            created = true
+            nb.id
         }
-        notifyChanged()
-        return nb.id
+        if (created) notifyChanged()
+        return nbId
     }
 
     suspend fun unlinkNotebookFromCell(databaseId: String, rowId: String, propertyId: String) {
-        var nbId: String? = null
-        var changed = false
-        db.withTransaction {
-            val row = rowDao.getById(rowId) ?: return@withTransaction
-            val props = PlannerSerializer.decodeProps(row.propsJson).toMutableMap()
-            nbId = props[propertyId]?.notebookId
-            if (props.remove(propertyId) != null) {
+        var trashedLinked = false
+        val changed = db.withTransaction {
+            val row = rowDao.getById(rowId) ?: return@withTransaction false
+            val props = PlannerSerializer.decodePropsStrict(row.propsJson).toMutableMap()
+            val nbId = props[propertyId]?.notebookId
+            val removed = props.remove(propertyId) != null
+            if (removed) {
                 val now = System.currentTimeMillis()
                 rowDao.upsert(
                     row.copy(
@@ -592,12 +621,13 @@ class PlannerRepository(
                     )
                 )
                 databaseDao.markDirty(databaseId, SyncStatus.DIRTY.name, now)
-                changed = true
             }
+            if (!nbId.isNullOrBlank() && noteRepository.moveToTrashInTransaction(nbId)) {
+                trashedLinked = true
+            }
+            removed
         }
-        if (!nbId.isNullOrBlank()) {
-            noteRepository.moveToTrash(nbId!!)
-        }
+        if (trashedLinked) noteRepository.onHistoryChanged?.invoke()
         if (changed) notifyChanged()
     }
     // endregion
@@ -642,30 +672,36 @@ class PlannerRepository(
             createdAt = now,
             updatedAt = now
         )
-        eventDao.upsert(event)
-        syncMeta?.markCalendarDirty()
+        db.withTransaction {
+            eventDao.upsert(event)
+            syncMeta?.markCalendarDirty()
+        }
         notifyChanged()
         return event
     }
 
     suspend fun updateCalendarEvent(event: CalendarEventEntity) {
         val safeEnd = maxOf(event.startDateEpochDay, event.endDateEpochDay)
-        eventDao.upsert(
-            event.copy(
-                title = event.title.trim().ifEmpty { "Untitled Event" },
-                endDateEpochDay = safeEnd,
-                startTimeMinutes = if (event.isAllDay) null else event.startTimeMinutes,
-                endTimeMinutes = if (event.isAllDay) null else event.endTimeMinutes,
-                updatedAt = System.currentTimeMillis()
+        db.withTransaction {
+            eventDao.upsert(
+                event.copy(
+                    title = event.title.trim().ifEmpty { "Untitled Event" },
+                    endDateEpochDay = safeEnd,
+                    startTimeMinutes = if (event.isAllDay) null else event.startTimeMinutes,
+                    endTimeMinutes = if (event.isAllDay) null else event.endTimeMinutes,
+                    updatedAt = System.currentTimeMillis()
+                )
             )
-        )
-        syncMeta?.markCalendarDirty()
+            syncMeta?.markCalendarDirty()
+        }
         notifyChanged()
     }
 
     suspend fun deleteCalendarEvent(id: String) {
-        eventDao.markDeleted(id, System.currentTimeMillis())
-        syncMeta?.markCalendarDirty()
+        db.withTransaction {
+            eventDao.markDeleted(id, System.currentTimeMillis())
+            syncMeta?.markCalendarDirty()
+        }
         notifyChanged()
     }
 
@@ -674,28 +710,31 @@ class PlannerRepository(
         occurrenceStartEpochDay: Long,
         scope: com.noteit.app.model.RecurringDeleteScope
     ) {
-        val existing = eventDao.getById(id) ?: return
-        val spec = com.noteit.app.model.RecurrenceSpec.parse(existing.recurrenceRule)
-        val updatedSpec = PlannerEngine.applyRecurringDelete(
-            startEpochDay = existing.startDateEpochDay,
-            endEpochDay = existing.endDateEpochDay,
-            spec = spec,
-            occurrenceStartEpochDay = occurrenceStartEpochDay,
-            scope = scope
-        )
-        val now = System.currentTimeMillis()
-        if (updatedSpec == null) {
-            eventDao.markDeleted(id, now)
-        } else {
-            eventDao.upsert(
-                existing.copy(
-                    recurrenceRule = updatedSpec.encode(),
-                    updatedAt = now
-                )
+        val changed = db.withTransaction {
+            val existing = eventDao.getById(id) ?: return@withTransaction false
+            val spec = com.noteit.app.model.RecurrenceSpec.parse(existing.recurrenceRule)
+            val updatedSpec = PlannerEngine.applyRecurringDelete(
+                startEpochDay = existing.startDateEpochDay,
+                endEpochDay = existing.endDateEpochDay,
+                spec = spec,
+                occurrenceStartEpochDay = occurrenceStartEpochDay,
+                scope = scope
             )
+            val now = System.currentTimeMillis()
+            if (updatedSpec == null) {
+                eventDao.markDeleted(id, now)
+            } else {
+                eventDao.upsert(
+                    existing.copy(
+                        recurrenceRule = updatedSpec.encode(),
+                        updatedAt = now
+                    )
+                )
+            }
+            syncMeta?.markCalendarDirty()
+            true
         }
-        syncMeta?.markCalendarDirty()
-        notifyChanged()
+        if (changed) notifyChanged()
     }
     // endregion
 
@@ -703,20 +742,22 @@ class PlannerRepository(
     suspend fun exportDatabaseBundle(databaseId: String): UserDatabaseExportBundle? {
         val dbEntity = databaseDao.getById(databaseId) ?: return null
         val rows = rowDao.getAllByDatabaseIncludingDeleted(databaseId).map { it.toSyncRecord() }
+        val viewsPayload = PlannerSerializer.decodeViewsPayloadStrict(dbEntity.viewsJson)
         return UserDatabaseExportBundle(
             id = dbEntity.id,
             name = dbEntity.name,
             icon = dbEntity.icon,
             colorHex = dbEntity.colorHex,
             folderId = dbEntity.folderId,
-            schema = PlannerSerializer.decodeSchema(dbEntity.schemaJson),
-            views = PlannerSerializer.decodeViews(dbEntity.viewsJson),
+            schema = PlannerSerializer.decodeSchemaStrict(dbEntity.schemaJson),
+            views = viewsPayload.views,
             showInCalendar = dbEntity.showInCalendar,
             isDeleted = dbEntity.isDeleted,
             createdAt = dbEntity.createdAt,
             updatedAt = dbEntity.updatedAt,
             rows = rows,
-            metaUpdatedAt = syncMeta?.getDatabaseMetaUpdatedAt(databaseId)
+            metaUpdatedAt = syncMeta?.getDatabaseMetaUpdatedAt(databaseId),
+            deletedViewIds = viewsPayload.deletedViewIds
         )
     }
 
@@ -754,7 +795,12 @@ class PlannerRepository(
                     colorHex = merged.colorHex,
                     folderId = merged.folderId,
                     schemaJson = PlannerSerializer.encodeSchema(merged.schema),
-                    viewsJson = PlannerSerializer.encodeViews(merged.views),
+                    viewsJson = PlannerSerializer.encodeViewsPayload(
+                        com.noteit.app.model.DatabaseViewsPayload(
+                            views = merged.views,
+                            deletedViewIds = merged.deletedViewIds
+                        )
+                    ),
                     showInCalendar = merged.showInCalendar,
                     isDeleted = merged.isDeleted,
                     driveFileId = driveFileId,
@@ -784,6 +830,10 @@ class PlannerRepository(
         lastSyncedAt: Long
     ) {
         databaseDao.updateSyncMetadata(id, driveFileId, syncStatus.name, lastSyncedAt)
+    }
+
+    suspend fun clearSyncBindings() {
+        databaseDao.clearSyncBindings()
     }
 
     suspend fun upsertSyncedCalendarEvents(records: List<CalendarEventSyncRecord>): Boolean {

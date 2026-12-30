@@ -205,4 +205,14 @@ class PageBinaryCacheTest {
         }.getOrNull()
         assertNull(decodedBad)
     }
+
+    @Test
+    fun toolTypeBinaryIdsAreUniqueAndRoundTripEveryTool() {
+        val ids = ToolType.entries.map { it.binaryId }
+        assertEquals("Every ToolType must have a unique binaryId", ToolType.entries.size, ids.toSet().size)
+        for (tool in ToolType.entries) {
+            assertEquals(tool, ToolType.fromBinaryId(tool.binaryId))
+        }
+        assertEquals(ToolType.FOUNTAIN, ToolType.fromBinaryId(999))
+    }
 }

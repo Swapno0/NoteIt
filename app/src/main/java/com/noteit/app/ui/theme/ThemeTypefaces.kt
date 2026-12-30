@@ -6,6 +6,10 @@ import android.os.Build
 import androidx.core.content.res.ResourcesCompat
 import com.noteit.app.R
 import com.noteit.app.model.ThemeMode
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicReferenceArray
 
 /**
  * Bridges [ThemeMode] to cached Android [Typeface] instances for Canvas drawing
@@ -23,12 +27,15 @@ object ThemeTypefaces {
     var currentThemeMode: ThemeMode = ThemeMode.DARK
         private set
 
+    private val _fontTagFlow = MutableStateFlow(fontTagFor(currentThemeMode))
+    val fontTagFlow: StateFlow<String> = _fontTagFlow.asStateFlow()
+
     val currentFontTag: String
         get() = fontTagFor(currentThemeMode)
 
-    private val sansVariants = arrayOfNulls<Typeface>(4)
-    private val monoVariants = arrayOfNulls<Typeface>(4)
-    private val jetBrainsMonoVariants = arrayOfNulls<Typeface>(4)
+    private val sansVariants = AtomicReferenceArray<Typeface?>(4)
+    private val monoVariants = AtomicReferenceArray<Typeface?>(4)
+    private val jetBrainsMonoVariants = AtomicReferenceArray<Typeface?>(4)
     private val cacheLock = Any()
 
     fun init(context: Context) {
@@ -37,6 +44,15 @@ object ThemeTypefaces {
 
     fun setThemeMode(mode: ThemeMode) {
         currentThemeMode = mode
+        _fontTagFlow.value = fontTagFor(mode)
+    }
+
+    fun preload() {
+        for (style in 0..3) {
+            resolveSystemFamily(sansVariants, Typeface.SANS_SERIF, style)
+            resolveSystemFamily(monoVariants, Typeface.MONOSPACE, style)
+            resolveJetBrainsMono(style)
+        }
     }
 
     fun fontTagFor(mode: ThemeMode): String = when (mode) {
@@ -64,20 +80,20 @@ object ThemeTypefaces {
         }
     }
 
-    private fun resolveSystemFamily(cache: Array<Typeface?>, base: Typeface?, style: Int): Typeface {
-        cache[style]?.let { return it }
+    private fun resolveSystemFamily(cache: AtomicReferenceArray<Typeface?>, base: Typeface?, style: Int): Typeface {
+        cache.get(style)?.let { return it }
         synchronized(cacheLock) {
-            cache[style]?.let { return it }
+            cache.get(style)?.let { return it }
             val created = Typeface.create(base, style)
-            cache[style] = created
+            cache.set(style, created)
             return created
         }
     }
 
     private fun resolveJetBrainsMono(style: Int): Typeface {
-        jetBrainsMonoVariants[style]?.let { return it }
+        jetBrainsMonoVariants.get(style)?.let { return it }
         synchronized(cacheLock) {
-            jetBrainsMonoVariants[style]?.let { return it }
+            jetBrainsMonoVariants.get(style)?.let { return it }
             val ctx = appContext ?: return resolveSystemFamily(monoVariants, Typeface.MONOSPACE, style)
             val loaded = runCatching {
                 when (style) {
@@ -96,7 +112,7 @@ object ThemeTypefaces {
                 }
             }.getOrNull()
             if (loaded != null) {
-                jetBrainsMonoVariants[style] = loaded
+                jetBrainsMonoVariants.set(style, loaded)
                 return loaded
             }
             return resolveSystemFamily(monoVariants, Typeface.MONOSPACE, style)

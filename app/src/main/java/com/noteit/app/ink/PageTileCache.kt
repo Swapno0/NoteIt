@@ -61,10 +61,13 @@ class PageTileCache(
     )
 
     private val lock = Any()
-    private val pdfDarkTilePaint = android.graphics.Paint(
-        android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
-    ).apply {
-        colorFilter = PdfDarkModeFilter.colorFilter
+    private val pdfDarkTilePaint = object : ThreadLocal<android.graphics.Paint>() {
+        override fun initialValue(): android.graphics.Paint =
+            android.graphics.Paint(
+                android.graphics.Paint.ANTI_ALIAS_FLAG or android.graphics.Paint.FILTER_BITMAP_FLAG
+            ).apply {
+                colorFilter = PdfDarkModeFilter.colorFilter
+            }
     }
     private var maxMemoryKb = (maxMemoryBytes / 1024).coerceAtLeast(16 * 1024)
     private var cache = createCache(maxMemoryKb)
@@ -150,6 +153,7 @@ class PageTileCache(
         preferHardware: Boolean,
         onTileReady: () -> Unit
     ) {
+        if (tileExecutor.isShutdown) return
         if (getTile(key, spec.contentVersion) != null) return
         val existingInFlight = inFlight[key]
         if (existingInFlight != null && existingInFlight.generation >= generation) return
@@ -157,29 +161,30 @@ class PageTileCache(
         val inFlightEntry = InFlightTile(generation, token)
         inFlight[key] = inFlightEntry
 
-        tileExecutor.execute {
-            try {
-                if (inFlight[key]?.token != token || isStale(key, generation)) return@execute
-                val bounds = PageTileMath.tileBounds(
-                    col = key.col,
-                    row = key.row,
-                    zoomBucket = key.zoomBucket,
-                    pageWidthPt = spec.pageWidthPt,
-                    pageHeightPt = spec.pageHeightPt
-                )
-                val bmp = runCatching {
-                    Bitmap.createBitmap(bounds.pxWidth, bounds.pxHeight, Bitmap.Config.ARGB_8888)
-                }.getOrNull() ?: return@execute
+        try {
+            tileExecutor.execute {
+                try {
+                    if (inFlight[key]?.token != token || isStale(key, generation)) return@execute
+                    val bounds = PageTileMath.tileBounds(
+                        col = key.col,
+                        row = key.row,
+                        zoomBucket = key.zoomBucket,
+                        pageWidthPt = spec.pageWidthPt,
+                        pageHeightPt = spec.pageHeightPt
+                    )
+                    val bmp = runCatching {
+                        Bitmap.createBitmap(bounds.pxWidth, bounds.pxHeight, Bitmap.Config.ARGB_8888)
+                    }.getOrNull() ?: return@execute
 
-                val canvas = Canvas(bmp)
-                var renderedPdfBg = false
-                if (spec.pdfFile != null && spec.pdfPageIndex != null) {
-                    if (spec.pdfDarkMode) {
-                        val rawPdfBmp = runCatching {
-                            Bitmap.createBitmap(bounds.pxWidth, bounds.pxHeight, Bitmap.Config.ARGB_8888)
-                        }.getOrNull()
-                        if (rawPdfBmp != null) {
-                            try {
+                    val canvas = Canvas(bmp)
+                    val darkPaint = pdfDarkTilePaint.get()!!
+                    var renderedPdfBg = false
+                    if (spec.pdfFile != null && spec.pdfPageIndex != null) {
+                        if (spec.pdfDarkMode) {
+                            val rawPdfBmp = runCatching {
+                                Bitmap.createBitmap(bounds.pxWidth, bounds.pxHeight, Bitmap.Config.ARGB_8888)
+                            }.getOrNull()
+                            if (rawPdfBmp != null) {
                                 renderedPdfBg = pdfPageCache.renderTileBlocking(
                                     pdfFile = spec.pdfFile,
                                     pageIndex = spec.pdfPageIndex,
@@ -192,82 +197,71 @@ class PageTileCache(
                                 )
                                 if (renderedPdfBg) {
                                     canvas.drawColor(PdfDarkModeFilter.DARK_BG_COLOR)
-                                    canvas.drawBitmap(rawPdfBmp, 0f, 0f, pdfDarkTilePaint)
+                                    canvas.drawBitmap(rawPdfBmp, 0f, 0f, darkPaint)
                                 }
-                            } finally {
-                                rawPdfBmp.recycle()
+                            }
+                        } else {
+                            renderedPdfBg = pdfPageCache.renderTileBlocking(
+                                pdfFile = spec.pdfFile,
+                                pageIndex = spec.pdfPageIndex,
+                                pageWidthPt = spec.pageWidthPt,
+                                pageHeightPt = spec.pageHeightPt,
+                                tileLeftPt = bounds.left,
+                                tileTopPt = bounds.top,
+                                zoomBucket = key.zoomBucket,
+                                destBitmap = bmp
+                            )
+                        }
+                        if (!renderedPdfBg) {
+                            val fbPdf = spec.fallbackPdfBitmap?.takeIf { !it.isRecycled }
+                            if (fbPdf != null) {
+                                canvas.drawColor(if (spec.pdfDarkMode) PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
+                                val sx = fbPdf.width.toFloat() / spec.pageWidthPt.coerceAtLeast(1f)
+                                val sy = fbPdf.height.toFloat() / spec.pageHeightPt.coerceAtLeast(1f)
+                                val src = android.graphics.Rect(
+                                    (bounds.left * sx).toInt().coerceIn(0, fbPdf.width),
+                                    (bounds.top * sy).toInt().coerceIn(0, fbPdf.height),
+                                    (bounds.right * sx).toInt().coerceIn(0, fbPdf.width),
+                                    (bounds.bottom * sy).toInt().coerceIn(0, fbPdf.height)
+                                )
+                                val dst = android.graphics.Rect(0, 0, bounds.pxWidth, bounds.pxHeight)
+                                canvas.drawBitmap(fbPdf, src, dst, if (spec.pdfDarkMode) darkPaint else null)
+                                renderedPdfBg = true
                             }
                         }
-                    } else {
-                        renderedPdfBg = pdfPageCache.renderTileBlocking(
-                            pdfFile = spec.pdfFile,
-                            pageIndex = spec.pdfPageIndex,
-                            pageWidthPt = spec.pageWidthPt,
-                            pageHeightPt = spec.pageHeightPt,
-                            tileLeftPt = bounds.left,
-                            tileTopPt = bounds.top,
-                            zoomBucket = key.zoomBucket,
-                            destBitmap = bmp
-                        )
                     }
-                    if (!renderedPdfBg) {
-                        val fbPdf = spec.fallbackPdfBitmap?.takeIf { !it.isRecycled }
-                        if (fbPdf != null) {
-                            canvas.drawColor(if (spec.pdfDarkMode) PdfDarkModeFilter.DARK_BG_COLOR else Color.WHITE)
-                            val sx = fbPdf.width.toFloat() / spec.pageWidthPt.coerceAtLeast(1f)
-                            val sy = fbPdf.height.toFloat() / spec.pageHeightPt.coerceAtLeast(1f)
-                            val src = android.graphics.Rect(
-                                (bounds.left * sx).toInt().coerceIn(0, fbPdf.width),
-                                (bounds.top * sy).toInt().coerceIn(0, fbPdf.height),
-                                (bounds.right * sx).toInt().coerceIn(0, fbPdf.width),
-                                (bounds.bottom * sy).toInt().coerceIn(0, fbPdf.height)
-                            )
-                            val dst = android.graphics.Rect(0, 0, bounds.pxWidth, bounds.pxHeight)
-                            canvas.drawBitmap(fbPdf, src, dst, if (spec.pdfDarkMode) pdfDarkTilePaint else null)
-                            renderedPdfBg = true
+
+                    if (!renderedPdfBg) return@execute
+
+                    if (inFlight[key]?.token != token || isStale(key, generation)) return@execute
+
+                    var finalBmp = bmp
+                    var isHardware = false
+                    if (preferHardware && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        val hw = runCatching { bmp.copy(Bitmap.Config.HARDWARE, false) }.getOrNull()
+                        if (hw != null) {
+                            finalBmp = hw
+                            isHardware = true
                         }
                     }
-                }
 
-                if (!renderedPdfBg) {
-                    bmp.recycle()
-                    return@execute
-                }
-
-                if (inFlight[key]?.token != token || isStale(key, generation)) {
-                    bmp.recycle()
-                    return@execute
-                }
-
-                var finalBmp = bmp
-                var isHardware = false
-                if (preferHardware && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                    val hw = runCatching { bmp.copy(Bitmap.Config.HARDWARE, false) }.getOrNull()
-                    if (hw != null) {
-                        bmp.recycle()
-                        finalBmp = hw
-                        isHardware = true
+                    val entry = TileEntry(finalBmp, spec.contentVersion, isHardware, isPdf = true)
+                    synchronized(lock) {
+                        if (inFlight[key]?.token != token || isStale(key, generation)) return@execute
+                        val existing = cache.get(key)
+                        if (existing == null || existing.contentVersion <= entry.contentVersion) {
+                            cache.put(key, entry)
+                        } else {
+                            return@execute
+                        }
                     }
+                    mainHandler.post(onTileReady)
+                } finally {
+                    inFlight.remove(key, inFlightEntry)
                 }
-
-                val entry = TileEntry(finalBmp, spec.contentVersion, isHardware, isPdf = true)
-                synchronized(lock) {
-                    if (inFlight[key]?.token != token || isStale(key, generation)) {
-                        finalBmp.recycle()
-                        return@execute
-                    }
-                    val existing = cache.get(key)
-                    if (existing == null || existing.contentVersion <= entry.contentVersion) {
-                        cache.put(key, entry)
-                    } else {
-                        finalBmp.recycle()
-                        return@execute
-                    }
-                }
-                mainHandler.post(onTileReady)
-            } finally {
-                inFlight.remove(key, inFlightEntry)
             }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            inFlight.remove(key, inFlightEntry)
         }
     }
 
@@ -339,6 +333,11 @@ class PageTileCache(
             cache.evictAll()
         }
         inFlight.clear()
+    }
+
+    fun close() {
+        clear()
+        tileExecutor.shutdownNow()
     }
 
     private fun isStale(key: TileKey, generation: Long): Boolean {

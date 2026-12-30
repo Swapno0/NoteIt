@@ -1,6 +1,7 @@
 package com.noteit.app.sync
 
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import androidx.work.Constraints
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -20,6 +21,7 @@ import com.noteit.app.model.AccountPresetsPayload
 import com.noteit.app.model.AccountSyncedBlocksPayload
 import com.noteit.app.model.CalendarEventsPayload
 import com.noteit.app.model.FolderSyncRecord
+import com.noteit.app.model.FolderTreeSanitizer
 import com.noteit.app.model.FoldersIndexPayload
 import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PenPresetBundle
@@ -29,6 +31,7 @@ import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.SyncedBlockRecord
 import com.noteit.app.model.UserDatabaseExportBundle
+import com.noteit.app.model.mergeFolderOrders
 import com.noteit.app.pdf.PdfPageCache
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -54,7 +57,8 @@ data class SyncUiState(
     val progressMessage: String = "",
     val lastError: String? = null,
     val needsSignIn: Boolean = false,
-    val lastSyncedCount: Int = 0
+    val lastSyncedCount: Int = 0,
+    val recoveryIntent: Intent? = null
 )
 
 /**
@@ -101,7 +105,7 @@ class DriveSyncManager(
         requestHistorySync()
     }
 
-    fun markFoldersDirty() {
+    suspend fun markFoldersDirty() {
         syncMeta.markFoldersDirty()
     }
 
@@ -110,17 +114,83 @@ class DriveSyncManager(
         else scheduleDeferredSync(500L)
     }
 
-    fun disconnect() {
+    suspend fun disconnect(clearAllForAccountSwitch: Boolean = false) {
         sessionGeneration++
         pendingManual = false
         debouncedSyncJob?.cancel()
-        activeSyncJob?.cancel()
-        activeManualSyncJob?.cancel()
+        val prevActive = activeSyncJob
+        val prevManual = activeManualSyncJob
+        prevActive?.cancel()
+        prevManual?.cancel()
+        apiClient.cancelAllCalls()
         schedulePeriodicSync(false)
+        syncMutex.withLock {
+            clearAppDataCache()
+            authManager.clearCachedToken()
+            RestoreStagingCache(context.filesDir).clearAll()
+            historyArchiveStore.delete()
+            context.getSharedPreferences("notebook_sync_pending", Context.MODE_PRIVATE)
+                .edit().clear().commit()
+            if (clearAllForAccountSwitch) {
+                syncMeta.clearAll()
+                documentStore.clearSyncState()
+                repository.clearSyncBindings()
+                plannerRepository.clearSyncBindings()
+            } else {
+                syncMeta.clearSessionCaches()
+            }
+            _uiState.value = SyncUiState()
+        }
     }
 
-    @Volatile private var plannerActive = false
     @Volatile private var pendingSyncAfterEdit = false
+    private val appDataCacheLock = Any()
+    private var cachedAppDataAccount: String? = null
+    private var cachedAppDataStartToken: String? = null
+    private val cachedAppDataById = LinkedHashMap<String, RemoteDriveItem>()
+
+    private fun clearAppDataCache() = synchronized(appDataCacheLock) {
+        cachedAppDataAccount = null
+        cachedAppDataStartToken = null
+        cachedAppDataById.clear()
+    }
+
+    private suspend fun fetchAppDataFilesIncremental(token: String, accountEmail: String?): List<RemoteDriveItem> {
+        val (savedAccount, savedToken) = synchronized(appDataCacheLock) {
+            cachedAppDataAccount to cachedAppDataStartToken
+        }
+        if (savedAccount != null && savedAccount == accountEmail && !savedToken.isNullOrBlank()) {
+            val deltaResult = runCatching { apiClient.listAppDataChanges(token, savedToken) }
+            if (deltaResult.isSuccess) {
+                val page = deltaResult.getOrThrow()
+                return synchronized(appDataCacheLock) {
+                    for (change in page.changes) {
+                        val file = change.file
+                        if (change.removed || file == null || file.trashed) {
+                            cachedAppDataById.remove(change.fileId)
+                        } else {
+                            cachedAppDataById[file.id] = file
+                        }
+                    }
+                    if (!page.newStartPageToken.isNullOrBlank()) {
+                        cachedAppDataStartToken = page.newStartPageToken
+                    }
+                    cachedAppDataById.values.toList()
+                }
+            }
+        }
+        val startToken = runCatching { apiClient.getAppDataStartPageToken(token) }.getOrNull()
+        val full = apiClient.listAppDataFiles(token)
+        synchronized(appDataCacheLock) {
+            cachedAppDataAccount = accountEmail
+            cachedAppDataStartToken = startToken
+            cachedAppDataById.clear()
+            for (item in full) {
+                if (!item.trashed) cachedAppDataById[item.id] = item
+            }
+        }
+        return full
+    }
     private val historyArchiveStore by lazy { SyncHistoryArchiveStore(context.filesDir) }
 
     private data class LoadedHistoryArchive(
@@ -205,7 +275,6 @@ class DriveSyncManager(
 
     fun setPlannerActive(active: Boolean) {
         // Databases and Calendar sync normally while open; only Notebooks, PDFs, and Documents pause sync.
-        plannerActive = false
     }
 
     fun markEditedInEditor() {
@@ -233,7 +302,6 @@ class DriveSyncManager(
     }
 
     fun requestSyncAfterPlannerExit() {
-        plannerActive = false
         if (pendingSyncAfterEdit && !editorActive) {
             pendingSyncAfterEdit = false
             scheduleDeferredSync(1_500L)
@@ -241,18 +309,25 @@ class DriveSyncManager(
     }
 
     fun requestSyncOnAppBackground() {
-        val hasPendingWork = pendingSyncAfterEdit ||
+        val hasSyncWork = pendingSyncAfterEdit ||
             debouncedSyncJob?.isActive == true ||
-            activeSyncJob?.isActive == true ||
-            syncMeta.isFoldersDirty() ||
-            syncMeta.isDocumentFoldersDirty() ||
-            syncMeta.isCalendarDirty() ||
-            syncMeta.isSyncedBlocksDirty() ||
-            syncMeta.getPurgedDatabaseIds().isNotEmpty()
-        plannerActive = false
+            activeSyncJob?.isActive == true
         requestSyncAfterEditorExit()
-        if (hasPendingWork) {
+        if (hasSyncWork) {
             enqueueImmediateSync()
+            return
+        }
+        syncScope.launch {
+            val hasMetaDirty = runCatching {
+                syncMeta.isFoldersDirty() ||
+                    syncMeta.isDocumentFoldersDirty() ||
+                    syncMeta.isCalendarDirty() ||
+                    syncMeta.isSyncedBlocksDirty() ||
+                    syncMeta.getPurgedDatabaseIds().isNotEmpty()
+            }.getOrDefault(false)
+            if (hasMetaDirty) {
+                enqueueImmediateSync()
+            }
         }
     }
 
@@ -395,17 +470,35 @@ class DriveSyncManager(
             var token: String? = null
             var finishedCleanly = false
             try {
-                val initialToken = authManager.getAccessToken(prefs.googleAccountEmail)
-                token = initialToken
-                if (initialToken.isNullOrBlank()) {
-                    _uiState.value = SyncUiState(
-                        isSyncing = false,
-                        lastError = "Unable to obtain Google Drive access token. Please reconnect in Settings.",
-                        needsSignIn = true
-                    )
-                    finishedCleanly = true
-                    return@withLock false
+                val initialToken = when (val tokenResult = authManager.requestAccessToken(prefs.googleAccountEmail)) {
+                    is TokenResult.Success -> tokenResult.token
+                    is TokenResult.TransientNetworkError -> {
+                        prefsRepo.setLastSync(System.currentTimeMillis(), tokenResult.message)
+                        _uiState.value = SyncUiState(isSyncing = false, lastError = tokenResult.message, needsSignIn = false)
+                        finishedCleanly = true
+                        return@withLock false
+                    }
+                    is TokenResult.RecoverableError -> {
+                        _uiState.value = SyncUiState(
+                            isSyncing = false,
+                            lastError = tokenResult.message,
+                            needsSignIn = true,
+                            recoveryIntent = tokenResult.intent
+                        )
+                        finishedCleanly = true
+                        return@withLock false
+                    }
+                    is TokenResult.SignInRequired -> {
+                        _uiState.value = SyncUiState(
+                            isSyncing = false,
+                            lastError = tokenResult.message,
+                            needsSignIn = true
+                        )
+                        finishedCleanly = true
+                        return@withLock false
+                    }
                 }
+                token = initialToken
 
                 var currentToken: String = initialToken
                 var ok = false
@@ -418,13 +511,38 @@ class DriveSyncManager(
                         if (e.code == 401 && attempts < 3) {
                             attempts++
                             authManager.invalidateToken(currentToken)
-                            val refreshed = authManager.getAccessToken(prefs.googleAccountEmail)
-                            if (refreshed.isNullOrBlank()) {
-                                throw e
+                            when (val refreshResult = authManager.requestAccessToken(prefs.googleAccountEmail)) {
+                                is TokenResult.Success -> {
+                                    currentToken = refreshResult.token
+                                    token = refreshResult.token
+                                    _uiState.value = _uiState.value.copy(progressMessage = "Refreshing Google Drive session…")
+                                }
+                                is TokenResult.TransientNetworkError -> {
+                                    prefsRepo.setLastSync(System.currentTimeMillis(), refreshResult.message)
+                                    _uiState.value = SyncUiState(isSyncing = false, lastError = refreshResult.message, needsSignIn = false)
+                                    finishedCleanly = true
+                                    return@withLock false
+                                }
+                                is TokenResult.RecoverableError -> {
+                                    _uiState.value = SyncUiState(
+                                        isSyncing = false,
+                                        lastError = refreshResult.message,
+                                        needsSignIn = true,
+                                        recoveryIntent = refreshResult.intent
+                                    )
+                                    finishedCleanly = true
+                                    return@withLock false
+                                }
+                                is TokenResult.SignInRequired -> {
+                                    _uiState.value = SyncUiState(
+                                        isSyncing = false,
+                                        lastError = refreshResult.message,
+                                        needsSignIn = true
+                                    )
+                                    finishedCleanly = true
+                                    return@withLock false
+                                }
                             }
-                            currentToken = refreshed
-                            token = refreshed
-                            _uiState.value = _uiState.value.copy(progressMessage = "Refreshing Google Drive session…")
                         } else {
                             throw e
                         }
@@ -486,7 +604,7 @@ class DriveSyncManager(
         }
         _uiState.value = _uiState.value.copy(progressMessage = "Scanning hidden cloud storage…")
         repository.awaitPendingSaves()
-        val appDataItems = apiClient.listAppDataFiles(token)
+        val appDataItems = fetchAppDataFilesIncremental(token, authManager.getLastSignedInAccount()?.email)
         val loadedArchive = loadHistoryArchive(token, appDataItems)
         val notebooks = NotebookSync(context, repository, apiClient, pdfPageCache, token, ::canApply)
         notebooks.reconcileHistory(appDataItems, loadedArchive.payload)
@@ -540,8 +658,8 @@ class DriveSyncManager(
         syncUserDatabases(token, appDataItems, loadedArchive.payload.purgedDatabaseIds)
         syncCalendarEvents(token, appDataItems)
         checkpoint()
-        syncedCount += com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore, syncMeta)
-            .sync(token, appDataItems, ::canApply, loadedArchive.payload.purgedDocumentIds)
+        val docSync = com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore, syncMeta)
+        syncedCount += docSync.sync(token, appDataItems, ::canApply, loadedArchive.payload.purgedDocumentIds)
         checkpoint()
         compactHistoryArchiveIfNeeded(token, appDataItems, loadedArchive)
         if (canApply()) {
@@ -553,13 +671,16 @@ class DriveSyncManager(
 
         if (notebooks.recovered > 0) summary += " • Offline edits saved in Trash. Restore to keep separately."
         if (notebooks.conflicts > 0) summary += " • ${notebooks.conflicts} conflicting versions preserved"
-        if (notebooks.missing.isNotEmpty() || notebooks.failed.isNotEmpty()) {
+        if (notebooks.missing.isNotEmpty() || notebooks.failed.isNotEmpty() || docSync.failedDocuments.isNotEmpty()) {
             val parts = mutableListOf<String>()
             if (notebooks.missing.isNotEmpty()) {
                 parts.add("Drive copy missing or ambiguous. Local changes kept for: " + notebooks.missing.take(3).joinToString())
             }
             if (notebooks.failed.isNotEmpty()) {
                 parts.add("Some notebooks could not sync and will retry: " + notebooks.failed.take(3).joinToString())
+            }
+            if (docSync.failedDocuments.isNotEmpty()) {
+                parts.add("Some documents could not sync and will retry: " + docSync.failedDocuments.take(3).joinToString())
             }
             val error = parts.joinToString(" • ")
             prefsRepo.setLastSync(now, error)
@@ -575,44 +696,75 @@ class DriveSyncManager(
         return true
     }
 
-    private suspend fun syncFoldersIndex(token: String, appDataItems: List<RemoteDriveItem>): Int {
-        val remoteMeta = appDataItems.firstOrNull {
-            !it.trashed && (it.itemKind == KIND_FOLDERS_INDEX || it.name == FOLDERS_INDEX_FILE)
-        }
-        val remoteRev = remoteMeta?.revision
-        val lastRev = syncMeta.getFoldersRevision()
-        val initialLocalFolders = repository.getAllFoldersIncludingDeleted()
-        val hasDirtyLocalFolder = initialLocalFolders.any { it.syncStatus != SyncStatus.SYNCED.name || it.isDeleted }
-        val localDirty = syncMeta.isFoldersDirty() || hasDirtyLocalFolder || (initialLocalFolders.isNotEmpty() && remoteMeta == null)
-        val remoteChanged = remoteMeta != null &&
-            SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = true)
+    private suspend fun syncFoldersIndex(token: String, initialItems: List<RemoteDriveItem>): Int {
+        var appDataItems = initialItems
+        for (attempt in 0..2) {
+            val remoteMatches = appDataItems.filter {
+                !it.trashed && (it.itemKind == KIND_FOLDERS_INDEX || it.name == FOLDERS_INDEX_FILE)
+            }.sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            val remoteMeta = remoteMatches.firstOrNull()
+            val duplicates = remoteMatches.drop(1)
+            val remoteRev = remoteMeta?.revision
+            val lastRev = syncMeta.getFoldersRevision()
+            val snapshotGen = syncMeta.getFoldersDirtyGeneration()
+            val initialLocalFolders = repository.getAllFoldersIncludingDeleted()
+            val hasDirtyLocalFolder = initialLocalFolders.any { it.syncStatus != SyncStatus.SYNCED.name || it.isDeleted }
+            val localDirty = syncMeta.isFoldersDirty() || hasDirtyLocalFolder || (initialLocalFolders.isNotEmpty() && remoteMeta == null)
+            val remoteChanged = remoteMeta != null &&
+                (duplicates.isNotEmpty() || SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = true))
 
-        if (!localDirty && !remoteChanged) {
-            if (remoteMeta != null && lastRev == null) {
-                syncMeta.setFoldersRevision(remoteRev)
+            if (!localDirty && !remoteChanged) {
+                if (remoteMeta != null && lastRev == null) {
+                    syncMeta.setFoldersRevision(remoteRev)
+                }
+                return 0
             }
-            return 0
-        }
 
-        val remote = remoteMeta?.let {
-            val bytes = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, it.id))
-            PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(bytes.toString(Charsets.UTF_8))
-        }
+            val remoteRecordsAll = mutableListOf<FolderSyncRecord>()
+            var remoteOrders = emptyList<com.noteit.app.model.FolderOrder>()
+            var primaryPayload: FoldersIndexPayload? = null
+            for ((idx, item) in remoteMatches.withIndex()) {
+                val raw = apiClient.downloadAndDecompressToString(token, item.id)
+                val decoded = PageContentSerializer.json.decodeFromString<FoldersIndexPayload>(raw)
+                if (idx == 0) primaryPayload = decoded
+                remoteRecordsAll.addAll(decoded.folders)
+                remoteOrders = mergeFolderOrders(remoteOrders, decoded.orders)
+            }
 
-        // Re-read fresh local folders AFTER the network download so concurrent local deletions are never overwritten.
-        val freshLocalFolders = repository.getAllFoldersIncludingDeleted()
-        val merged = mergeFolderSyncRecords(freshLocalFolders, remote?.folders.orEmpty())
-        if (merged.isEmpty()) {
-            if (remoteMeta != null) syncMeta.setFoldersRevision(remoteRev)
-            return 0
-        }
+            // Re-read fresh local folders AFTER the network download so concurrent local deletions are never overwritten.
+            val freshLocalFolders = repository.getAllFoldersIncludingDeleted()
+            val merged = mergeFolderSyncRecords(freshLocalFolders, remoteRecordsAll)
+            if (merged.isEmpty()) {
+                if (remoteMeta != null) syncMeta.setFoldersRevision(remoteRev)
+                return 0
+            }
 
-        val now = System.currentTimeMillis()
-        // Apply non-deleted folders parent-first, skipping any folder deleted mid-loop.
-        val sortedRecords = merged.values.sortedWith(compareBy({ if (it.parentFolderId == null) 0 else 1 }, { it.name.lowercase() }))
-        sortedRecords.forEach { rec ->
-            checkpoint()
-            if (!rec.isDeleted) {
+            // Break any cross-device folder cycles and rescue dangling parents before applying or uploading.
+            val activeRecords = merged.values.filterNot { it.isDeleted }
+            val sanitizedParents = FolderTreeSanitizer.sanitizeFolderParents(
+                activeRecords,
+                idOf = { it.id },
+                parentIdOf = { it.parentFolderId }
+            )
+            var healedAnyParent = false
+            val sanitizedActive = activeRecords.map { rec ->
+                val safeParent = sanitizedParents[rec.id]
+                if (safeParent != rec.parentFolderId) {
+                    healedAnyParent = true
+                    rec.copy(parentFolderId = safeParent).also { merged[rec.id] = it }
+                } else rec
+            }
+
+            val now = System.currentTimeMillis()
+            // Apply non-deleted folders topologically parent-first across arbitrary depth, skipping any deleted mid-loop.
+            val sortedRecords = FolderTreeSanitizer.topologicalParentFirst(
+                sanitizedActive,
+                idOf = { it.id },
+                parentIdOf = { it.parentFolderId },
+                tieBreaker = compareBy { it.name.lowercase() }
+            )
+            sortedRecords.forEach { rec ->
+                checkpoint()
                 val currentLocal = repository.getFolderById(rec.id)
                 if (currentLocal?.isDeleted == true) {
                     merged[rec.id] = FolderSyncRecord(
@@ -643,172 +795,250 @@ class DriveSyncManager(
                     )
                 }
             }
-        }
 
-        val orders = prefsRepo.library.mergeOrders(remote?.orders.orEmpty())
-        val mergedList = merged.values.toList()
-        val needsUpload = localDirty ||
-            remoteMeta == null ||
-            mergedList != remote?.folders.orEmpty() ||
-            orders != remote?.orders.orEmpty()
+            val orders = prefsRepo.library.mergeOrders(remoteOrders)
+            val mergedList = merged.values.toList()
+            val needsUpload = localDirty ||
+                healedAnyParent ||
+                remoteMeta == null ||
+                duplicates.isNotEmpty() ||
+                mergedList != primaryPayload?.folders.orEmpty() ||
+                orders != primaryPayload?.orders.orEmpty()
 
-        if (needsUpload) {
-            val payload = FoldersIndexPayload(updatedAt = now, folders = mergedList, orders = orders)
-            val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
-            val uploaded = apiClient.uploadAppDataFile(
-                token = token,
-                existingFileId = remoteMeta?.id,
-                name = FOLDERS_INDEX_FILE,
-                mimeType = MIME_GZIP,
-                bytes = compressed,
-                appProperties = mapOf("noteit_id" to "account-folders-index", "noteit_kind" to KIND_FOLDERS_INDEX)
-            )
-            syncMeta.clearFoldersDirty()
-            syncMeta.setFoldersRevision(uploaded.revision)
-            // Only purge local deletion tombstones AFTER the updated folders index is safely persisted in Drive.
-            merged.values.forEach { rec ->
-                if (rec.isDeleted) {
-                    repository.hardDeleteFolder(rec.id)
+            if (needsUpload) {
+                val payload = FoldersIndexPayload(updatedAt = now, folders = mergedList, orders = orders)
+                val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
+                val uploaded = try {
+                    apiClient.uploadAppDataFile(
+                        token = token,
+                        existingFileId = remoteMeta?.id,
+                        name = FOLDERS_INDEX_FILE,
+                        mimeType = MIME_GZIP,
+                        bytes = compressed,
+                        appProperties = mapOf("noteit_id" to "account-folders-index", "noteit_kind" to KIND_FOLDERS_INDEX),
+                        expectedRevision = remoteMeta?.revision
+                    )
+                } catch (e: DriveRevisionConflictException) {
+                    if (attempt < 2) {
+                        appDataItems = apiClient.listAppDataFiles(token)
+                        continue
+                    }
+                    throw e
+                }
+                syncMeta.clearFoldersDirtyIfUnchanged(snapshotGen)
+                syncMeta.setFoldersRevision(uploaded.revision)
+                duplicates.forEach { dup ->
+                    runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                }
+                // Only purge local deletion tombstones AFTER the updated folders index is safely persisted in Drive.
+                merged.values.forEach { rec ->
+                    if (rec.isDeleted) {
+                        repository.hardDeleteFolder(rec.id)
+                    }
+                }
+            } else if (remoteMeta != null) {
+                syncMeta.setFoldersRevision(remoteRev)
+                merged.values.forEach { rec ->
+                    if (rec.isDeleted) {
+                        repository.hardDeleteFolder(rec.id)
+                    }
                 }
             }
-        } else if (remoteMeta != null) {
-            syncMeta.setFoldersRevision(remoteRev)
-            merged.values.forEach { rec ->
-                if (rec.isDeleted) {
-                    repository.hardDeleteFolder(rec.id)
-                }
-            }
+            return if (remoteMeta == null) 1 else 0
         }
-        return if (remoteMeta == null) 1 else 0
+        return 0
     }
 
-    private suspend fun syncAccountSyncedBlocks(token: String, appDataItems: List<RemoteDriveItem>) {
-        val localRows = repository.getAllSyncedBlockEntities()
-        val remoteMeta = appDataItems.firstOrNull {
-            !it.trashed && (it.itemKind == DriveSyncPlanner.KIND_SYNCED_BLOCKS || it.name == SYNCED_BLOCKS_GZ_FILE)
-        }
-        val lastSyncedAt = prefsRepo.current().syncedBlocksLastSyncedAtMs
-        val localMaxUpdated = localRows.maxOfOrNull { it.updatedAt } ?: 0L
-        val remoteRev = remoteMeta?.revision
-        val lastRev = syncMeta.getSyncedBlocksRevision()
-        val localDirty = syncMeta.isSyncedBlocksDirty() || localMaxUpdated > lastSyncedAt || (localRows.isNotEmpty() && remoteMeta == null)
-        val remoteChanged = remoteMeta != null &&
-            SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = remoteMeta.modifiedTimeMs > lastSyncedAt)
-        if (!localDirty && !remoteChanged) {
-            if (remoteMeta != null && lastRev == null) {
-                syncMeta.setSyncedBlocksRevision(remoteRev)
+    private suspend fun syncAccountSyncedBlocks(token: String, initialItems: List<RemoteDriveItem>) {
+        var appDataItems = initialItems
+        for (attempt in 0..2) {
+            val localRows = repository.getAllSyncedBlockEntities()
+            val remoteMatches = appDataItems.filter {
+                !it.trashed && (it.itemKind == DriveSyncPlanner.KIND_SYNCED_BLOCKS || it.name == SYNCED_BLOCKS_GZ_FILE)
+            }.sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            val remoteMeta = remoteMatches.firstOrNull()
+            val duplicates = remoteMatches.drop(1)
+            val lastSyncedAt = prefsRepo.current().syncedBlocksLastSyncedAtMs
+            val localMaxUpdated = localRows.maxOfOrNull { it.updatedAt } ?: 0L
+            val remoteRev = remoteMeta?.revision
+            val lastRev = syncMeta.getSyncedBlocksRevision()
+            val snapshotGen = syncMeta.getSyncedBlocksDirtyGeneration()
+            val localDirty = syncMeta.isSyncedBlocksDirty() || localMaxUpdated > lastSyncedAt || (localRows.isNotEmpty() && remoteMeta == null)
+            val remoteChanged = remoteMeta != null &&
+                (duplicates.isNotEmpty() || SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = remoteMeta.modifiedTimeMs > lastSyncedAt))
+            if (!localDirty && !remoteChanged) {
+                if (remoteMeta != null && lastRev == null) {
+                    syncMeta.setSyncedBlocksRevision(remoteRev)
+                }
+                return
             }
-            return
-        }
 
-        val mergedById = mutableMapOf<String, SyncedBlockRecord>()
-        localRows.forEach { row ->
-            val payload = PageContentSerializer.json.decodeFromString<SyncedBlockPayload>(row.payloadJson)
-            mergedById[row.syncGroupId] = SyncedBlockRecord(row.syncGroupId, payload, row.updatedAt)
-        }
-        val remoteItems = if (remoteMeta != null) {
-            val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
-            val remotePayload = PageContentSerializer.json.decodeFromString<AccountSyncedBlocksPayload>(raw)
-            remotePayload.items.forEach { rec ->
+            val remoteAll = mutableListOf<SyncedBlockRecord>()
+            var primaryItems = emptyList<SyncedBlockRecord>()
+            for ((idx, item) in remoteMatches.withIndex()) {
+                val raw = apiClient.downloadAndDecompressToString(token, item.id)
+                val remotePayload = PageContentSerializer.json.decodeFromString<AccountSyncedBlocksPayload>(raw)
+                if (idx == 0) primaryItems = remotePayload.items
+                remoteAll.addAll(remotePayload.items)
+            }
+
+            // Re-read fresh local rows AFTER download so concurrent local edits are never overwritten.
+            val mergedById = mutableMapOf<String, SyncedBlockRecord>()
+            val freshLocalRows = repository.getAllSyncedBlockEntities()
+            freshLocalRows.forEach { row ->
+                val payload = PageContentSerializer.json.decodeFromString<SyncedBlockPayload>(row.payloadJson)
+                mergedById[row.syncGroupId] = SyncedBlockRecord(row.syncGroupId, payload, row.updatedAt)
+            }
+            remoteAll.forEach { rec ->
                 val existing = mergedById[rec.syncGroupId]
                 if (existing == null || rec.updatedAt > existing.updatedAt) mergedById[rec.syncGroupId] = rec
             }
-            remotePayload.items
-        } else {
-            emptyList()
-        }
-        if (mergedById.isEmpty()) {
-            if (remoteMeta != null) syncMeta.setSyncedBlocksRevision(remoteRev)
-            return
-        }
-
-        val mergedList = mergedById.values.toList()
-        repository.upsertSyncedBlockEntities(
-            mergedList.map { rec ->
-                SyncedBlockEntity(rec.syncGroupId, PageContentSerializer.json.encodeToString(rec.payload), rec.updatedAt)
+            if (mergedById.isEmpty()) {
+                if (remoteMeta != null) syncMeta.setSyncedBlocksRevision(remoteRev)
+                return
             }
-        )
-        val now = System.currentTimeMillis()
-        val shouldUpload = localDirty || remoteMeta == null || mergedList != remoteItems
-        if (shouldUpload) {
-            val outPayload = AccountSyncedBlocksPayload(now, mergedList)
-            val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(outPayload).toByteArray(Charsets.UTF_8))
-            val uploaded = apiClient.uploadAppDataFile(
-                token = token,
-                existingFileId = remoteMeta?.id,
-                name = SYNCED_BLOCKS_GZ_FILE,
-                mimeType = MIME_GZIP,
-                bytes = compressed,
-                appProperties = mapOf("noteit_id" to "account-synced-blocks", "noteit_kind" to DriveSyncPlanner.KIND_SYNCED_BLOCKS)
+
+            val mergedList = mergedById.values.toList()
+            repository.upsertSyncedBlockEntities(
+                mergedList.map { rec ->
+                    SyncedBlockEntity(rec.syncGroupId, PageContentSerializer.json.encodeToString(rec.payload), rec.updatedAt)
+                }
             )
-            syncMeta.clearSyncedBlocksDirty()
-            syncMeta.setSyncedBlocksRevision(uploaded.revision)
-            prefsRepo.setSyncedBlocksLastSyncedAt(maxOf(now, uploaded.modifiedTimeMs))
-        } else if (remoteMeta != null) {
-            syncMeta.setSyncedBlocksRevision(remoteRev)
-            prefsRepo.setSyncedBlocksLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
+            val now = System.currentTimeMillis()
+            val shouldUpload = localDirty || remoteMeta == null || duplicates.isNotEmpty() || mergedList != primaryItems
+            if (shouldUpload) {
+                val outPayload = AccountSyncedBlocksPayload(now, mergedList)
+                val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(outPayload).toByteArray(Charsets.UTF_8))
+                val uploaded = try {
+                    apiClient.uploadAppDataFile(
+                        token = token,
+                        existingFileId = remoteMeta?.id,
+                        name = SYNCED_BLOCKS_GZ_FILE,
+                        mimeType = MIME_GZIP,
+                        bytes = compressed,
+                        appProperties = mapOf("noteit_id" to "account-synced-blocks", "noteit_kind" to DriveSyncPlanner.KIND_SYNCED_BLOCKS),
+                        expectedRevision = remoteMeta?.revision
+                    )
+                } catch (e: DriveRevisionConflictException) {
+                    if (attempt < 2) {
+                        appDataItems = apiClient.listAppDataFiles(token)
+                        continue
+                    }
+                    throw e
+                }
+                syncMeta.clearSyncedBlocksDirtyIfUnchanged(snapshotGen)
+                syncMeta.setSyncedBlocksRevision(uploaded.revision)
+                prefsRepo.setSyncedBlocksLastSyncedAt(maxOf(now, uploaded.modifiedTimeMs))
+                duplicates.forEach { dup ->
+                    runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                }
+            } else if (remoteMeta != null) {
+                syncMeta.setSyncedBlocksRevision(remoteRev)
+                prefsRepo.setSyncedBlocksLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
+            }
+            return
         }
     }
 
-    private suspend fun syncAccountPenPresets(token: String, appDataItems: List<RemoteDriveItem>) {
-        val localPresets = repository.getAllPenPresets()
-        val prefs = prefsRepo.current()
-        val localUpdatedAt = prefs.penPresetsUpdatedAtMs
-        val lastSyncedAt = prefs.penPresetsLastSyncedAtMs
-        val remoteMeta = appDataItems.firstOrNull {
-            !it.trashed && (it.itemKind == DriveSyncPlanner.KIND_PEN_PRESETS || it.name == PEN_PRESETS_GZ_FILE)
-        }
-        val localDirty = localUpdatedAt > lastSyncedAt || (localPresets.isNotEmpty() && remoteMeta == null)
-        val remoteChanged = remoteMeta != null && remoteMeta.modifiedTimeMs > lastSyncedAt + 2000L
-        if (!localDirty && !remoteChanged) return
+    private suspend fun syncAccountPenPresets(token: String, initialItems: List<RemoteDriveItem>) {
+        var appDataItems = initialItems
+        for (attempt in 0..2) {
+            val localPresets = repository.getAllPenPresets()
+            val prefs = prefsRepo.current()
+            val localUpdatedAt = prefs.penPresetsUpdatedAtMs
+            val lastSyncedAt = prefs.penPresetsLastSyncedAtMs
+            val remoteMatches = appDataItems.filter {
+                !it.trashed && (it.itemKind == DriveSyncPlanner.KIND_PEN_PRESETS || it.name == PEN_PRESETS_GZ_FILE)
+            }.sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            val remoteMeta = remoteMatches.firstOrNull()
+            val duplicates = remoteMatches.drop(1)
+            val remoteRev = remoteMeta?.revision
+            val lastRev = syncMeta.getPenPresetsRevision()
+            val localDirty = localUpdatedAt > lastSyncedAt || (localPresets.isNotEmpty() && remoteMeta == null)
+            val remoteChanged = remoteMeta != null &&
+                (duplicates.isNotEmpty() || SyncMetadataStore.hasRemoteRevisionChanged(
+                    lastRev,
+                    remoteRev!!,
+                    fallbackChanged = remoteMeta.modifiedTimeMs > lastSyncedAt
+                ))
+            if (!localDirty && !remoteChanged) {
+                if (remoteMeta != null && lastRev == null) {
+                    syncMeta.setPenPresetsRevision(remoteRev)
+                }
+                return
+            }
 
-        val now = System.currentTimeMillis()
-        if (remoteMeta != null && remoteChanged) {
-            val appliedCloud = runCatching {
-                val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
-                val cloud = PageContentSerializer.json.decodeFromString<AccountPresetsPayload>(raw)
-                if (cloud.presets.isNotEmpty() &&
-                    ((localUpdatedAt == 0L && localPresets.size <= 5) || cloud.updatedAt > localUpdatedAt)
-                ) {
-                    repository.replacePenPresetsFromCloud(
-                        cloud.presets.map { p ->
-                            PenPresetEntity(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
-                        }
-                    )
-                    prefsRepo.setPenPresetsUpdatedAt(cloud.updatedAt)
-                    prefsRepo.setPenPresetsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
-                    true
-                } else {
-                    false
+            val now = System.currentTimeMillis()
+            var newestCloud: AccountPresetsPayload? = null
+            for (item in remoteMatches) {
+                val decoded = runCatching {
+                    val raw = apiClient.downloadAndDecompressToString(token, item.id)
+                    PageContentSerializer.json.decodeFromString<AccountPresetsPayload>(raw)
+                }.getOrNull()
+                if (decoded != null && (newestCloud == null || decoded.updatedAt > newestCloud.updatedAt)) {
+                    newestCloud = decoded
                 }
-            }.getOrDefault(false)
-            if (appliedCloud) return
-        }
-        if (localDirty && localPresets.isNotEmpty()) {
-            val uploadTs = maxOf(localUpdatedAt, now)
-            val payload = AccountPresetsPayload(
-                updatedAt = uploadTs,
-                presets = localPresets.map { p ->
-                    PenPresetBundle(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
-                }
-            )
-            val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
-            val uploaded = runCatching {
-                apiClient.uploadAppDataFile(
-                    token = token,
-                    existingFileId = remoteMeta?.id,
-                    name = PEN_PRESETS_GZ_FILE,
-                    mimeType = MIME_GZIP,
-                    bytes = compressed,
-                    appProperties = mapOf("noteit_id" to "account-pen-presets", "noteit_kind" to DriveSyncPlanner.KIND_PEN_PRESETS)
+            }
+
+            val freshLocalPresets = repository.getAllPenPresets()
+            val freshLocalUpdatedAt = prefsRepo.current().penPresetsUpdatedAtMs
+            val shouldApplyCloud = newestCloud != null && (
+                (freshLocalUpdatedAt == 0L && freshLocalPresets.size <= 5 && newestCloud.presets.isNotEmpty()) ||
+                    (newestCloud.updatedAt > freshLocalUpdatedAt && (newestCloud.presets.isNotEmpty() || freshLocalUpdatedAt > 0L))
                 )
-            }.getOrNull()
-            if (uploaded != null) {
+            if (shouldApplyCloud && newestCloud != null) {
+                repository.replacePenPresetsFromCloud(
+                    newestCloud.presets.map { p ->
+                        PenPresetEntity(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
+                    }
+                )
+                prefsRepo.setPenPresetsUpdatedAt(newestCloud.updatedAt)
+                prefsRepo.setPenPresetsLastSyncedAt(maxOf(now, remoteMeta?.modifiedTimeMs ?: now))
+                if (duplicates.isEmpty()) {
+                    if (remoteMeta != null) syncMeta.setPenPresetsRevision(remoteMeta.revision)
+                    return
+                }
+            }
+
+            val uploadNeeded = (localDirty && (freshLocalPresets.isNotEmpty() || freshLocalUpdatedAt > lastSyncedAt)) ||
+                duplicates.isNotEmpty()
+            if (uploadNeeded) {
+                val sourcePresets = if (shouldApplyCloud && newestCloud != null) newestCloud.presets else {
+                    freshLocalPresets.map { p ->
+                        PenPresetBundle(p.id, p.label, p.toolType, p.colorArgb, p.strokeWidth, p.opacity, p.pressureSensitivity, p.smoothing, p.sortOrder)
+                    }
+                }
+                val uploadTs = maxOf(freshLocalUpdatedAt, newestCloud?.updatedAt ?: 0L, now)
+                val payload = AccountPresetsPayload(updatedAt = uploadTs, presets = sourcePresets)
+                val compressed = GzipCodec.compress(PageContentSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8))
+                val uploaded = try {
+                    apiClient.uploadAppDataFile(
+                        token = token,
+                        existingFileId = remoteMeta?.id,
+                        name = PEN_PRESETS_GZ_FILE,
+                        mimeType = MIME_GZIP,
+                        bytes = compressed,
+                        appProperties = mapOf("noteit_id" to "account-pen-presets", "noteit_kind" to DriveSyncPlanner.KIND_PEN_PRESETS),
+                        expectedRevision = remoteMeta?.revision
+                    )
+                } catch (e: DriveRevisionConflictException) {
+                    if (attempt < 2) {
+                        appDataItems = apiClient.listAppDataFiles(token)
+                        continue
+                    }
+                    throw e
+                }
                 prefsRepo.setPenPresetsUpdatedAt(uploadTs)
                 prefsRepo.setPenPresetsLastSyncedAt(maxOf(uploadTs, uploaded.modifiedTimeMs))
+                syncMeta.setPenPresetsRevision(uploaded.revision)
+                duplicates.forEach { dup ->
+                    runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                }
+            } else if (remoteChanged && remoteMeta != null) {
+                syncMeta.setPenPresetsRevision(remoteRev)
+                prefsRepo.setPenPresetsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
             }
-        } else if (remoteChanged && remoteMeta != null) {
-            prefsRepo.setPenPresetsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
+            return
         }
     }
 
@@ -874,7 +1104,8 @@ class DriveSyncManager(
         val plan = SyncHistoryArchive.planCompaction(
             currentArchive = loaded.payload,
             appDataItems = appDataItems,
-            hasDuplicateRemoteArchives = loaded.duplicateItems.isNotEmpty()
+            hasDuplicateRemoteArchives = loaded.duplicateItems.isNotEmpty(),
+            minLooseDeleteAgeMs = SyncHistoryArchive.DEFAULT_LOOSE_DELETE_GRACE_MS
         )
         var effectiveArchive = loaded.payload
         try {
@@ -1013,195 +1244,317 @@ class DriveSyncManager(
         }
 
         val remoteById = remoteDatabases.associateBy { it.id }
-        val remoteByLocalId = remoteDatabases.mapNotNull { r -> r.noteItId?.let { it to r } }.toMap()
         val matchedRemoteIds = mutableSetOf<String>()
 
-        // 2. Reconcile active local databases.
+        suspend fun downloadAndMergeRemoteDatabases(items: List<RemoteDriveItem>): Pair<UserDatabaseExportBundle?, UserDatabaseExportBundle?> {
+            var primaryBundle: UserDatabaseExportBundle? = null
+            var mergedRemote: UserDatabaseExportBundle? = null
+            for ((idx, item) in items.withIndex()) {
+                val raw = apiClient.downloadAndDecompressToString(token, item.id)
+                val bundle = PlannerSerializer.json.decodeFromString<UserDatabaseExportBundle>(raw)
+                if (idx == 0) primaryBundle = bundle
+                mergedRemote = if (mergedRemote == null) bundle else {
+                    val m = PlannerEngine.mergeDatabaseBundles(mergedRemote, bundle)
+                    UserDatabaseExportBundle(
+                        id = m.id,
+                        name = m.name,
+                        icon = m.icon,
+                        colorHex = m.colorHex,
+                        folderId = m.folderId,
+                        schema = m.schema,
+                        views = m.views,
+                        showInCalendar = m.showInCalendar,
+                        isDeleted = m.isDeleted,
+                        createdAt = m.createdAt,
+                        updatedAt = m.updatedAt,
+                        rows = m.rows,
+                        metaUpdatedAt = m.metaUpdatedAt,
+                        deletedViewIds = m.deletedViewIds
+                    )
+                }
+            }
+            return primaryBundle to mergedRemote
+        }
+
+        // 2. Reconcile active local databases (merging any duplicate remote files safely).
         for (initialDb in localDatabases) {
             if (initialDb.id in allPurged) continue
             val db = plannerRepository.getDatabaseById(initialDb.id) ?: continue
             if (db.isDeleted) continue
-            val remote = db.driveFileId?.let { remoteById[it] } ?: remoteByLocalId[db.id]
-            if (remote != null) matchedRemoteIds.add(remote.id)
-
-            val remoteRev = remote?.revision
-            val lastRev = syncMeta.getDatabaseRevision(db.id)
-            val localDirty = db.syncStatus == SyncStatus.DIRTY.name ||
-                db.syncStatus == SyncStatus.LOCAL_ONLY.name ||
-                db.updatedAt > db.lastSyncedAt
-            val remoteChanged = remote != null && SyncMetadataStore.hasRemoteRevisionChanged(
-                lastRev,
-                remoteRev!!,
-                fallbackChanged = db.driveFileId != remote.id || remote.modifiedTimeMs > db.lastSyncedAt
-            )
-
-            if (!localDirty && !remoteChanged && remote != null) {
-                if (lastRev == null) syncMeta.setDatabaseRevision(db.id, remoteRev)
-                continue
+            var candidates = remoteDatabasesByDbId[db.id].orEmpty()
+                .distinctBy { it.id }
+                .sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            if (candidates.isEmpty() && db.driveFileId != null) {
+                candidates = remoteById[db.driveFileId]?.let { listOf(it) } ?: emptyList()
             }
+            candidates.forEach { matchedRemoteIds.add(it.id) }
 
-            val remoteBundle = if (remote != null && (remoteChanged || localDirty)) {
-                val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remote.id)).toString(Charsets.UTF_8)
-                PlannerSerializer.json.decodeFromString<UserDatabaseExportBundle>(raw)
-            } else {
-                null
-            }
-            val localBundle = plannerRepository.exportDatabaseBundle(db.id) ?: continue
-            if (localBundle.isDeleted) continue
-            val finalBundle = if (remoteBundle != null) {
-                val merged = PlannerEngine.mergeDatabaseBundles(localBundle, remoteBundle)
-                UserDatabaseExportBundle(
-                    id = merged.id,
-                    name = merged.name,
-                    icon = merged.icon,
-                    colorHex = merged.colorHex,
-                    folderId = merged.folderId,
-                    schema = merged.schema,
-                    views = merged.views,
-                    showInCalendar = merged.showInCalendar,
-                    isDeleted = merged.isDeleted,
-                    createdAt = merged.createdAt,
-                    updatedAt = merged.updatedAt,
-                    rows = merged.rows,
-                    metaUpdatedAt = merged.metaUpdatedAt
-                )
-            } else {
-                localBundle
-            }
-
-            val now = System.currentTimeMillis()
-            val effectiveLocalDirty = localDirty || localBundle.updatedAt > db.updatedAt
-            val shouldUpload = effectiveLocalDirty || remote == null || (remoteBundle != null && finalBundle != remoteBundle)
-            var remoteId = remote?.id
-            var syncedRev = remoteRev
-            var syncedTs = maxOf(now, remote?.modifiedTimeMs ?: 0L)
-            if (shouldUpload) {
-                val compressed = GzipCodec.compress(
-                    PlannerSerializer.json.encodeToString(finalBundle).toByteArray(Charsets.UTF_8)
-                )
-                val uploaded = apiClient.uploadAppDataFile(
-                    token = token,
-                    existingFileId = remote?.id,
-                    name = "${DriveSyncPlanner.DATABASE_GZ_PREFIX}${db.id}${DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX}",
-                    mimeType = MIME_GZIP,
-                    bytes = compressed,
-                    appProperties = mapOf(
-                        "noteit_id" to db.id,
-                        "noteit_kind" to DriveSyncPlanner.KIND_USER_DATABASE
+            for (attempt in 0..2) {
+                val remote = candidates.firstOrNull()
+                val duplicates = candidates.drop(1)
+                val remoteRev = remote?.revision
+                val lastRev = syncMeta.getDatabaseRevision(db.id)
+                val localDirty = db.syncStatus == SyncStatus.DIRTY.name ||
+                    db.syncStatus == SyncStatus.LOCAL_ONLY.name ||
+                    db.updatedAt > db.lastSyncedAt
+                val remoteChanged = remote != null && (
+                    duplicates.isNotEmpty() || SyncMetadataStore.hasRemoteRevisionChanged(
+                        lastRev,
+                        remoteRev!!,
+                        fallbackChanged = db.driveFileId != remote.id || remote.modifiedTimeMs > db.lastSyncedAt
                     )
-                )
-                remoteId = uploaded.id
-                syncedRev = uploaded.revision
-                syncedTs = maxOf(now, uploaded.modifiedTimeMs)
-            }
+                    )
 
-            val latestDb = plannerRepository.getDatabaseById(db.id)
-            if (latestDb == null || latestDb.isDeleted) continue
-            if (syncedRev != null) {
-                syncMeta.setDatabaseRevision(db.id, syncedRev)
+                if (!localDirty && !remoteChanged && remote != null) {
+                    if (lastRev == null) syncMeta.setDatabaseRevision(db.id, remoteRev)
+                    break
+                }
+
+                val (primaryRemoteBundle, remoteBundle) = if (candidates.isNotEmpty() && (remoteChanged || localDirty)) {
+                    downloadAndMergeRemoteDatabases(candidates)
+                } else {
+                    null to null
+                }
+                val localBundle = plannerRepository.exportDatabaseBundle(db.id) ?: break
+                if (localBundle.isDeleted) break
+                val finalBundle = if (remoteBundle != null) {
+                    val merged = PlannerEngine.mergeDatabaseBundles(localBundle, remoteBundle)
+                    UserDatabaseExportBundle(
+                        id = merged.id,
+                        name = merged.name,
+                        icon = merged.icon,
+                        colorHex = merged.colorHex,
+                        folderId = merged.folderId,
+                        schema = merged.schema,
+                        views = merged.views,
+                        showInCalendar = merged.showInCalendar,
+                        isDeleted = merged.isDeleted,
+                        createdAt = merged.createdAt,
+                        updatedAt = merged.updatedAt,
+                        rows = merged.rows,
+                        metaUpdatedAt = merged.metaUpdatedAt,
+                        deletedViewIds = merged.deletedViewIds
+                    )
+                } else {
+                    localBundle
+                }
+
+                val now = System.currentTimeMillis()
+                val effectiveLocalDirty = localDirty || localBundle.updatedAt > db.updatedAt
+                val shouldUpload = effectiveLocalDirty ||
+                    remote == null ||
+                    duplicates.isNotEmpty() ||
+                    (primaryRemoteBundle != null && finalBundle != primaryRemoteBundle)
+                var remoteId = remote?.id
+                var syncedRev = remoteRev
+                var syncedTs = maxOf(now, remote?.modifiedTimeMs ?: 0L)
+                if (shouldUpload) {
+                    val compressed = GzipCodec.compress(
+                        PlannerSerializer.json.encodeToString(finalBundle).toByteArray(Charsets.UTF_8)
+                    )
+                    val uploaded = try {
+                        apiClient.uploadAppDataFile(
+                            token = token,
+                            existingFileId = remote?.id,
+                            name = "${DriveSyncPlanner.DATABASE_GZ_PREFIX}${db.id}${DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX}",
+                            mimeType = MIME_GZIP,
+                            bytes = compressed,
+                            appProperties = mapOf(
+                                "noteit_id" to db.id,
+                                "noteit_kind" to DriveSyncPlanner.KIND_USER_DATABASE
+                            ),
+                            expectedRevision = remote?.revision
+                        )
+                    } catch (e: DriveRevisionConflictException) {
+                        if (attempt < 2) {
+                            val refreshed = apiClient.listAppDataFiles(token).filter { item ->
+                                !item.trashed && (
+                                    item.itemKind == DriveSyncPlanner.KIND_USER_DATABASE ||
+                                        item.name.startsWith(DriveSyncPlanner.DATABASE_GZ_PREFIX)
+                                    )
+                            }
+                            candidates = refreshed.filter { item ->
+                                val itemDbId = item.noteItId?.takeIf { it.isNotBlank() }
+                                    ?: item.name.removePrefix(DriveSyncPlanner.DATABASE_GZ_PREFIX)
+                                        .removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
+                                itemDbId == db.id
+                            }.distinctBy { it.id }
+                                .sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+                            candidates.forEach { matchedRemoteIds.add(it.id) }
+                            continue
+                        }
+                        throw e
+                    }
+                    remoteId = uploaded.id
+                    syncedRev = uploaded.revision
+                    syncedTs = maxOf(now, uploaded.modifiedTimeMs)
+                    duplicates.forEach { dup ->
+                        runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                    }
+                }
+
+                val latestDb = plannerRepository.getDatabaseById(db.id)
+                if (latestDb == null || latestDb.isDeleted) break
+                if (syncedRev != null) {
+                    syncMeta.setDatabaseRevision(db.id, syncedRev)
+                }
+                plannerRepository.applyMergedDatabase(
+                    merged = PlannerEngine.mergeDatabaseBundles(null, finalBundle),
+                    driveFileId = remoteId,
+                    syncedAt = syncedTs
+                )
+                break
             }
-            plannerRepository.applyMergedDatabase(
-                merged = PlannerEngine.mergeDatabaseBundles(null, finalBundle),
-                driveFileId = remoteId,
-                syncedAt = syncedTs
-            )
         }
 
-        // 3. Pull brand-new databases from Drive (skipping purged IDs).
-        for (remote in remoteDatabases) {
-            if (remote.id in matchedRemoteIds) continue
-            val inferredId = remote.noteItId ?: remote.name
-                .removePrefix(DriveSyncPlanner.DATABASE_GZ_PREFIX)
-                .removeSuffix(DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX)
-            if (inferredId in allPurged) continue
-            val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remote.id)).toString(Charsets.UTF_8)
-            val bundle = PlannerSerializer.json.decodeFromString<UserDatabaseExportBundle>(raw)
+        // 3. Pull brand-new databases from Drive (skipping purged IDs and reconciling duplicates).
+        val seenNewDbIds = mutableSetOf<String>()
+        for ((dbId, rawItems) in remoteDatabasesByDbId) {
+            if (dbId in allPurged || dbId in seenNewDbIds) continue
+            val group = rawItems.distinctBy { it.id }
+                .filter { it.id !in matchedRemoteIds }
+                .sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            if (group.isEmpty()) continue
+            seenNewDbIds.add(dbId)
+            val (_, remoteBundle) = downloadAndMergeRemoteDatabases(group)
+            val bundle = remoteBundle ?: continue
             if (bundle.id in allPurged) continue
+            val primary = group.first()
+            val duplicates = group.drop(1)
             val merged = PlannerEngine.mergeDatabaseBundles(null, bundle)
-            val syncedTs = maxOf(System.currentTimeMillis(), remote.modifiedTimeMs)
-            plannerRepository.applyMergedDatabase(merged, remote.id, syncedTs)
-            syncMeta.setDatabaseRevision(bundle.id, remote.revision)
+            var finalRemoteId = primary.id
+            var finalRev = primary.revision
+            var syncedTs = maxOf(System.currentTimeMillis(), primary.modifiedTimeMs)
+            if (duplicates.isNotEmpty()) {
+                val compressed = GzipCodec.compress(
+                    PlannerSerializer.json.encodeToString(bundle).toByteArray(Charsets.UTF_8)
+                )
+                val uploaded = runCatching {
+                    apiClient.uploadAppDataFile(
+                        token = token,
+                        existingFileId = primary.id,
+                        name = "${DriveSyncPlanner.DATABASE_GZ_PREFIX}${bundle.id}${DriveSyncPlanner.NOTEBOOK_GZ_SUFFIX}",
+                        mimeType = MIME_GZIP,
+                        bytes = compressed,
+                        appProperties = mapOf(
+                            "noteit_id" to bundle.id,
+                            "noteit_kind" to DriveSyncPlanner.KIND_USER_DATABASE
+                        ),
+                        expectedRevision = primary.revision
+                    )
+                }.getOrNull()
+                if (uploaded != null) {
+                    finalRemoteId = uploaded.id
+                    finalRev = uploaded.revision
+                    syncedTs = maxOf(System.currentTimeMillis(), uploaded.modifiedTimeMs)
+                    duplicates.forEach { dup ->
+                        runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                    }
+                }
+            }
+            plannerRepository.applyMergedDatabase(merged, finalRemoteId, syncedTs)
+            syncMeta.setDatabaseRevision(bundle.id, finalRev)
         }
     }
 
-    private suspend fun syncCalendarEvents(token: String, appDataItems: List<RemoteDriveItem>) {
-        val localRecords = plannerRepository.getAllCalendarEventsIncludingDeleted().map {
-            with(plannerRepository) { it.toSyncRecord() }
-        }
-        val remoteMeta = appDataItems.firstOrNull {
-            !it.trashed && (
-                it.itemKind == DriveSyncPlanner.KIND_CALENDAR_EVENTS ||
-                    it.name == DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE
-                )
-        }
-        val lastSyncedAt = prefsRepo.current().calendarEventsLastSyncedAtMs
-        val localMaxUpdated = localRecords.maxOfOrNull { it.updatedAt } ?: 0L
-        val remoteRev = remoteMeta?.revision
-        val lastRev = syncMeta.getCalendarRevision()
-        val localDirty = syncMeta.isCalendarDirty() || localMaxUpdated > lastSyncedAt || (localRecords.isNotEmpty() && remoteMeta == null)
-        val remoteChanged = remoteMeta != null &&
-            SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = remoteMeta.modifiedTimeMs > lastSyncedAt)
+    private suspend fun syncCalendarEvents(token: String, initialItems: List<RemoteDriveItem>) {
+        var appDataItems = initialItems
+        for (attempt in 0..2) {
+            val localRecords = plannerRepository.getAllCalendarEventsIncludingDeleted().map {
+                with(plannerRepository) { it.toSyncRecord() }
+            }
+            val remoteMatches = appDataItems.filter {
+                !it.trashed && (
+                    it.itemKind == DriveSyncPlanner.KIND_CALENDAR_EVENTS ||
+                        it.name == DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE
+                    )
+            }.sortedWith(compareByDescending<RemoteDriveItem> { it.modifiedTimeMs }.thenBy { it.id })
+            val remoteMeta = remoteMatches.firstOrNull()
+            val duplicates = remoteMatches.drop(1)
+            val lastSyncedAt = prefsRepo.current().calendarEventsLastSyncedAtMs
+            val localMaxUpdated = localRecords.maxOfOrNull { it.updatedAt } ?: 0L
+            val remoteRev = remoteMeta?.revision
+            val lastRev = syncMeta.getCalendarRevision()
+            val localDirty = syncMeta.isCalendarDirty() || localMaxUpdated > lastSyncedAt || (localRecords.isNotEmpty() && remoteMeta == null)
+            val remoteChanged = remoteMeta != null &&
+                (duplicates.isNotEmpty() || SyncMetadataStore.hasRemoteRevisionChanged(lastRev, remoteRev!!, fallbackChanged = remoteMeta.modifiedTimeMs > lastSyncedAt))
 
-        // Skip completely when neither local nor remote calendar events changed.
-        if (!localDirty && !remoteChanged) {
-            if (remoteMeta != null && lastRev == null) {
+            // Skip completely when neither local nor remote calendar events changed.
+            if (!localDirty && !remoteChanged) {
+                if (remoteMeta != null && lastRev == null) {
+                    syncMeta.setCalendarRevision(remoteRev)
+                }
+                return
+            }
+
+            var remoteRecords = emptyList<com.noteit.app.model.CalendarEventSyncRecord>()
+            var primaryRecords = emptyList<com.noteit.app.model.CalendarEventSyncRecord>()
+            for ((idx, item) in remoteMatches.withIndex()) {
+                val raw = apiClient.downloadAndDecompressToString(token, item.id)
+                val decoded = PlannerSerializer.json.decodeFromString<CalendarEventsPayload>(raw).events
+                if (idx == 0) primaryRecords = decoded
+                remoteRecords = if (remoteRecords.isEmpty()) decoded else PlannerEngine.mergeCalendarEvents(remoteRecords, decoded)
+            }
+
+            val snapshotGen = syncMeta.getCalendarDirtyGeneration()
+            val freshLocalRecords = plannerRepository.getAllCalendarEventsIncludingDeleted().map {
+                with(plannerRepository) { it.toSyncRecord() }
+            }
+            val effectiveLocalDirty = localDirty || syncMeta.isCalendarDirty() || freshLocalRecords != localRecords
+            val merged = PlannerEngine.mergeCalendarEvents(freshLocalRecords, remoteRecords)
+            val now = System.currentTimeMillis()
+            val hasNewerLocalEvents = if (merged.isNotEmpty()) {
+                plannerRepository.upsertSyncedCalendarEvents(merged)
+            } else {
+                false
+            }
+
+            val shouldUpload = merged.isNotEmpty() && (effectiveLocalDirty || remoteMeta == null || duplicates.isNotEmpty() || merged != primaryRecords)
+            if (shouldUpload) {
+                val payload = CalendarEventsPayload(updatedAt = now, events = merged)
+                val compressed = GzipCodec.compress(
+                    PlannerSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8)
+                )
+                val uploaded = try {
+                    apiClient.uploadAppDataFile(
+                        token = token,
+                        existingFileId = remoteMeta?.id,
+                        name = DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE,
+                        mimeType = MIME_GZIP,
+                        bytes = compressed,
+                        appProperties = mapOf(
+                            "noteit_id" to "account-calendar-events",
+                            "noteit_kind" to DriveSyncPlanner.KIND_CALENDAR_EVENTS
+                        ),
+                        expectedRevision = remoteMeta?.revision
+                    )
+                } catch (e: DriveRevisionConflictException) {
+                    if (attempt < 2) {
+                        appDataItems = apiClient.listAppDataFiles(token)
+                        continue
+                    }
+                    throw e
+                }
+                syncMeta.setCalendarRevision(uploaded.revision)
+                if (hasNewerLocalEvents) {
+                    syncMeta.markCalendarDirty()
+                } else {
+                    syncMeta.clearCalendarDirtyIfUnchanged(snapshotGen)
+                }
+                prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, uploaded.modifiedTimeMs))
+                duplicates.forEach { dup ->
+                    runCatching { apiClient.deleteFilePermanently(token, dup.id) }
+                }
+            } else if (remoteMeta != null) {
                 syncMeta.setCalendarRevision(remoteRev)
+                if (hasNewerLocalEvents) {
+                    syncMeta.markCalendarDirty()
+                } else {
+                    syncMeta.clearCalendarDirtyIfUnchanged(snapshotGen)
+                }
+                prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
             }
             return
-        }
-
-        val remoteRecords = if (remoteMeta != null) {
-            val raw = GzipCodec.decompressIfGzipped(apiClient.downloadFileBytes(token, remoteMeta.id)).toString(Charsets.UTF_8)
-            PlannerSerializer.json.decodeFromString<CalendarEventsPayload>(raw).events
-        } else {
-            emptyList()
-        }
-
-        val snapshotGen = syncMeta.getCalendarDirtyGeneration()
-        val freshLocalRecords = plannerRepository.getAllCalendarEventsIncludingDeleted().map {
-            with(plannerRepository) { it.toSyncRecord() }
-        }
-        val effectiveLocalDirty = localDirty || syncMeta.isCalendarDirty() || freshLocalRecords != localRecords
-        val merged = PlannerEngine.mergeCalendarEvents(freshLocalRecords, remoteRecords)
-        val now = System.currentTimeMillis()
-        val hasNewerLocalEvents = if (merged.isNotEmpty()) {
-            plannerRepository.upsertSyncedCalendarEvents(merged)
-        } else {
-            false
-        }
-
-        val shouldUpload = merged.isNotEmpty() && (effectiveLocalDirty || remoteMeta == null || merged != remoteRecords)
-        if (shouldUpload) {
-            val payload = CalendarEventsPayload(updatedAt = now, events = merged)
-            val compressed = GzipCodec.compress(
-                PlannerSerializer.json.encodeToString(payload).toByteArray(Charsets.UTF_8)
-            )
-            val uploaded = apiClient.uploadAppDataFile(
-                token = token,
-                existingFileId = remoteMeta?.id,
-                name = DriveSyncPlanner.CALENDAR_EVENTS_GZ_FILE,
-                mimeType = MIME_GZIP,
-                bytes = compressed,
-                appProperties = mapOf(
-                    "noteit_id" to "account-calendar-events",
-                    "noteit_kind" to DriveSyncPlanner.KIND_CALENDAR_EVENTS
-                )
-            )
-            syncMeta.setCalendarRevision(uploaded.revision)
-            if (hasNewerLocalEvents) {
-                syncMeta.markCalendarDirty()
-            } else {
-                syncMeta.clearCalendarDirtyIfUnchanged(snapshotGen)
-            }
-            prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, uploaded.modifiedTimeMs))
-        } else if (remoteMeta != null) {
-            syncMeta.setCalendarRevision(remoteRev)
-            if (hasNewerLocalEvents) {
-                syncMeta.markCalendarDirty()
-            } else {
-                syncMeta.clearCalendarDirtyIfUnchanged(snapshotGen)
-            }
-            prefsRepo.setCalendarEventsLastSyncedAt(maxOf(now, remoteMeta.modifiedTimeMs))
         }
     }
 

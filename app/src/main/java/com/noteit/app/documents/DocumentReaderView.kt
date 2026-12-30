@@ -9,6 +9,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -47,12 +48,43 @@ fun DocumentReaderView(
     outgoingLinks: List<OutgoingLinkEntry> = emptyList(),
     onOpenLinkedDoc: (String) -> Unit = {},
     onOpenLinkedDocInSplit: (String) -> Unit = {},
+    jumpToHeadingBlockId: String? = null,
+    onJumpToHeadingHandled: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
     val uriHandler = LocalUriHandler.current
     val clipboard = LocalClipboardManager.current
     val visible = remember(doc.blocks) { TextEditing.visible(doc.blocks) }
+    val headings = remember(doc.blocks) { doc.blocks.filter { TextEditing.headingLevel(it.kind) != null } }
+    val listState = rememberLazyListState()
+    var pendingJumpBlockId by remember(doc.id) { mutableStateOf<String?>(null) }
+
+    fun jumpToBlock(blockId: String) {
+        if (visible.none { it.id == blockId }) {
+            val expanded = DocumentFindReplace.expandAncestorsForBlock(doc.blocks, blockId)
+            if (expanded !== doc.blocks) {
+                vm.change { it.copy(blocks = expanded) }
+            }
+        }
+        pendingJumpBlockId = blockId
+    }
+
+    LaunchedEffect(jumpToHeadingBlockId) {
+        val target = jumpToHeadingBlockId ?: return@LaunchedEffect
+        jumpToBlock(target)
+        onJumpToHeadingHandled()
+    }
+
+    LaunchedEffect(pendingJumpBlockId, visible) {
+        val target = pendingJumpBlockId ?: return@LaunchedEffect
+        val idx = visible.indexOfFirst { it.id == target }
+        if (idx >= 0) {
+            listState.animateScrollToItem(idx + 1) // +1 for reader-title item
+            pendingJumpBlockId = null
+        }
+    }
+
     val pageBackground = if (doc.background == "default") docTheme.editorCanvas
     else (documentColors[doc.background] ?: Color.Transparent).copy(alpha = 0.14f)
 
@@ -60,8 +92,10 @@ fun DocumentReaderView(
         modifier = modifier.fillMaxSize().background(pageBackground)
     ) {
         val horizontalPadding = ((maxWidth - 720.dp) / 2f).coerceAtLeast(0.dp) + 20.dp
+        key(doc.id) {
         SelectionContainer {
             LazyColumn(
+                state = listState,
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 18.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -304,7 +338,6 @@ fun DocumentReaderView(
                                             model = ImageRequest.Builder(LocalContext.current)
                                                 .data(vm.store.attachment(block.attachment))
                                                 .size(960, 720)
-                                                .memoryCachePolicy(CachePolicy.DISABLED)
                                                 .bitmapConfig(Bitmap.Config.RGB_565)
                                                 .build(),
                                             contentDescription = block.text,
@@ -350,7 +383,8 @@ fun DocumentReaderView(
                                     onFocused = {},
                                     onPickPdf = {},
                                     onCaptionChange = {},
-                                    onOpenReader = onOpenPdfReader
+                                    onOpenReader = onOpenPdfReader,
+                                    readOnly = true
                                 )
                             }
                             TextBlockKind.COLUMNS_2, TextBlockKind.COLUMNS_3 -> {
@@ -359,6 +393,17 @@ fun DocumentReaderView(
                                 val texts = TextEditing.normalizeColumnTexts(block.columns, count)
                                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     for (i in 0 until count) {
+                                        val colSpans = block.columnSpans.getOrElse(i) { emptyList() }
+                                        val colAnnotated = remember(texts[i], colSpans, docTheme.linkColor, docTheme.elevatedSurface) {
+                                            buildReaderAnnotatedString(
+                                                text = texts[i],
+                                                spans = colSpans,
+                                                linkColor = docTheme.linkColor,
+                                                codeBg = docTheme.elevatedSurface,
+                                                onLinkClick = { url -> runCatching { uriHandler.openUri(url) } },
+                                                onWikilinkClick = onOpenLinkedDoc
+                                            )
+                                        }
                                         Surface(
                                             shape = RoundedCornerShape(8.dp),
                                             color = docTheme.elevatedSurface.copy(alpha = 0.4f),
@@ -366,7 +411,7 @@ fun DocumentReaderView(
                                             modifier = Modifier.weight(weights[i])
                                         ) {
                                             Text(
-                                                texts[i],
+                                                colAnnotated,
                                                 style = MaterialTheme.typography.bodyMedium.copy(fontFamily = docTheme.editorFontFamily),
                                                 color = baseFg,
                                                 modifier = Modifier.padding(10.dp)
@@ -375,7 +420,50 @@ fun DocumentReaderView(
                                     }
                                 }
                             }
-                            TextBlockKind.TOC -> Unit
+                            TextBlockKind.TOC -> {
+                                Surface(
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = docTheme.elevatedSurface.copy(alpha = 0.5f),
+                                    border = BorderStroke(1.dp, docTheme.hairlineBorder),
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)
+                                ) {
+                                    Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                        Text(
+                                            "Table of contents",
+                                            style = MaterialTheme.typography.labelLarge.copy(fontFamily = docTheme.chromeFontFamily),
+                                            color = docTheme.bodyTextColor,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(bottom = 4.dp)
+                                        )
+                                        if (headings.isEmpty()) {
+                                            Text(
+                                                "No headings yet.",
+                                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = docTheme.chromeFontFamily),
+                                                color = docTheme.mutedTextColor
+                                            )
+                                        } else {
+                                            headings.forEach { heading ->
+                                                val level = TextEditing.headingLevel(heading.kind) ?: 1
+                                                TextButton(
+                                                    onClick = { jumpToBlock(heading.id) },
+                                                    contentPadding = PaddingValues(
+                                                        start = ((level - 1) * 12 + 4).dp,
+                                                        end = 6.dp,
+                                                        top = 2.dp,
+                                                        bottom = 2.dp
+                                                    )
+                                                ) {
+                                                    Text(
+                                                        heading.text.ifBlank { "Untitled heading" },
+                                                        color = docTheme.linkColor,
+                                                        style = MaterialTheme.typography.labelMedium.copy(fontFamily = docTheme.editorFontFamily)
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             TextBlockKind.TEXT -> Text(
                                 annotated,
                                 style = MaterialTheme.typography.bodyLarge.copy(fontFamily = docTheme.editorFontFamily, textAlign = align),
@@ -402,6 +490,7 @@ fun DocumentReaderView(
                     Spacer(Modifier.height(48.dp))
                 }
             }
+        }
         }
     }
 }

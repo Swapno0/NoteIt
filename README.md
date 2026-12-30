@@ -7,7 +7,7 @@ A Flexcil- and Notion-inspired native Android handwriting & PDF note-taking app 
 - **Notion-style structured blocks & page templates**: Headings (H1–H3), Callouts with optional emoji icons, Quotes, interactive Tabs, 2/3-Column boards, collapsible Toggles, 10-color Notion backgrounds, and 6 one-tap page templates (**Study Guide**, **Meeting Notes**, **Cornell + Callouts**, **3-Column Board**, **Tabbed Project Hub**, **Reading & Quotes**).
 - **Flexcil-style Split Screen & Floating Popup Notes**: Open two notes side-by-side (or two pages of the same notebook), mirror **Live Synced Blocks** across files, and create clickable **Jump-Back Reference Links** (`↗ Source · p.X`). The secondary pane has its own light and dark modes. Fullscreen hides its toolbar.
 - **PDF import, annotation & export**: Annotate multi-page PDFs and export/share crisp vector-rendered PDFs.
-- **Google Drive sync** keeps editable notebooks, documents, folders, original PDF backgrounds, presets, and synced blocks in private Drive app data. Use the export or share action to make a readable PDF.
+- **Google Drive sync** keeps editable notebooks, typed documents, folders, original PDF backgrounds, databases, calendar events, presets, and synced blocks in private Drive app data (`appDataFolder`, with `drive.file` used only for legacy migration / user-created visible exports). Use the export or share action to make a readable PDF.
 - **Built-in GitHub Releases updater**: Check, download, and install updates right from **Settings → App Updates**.
 
 ## Build Locally

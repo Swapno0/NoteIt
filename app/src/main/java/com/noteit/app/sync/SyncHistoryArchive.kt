@@ -46,6 +46,7 @@ data class SyncHistoryCompactionPlan(
 object SyncHistoryArchive {
     const val COMPACTION_THRESHOLD = 50
     const val MAX_DELETES_PER_PASS = 50
+    const val DEFAULT_LOOSE_DELETE_GRACE_MS = 7L * 24L * 60L * 60L * 1000L
 
     private val json = Json {
         ignoreUnknownKeys = true
@@ -138,8 +139,11 @@ object SyncHistoryArchive {
         hasDuplicateRemoteArchives: Boolean = false,
         threshold: Int = COMPACTION_THRESHOLD,
         maxDeletesPerPass: Int = MAX_DELETES_PER_PASS,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = System.currentTimeMillis(),
+        minLooseDeleteAgeMs: Long = 0L
     ): SyncHistoryCompactionPlan {
+        fun isOldEnoughToDelete(item: RemoteDriveItem): Boolean =
+            minLooseDeleteAgeMs <= 0L || item.modifiedTimeMs <= 0L || (nowMs - item.modifiedTimeMs) >= minLooseDeleteAgeMs
         val notebookEntriesById = LinkedHashMap<String, MutableList<Pair<RemoteDriveItem, NotebookEvent>>>()
         val docPurgeEntries = mutableListOf<Pair<RemoteDriveItem, String>>()
         val dbPurgeEntries = mutableListOf<Pair<RemoteDriveItem, String>>()
@@ -237,6 +241,7 @@ object SyncHistoryArchive {
             val merged = merge(currentArchive, delta, updatedAt = maxOf(currentArchive.updatedAt, nowMs))
             val toDelete = (alreadyArchivedItems + newlyCompactableItems)
                 .distinctBy { it.id }
+                .filter(::isOldEnoughToDelete)
                 .take(maxDeletesPerPass.coerceAtLeast(0))
             SyncHistoryCompactionPlan(
                 shouldUploadArchive = true,
@@ -248,6 +253,7 @@ object SyncHistoryArchive {
         } else {
             val toDelete = alreadyArchivedItems
                 .distinctBy { it.id }
+                .filter(::isOldEnoughToDelete)
                 .take(maxDeletesPerPass.coerceAtLeast(0))
             SyncHistoryCompactionPlan(
                 shouldUploadArchive = false,

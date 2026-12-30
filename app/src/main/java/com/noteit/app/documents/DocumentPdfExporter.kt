@@ -23,6 +23,7 @@ import android.text.style.TypefaceSpan
 import android.text.style.UnderlineSpan
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.theme.ThemeTypefaces
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -51,6 +52,8 @@ class DocumentPdfExporter(
                 Renderer(pdfDoc, document, store, fontTag).render()
                 pdfDoc.writeTo(outputStream)
                 true
+            } catch (ce: CancellationException) {
+                throw ce
             } catch (_: Throwable) {
                 false
             } finally {
@@ -67,6 +70,9 @@ class DocumentPdfExporter(
         val outFile = File(exportDir, fileName)
         val ok = try {
             BufferedOutputStream(outFile.outputStream()).use { exportToStream(document, it, fontTag) }
+        } catch (ce: CancellationException) {
+            outFile.delete()
+            throw ce
         } catch (_: Throwable) {
             false
         }
@@ -101,6 +107,8 @@ class DocumentPdfExporter(
         private val coverColor = colorArgb(document.coverColor) ?: DEFAULT_BLUE
         private val sansTypeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
         private val sansBoldTypeface = ThemeTypefaces.resolve(Typeface.BOLD, fontTag)
+        private val sansItalicTypeface = ThemeTypefaces.resolve(Typeface.ITALIC, fontTag)
+        private var exportedBlocks: List<TextBlock> = emptyList()
 
         private val rectPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -124,6 +132,7 @@ class DocumentPdfExporter(
             drawHeader()
 
             val blocks = prepareBlocksForExport(document.blocks)
+            exportedBlocks = blocks
             for (block in blocks) {
                 renderBlock(block)
             }
@@ -227,7 +236,7 @@ class DocumentPdfExporter(
                 ) { x, y ->
                     markerPaint.textSize = BODY_TEXT_SIZE
                     markerPaint.color = colorArgb(block.textColor) ?: TEXT_PRIMARY
-                    val label = "${TextEditing.number(document.blocks, block.id)}."
+                    val label = "${TextEditing.number(exportedBlocks, block.id)}."
                     canvas.drawText(label, x, y + BODY_TEXT_SIZE * 0.95f, markerPaint)
                 }
                 TextBlockKind.TODO -> renderListBlock(
@@ -441,9 +450,10 @@ class DocumentPdfExporter(
                             }
                             val decodeOpts = BitmapFactory.Options().apply {
                                 inSampleSize = sample
-                                inPreferredConfig = Bitmap.Config.RGB_565
+                                inPreferredConfig = Bitmap.Config.ARGB_8888
                             }
-                            bitmap = BitmapFactory.decodeFile(imgFile.absolutePath, decodeOpts)
+                            val decoded = BitmapFactory.decodeFile(imgFile.absolutePath, decodeOpts)
+                            bitmap = decoded?.let { applyExifOrientation(imgFile, it) }
                             val bmp = bitmap
                             if (bmp != null && !bmp.isRecycled) {
                                 val (drawW, drawH) = computeImageDrawSize(
@@ -498,25 +508,56 @@ class DocumentPdfExporter(
             }
         }
 
+        private fun applyExifOrientation(file: File, source: Bitmap): Bitmap {
+            val orientation = runCatching {
+                android.media.ExifInterface(file.absolutePath).getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL
+                )
+            }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+            val matrix = android.graphics.Matrix()
+            when (orientation) {
+                android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+                android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+                android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+                android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+                android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+                android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                    matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+                }
+                android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                    matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+                }
+                else -> return source
+            }
+            return try {
+                val rotated = Bitmap.createBitmap(source, 0, 0, source.width, source.height, matrix, true)
+                if (rotated !== source) source.recycle()
+                rotated
+            } catch (_: Throwable) {
+                source
+            }
+        }
+
         private fun renderQuoteBlock(block: TextBlock) {
             val indent = computeIndent(block.depth)
             val left = MARGIN_X + indent
             val textWidth = (CONTENT_WIDTH - indent - 12f).coerceAtLeast(140f)
             val paint = makeTextPaint(size = BODY_TEXT_SIZE, color = TEXT_MUTED, bold = false).apply {
-                typeface = ThemeTypefaces.resolve(Typeface.ITALIC, ThemeTypefaces.currentFontTag)
+                typeface = sansItalicTypeface
             }
             val layout = buildStaticLayout(buildSpannedText(block.text, block.spans), paint, textWidth.toInt(), lineSpacingMult = 1.3f)
-            val h = layout.height.toFloat()
-            ensureSpace(h + 8f)
-            rectPaint.color = DEFAULT_BLUE
-            canvas.drawRect(left, cursorY + 2f, left + 2.5f, cursorY + 2f + h, rectPaint)
             drawPaginatedLayout(
                 layout = layout,
                 x = left + 10f,
                 width = textWidth,
                 blockBgColor = null,
                 leadingTopMargin = 2f,
-                trailingBottomMargin = 6f
+                trailingBottomMargin = 6f,
+                onSliceDrawn = { top, bottom ->
+                    rectPaint.color = DEFAULT_BLUE
+                    canvas.drawRect(left, top, left + 2.5f, bottom, rectPaint)
+                }
             )
         }
 
@@ -748,7 +789,8 @@ class DocumentPdfExporter(
             bgPadY: Float = 0f,
             leadingTopMargin: Float = 0f,
             trailingBottomMargin: Float = 0f,
-            firstSlicePrefix: ((y: Float) -> Unit)? = null
+            firstSlicePrefix: ((y: Float) -> Unit)? = null,
+            onSliceDrawn: ((sliceTop: Float, sliceBottom: Float) -> Unit)? = null
         ) {
             if (layout.lineCount == 0) return
             cursorY += leadingTopMargin
@@ -787,6 +829,7 @@ class DocumentPdfExporter(
                 if (isFirstSlice && firstSlicePrefix != null) {
                     firstSlicePrefix(contentTop)
                 }
+                onSliceDrawn?.invoke(contentTop, contentTop + sliceHeight)
 
                 canvas.save()
                 canvas.clipRect(x - 1f, contentTop, x + width + 1f, contentTop + sliceHeight)
@@ -835,14 +878,12 @@ class DocumentPdfExporter(
                 if (style != Typeface.NORMAL) {
                     builder.setSpan(StyleSpan(style), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
+                val isLink = !span.linkUrl.isNullOrBlank() || !span.linkedDocId.isNullOrBlank()
                 val fg = colorArgb(span.color)
-                if (fg != null) {
-                    builder.setSpan(ForegroundColorSpan(fg), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                } else if (!span.linkUrl.isNullOrBlank()) {
-                    builder.setSpan(ForegroundColorSpan(DEFAULT_BLUE), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    builder.setSpan(UnderlineSpan(), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (fg != null || isLink) {
+                    builder.setSpan(ForegroundColorSpan(fg ?: DEFAULT_BLUE), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
-                if (span.underline) {
+                if (span.underline || isLink) {
                     builder.setSpan(UnderlineSpan(), span.start, span.end, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                 }
                 if (span.strikethrough) {

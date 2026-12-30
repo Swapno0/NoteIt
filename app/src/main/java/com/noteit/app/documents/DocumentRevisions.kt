@@ -5,8 +5,23 @@ import com.noteit.app.sync.RemoteDriveItem
 /** Revision graph metadata is small; content is fetched only for current heads. */
 internal object DocumentRevisions {
     const val PURGE_KIND = "document_purge"
+    const val MAX_MERGE_PARENTS = 4
 
     fun purgeFileName(docId: String): String = "document.$docId.PURGE.json"
+
+    fun boundedParentSegment(headRevisions: List<String>, maxParents: Int = MAX_MERGE_PARENTS): String {
+        val cleaned = headRevisions.map { it.trim() }.filter { it.isNotBlank() && it != "root" }.distinct()
+        if (cleaned.isEmpty()) return "root"
+        val bounded = if (cleaned.size > maxParents.coerceAtLeast(1)) {
+            cleaned.takeLast(maxParents.coerceAtLeast(1))
+        } else cleaned
+        return bounded.joinToString("+")
+    }
+
+    fun conflictCopyTitle(baseTitle: String, suffix: String): String {
+        val clean = baseTitle.trimEnd()
+        return if (clean.endsWith(suffix)) clean else "$clean$suffix"
+    }
 
     fun parsePurgeDocId(name: String, itemKind: String?, noteItId: String?): String? {
         if (itemKind == PURGE_KIND && !noteItId.isNullOrBlank()) return noteItId

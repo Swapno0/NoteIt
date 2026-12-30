@@ -565,16 +565,47 @@ fun CalendarScreen(
     }
 
     confirmDeleteDeviceEvent?.let { ev ->
-        ConfirmDeleteDialog(
-            title = "Delete Calendar Event?",
-            message = "Delete \"${ev.title}\" from ${ev.calendarName}?",
-            onConfirm = {
-                viewModel.deleteDeviceCalendarEvent(ev.eventId)
-                confirmDeleteDeviceEvent = null
-                viewingDeviceEvent = null
-            },
-            onDismiss = { confirmDeleteDeviceEvent = null }
-        )
+        if (ev.isRecurring) {
+            AlertDialog(
+                onDismissRequest = { confirmDeleteDeviceEvent = null },
+                title = { Text("Delete Repeating Event?") },
+                text = { Text("\"${ev.title}\" is a recurring event in ${ev.calendarName}.") },
+                confirmButton = {
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        TextButton(onClick = {
+                            viewModel.deleteDeviceCalendarOccurrence(ev)
+                            confirmDeleteDeviceEvent = null
+                            viewingDeviceEvent = null
+                        }) {
+                            Text("This event only")
+                        }
+                        TextButton(onClick = {
+                            viewModel.deleteDeviceCalendarEvent(ev.eventId)
+                            confirmDeleteDeviceEvent = null
+                            viewingDeviceEvent = null
+                        }) {
+                            Text("Entire series", color = MaterialTheme.colorScheme.error)
+                        }
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { confirmDeleteDeviceEvent = null }) {
+                        Text("Cancel")
+                    }
+                }
+            )
+        } else {
+            ConfirmDeleteDialog(
+                title = "Delete Calendar Event?",
+                message = "Delete \"${ev.title}\" from ${ev.calendarName}?",
+                onConfirm = {
+                    viewModel.deleteDeviceCalendarEvent(ev.eventId)
+                    confirmDeleteDeviceEvent = null
+                    viewingDeviceEvent = null
+                },
+                onDismiss = { confirmDeleteDeviceEvent = null }
+            )
+        }
     }
 }
 
@@ -596,7 +627,7 @@ private fun MonthCalendarView(
     val firstDay = ym.atDay(1)
     val offset = (firstDay.dayOfWeek.value + 1) % 7
     val totalDays = ym.lengthOfMonth()
-    val today = LocalDate.now()
+    val today = LocalDate.ofEpochDay(state.todayEpochDay)
 
     val grid: @Composable () -> Unit = {
         Column(modifier = Modifier.padding(10.dp)) {
@@ -774,7 +805,7 @@ private fun WeekTimelineView(
 ) {
     val weekStart = state.anchorDate.with(TemporalAdjusters.previousOrSame(DayOfWeek.SATURDAY))
     val days = (0..6).map { weekStart.plusDays(it.toLong()) }
-    val today = LocalDate.now()
+    val today = LocalDate.ofEpochDay(state.todayEpochDay)
     val hourHeightDp = 52.dp
     val selectedDayItems = state.itemsByDay[state.selectedDate.toEpochDay()].orEmpty()
     val allDayItems = selectedDayItems.filter { it.isAllDay }

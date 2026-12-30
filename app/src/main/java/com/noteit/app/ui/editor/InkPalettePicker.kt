@@ -332,6 +332,7 @@ private fun SpectrumField(
 @Composable
 private fun PageEyedropper(onPicked: (Long) -> Unit, onCancel: () -> Unit) {
     val window = LocalActivity.current?.window
+    val latestOnPicked by rememberUpdatedState(onPicked)
     var origin by remember { mutableStateOf(Offset.Zero) }
     var busy by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf(false) }
@@ -345,7 +346,7 @@ private fun PageEyedropper(onPicked: (Long) -> Unit, onCancel: () -> Unit) {
                         busy = true
                         samplePagePixel(window, origin + position) { color ->
                             busy = false
-                            if (color == null) error = true else onPicked(color)
+                            if (color == null) error = true else latestOnPicked(color)
                         }
                     }
                 }

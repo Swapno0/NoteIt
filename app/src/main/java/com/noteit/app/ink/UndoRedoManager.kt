@@ -266,7 +266,7 @@ class UndoRedoManager(
     fun trimToBytes(targetBytes: Int) {
         val limit = targetBytes.coerceAtLeast(0).toLong()
         while (currentBytes > limit && redoStack.isNotEmpty()) {
-            val evicted = redoStack.removeLast()
+            val evicted = redoStack.removeFirst()
             currentBytes = (currentBytes - evicted.bytes).coerceAtLeast(0L)
         }
         while (currentBytes > limit && undoStack.size > 1) {

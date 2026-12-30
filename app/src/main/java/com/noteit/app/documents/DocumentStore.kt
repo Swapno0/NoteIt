@@ -18,8 +18,17 @@ class DocumentStore(context: Context) {
     val root = File(context.filesDir, "documents").apply { mkdirs() }
     val attachments = File(root, "attachments").apply { mkdirs() }
     val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(1))
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val storeDispatcher = Dispatchers.IO.limitedParallelism(1)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val indexDispatcher = Dispatchers.Default.limitedParallelism(1)
+    val scope = CoroutineScope(SupervisorJob() + storeDispatcher)
+    private val indexScope = CoroutineScope(SupervisorJob() + indexDispatcher)
     private val mutex = Mutex()
+    private val indexMutex = Mutex()
+    private val syncPrefsLock = Any()
+    private val pendingSaveLock = Any()
+    private var lastPendingSaveJob: Job? = null
     val summaries = MutableStateFlow<List<DocumentSummary>>(emptyList())
     val index = MutableStateFlow(DocumentIndexSnapshot.EMPTY)
     val loaded = MutableStateFlow(false)
@@ -48,71 +57,130 @@ class DocumentStore(context: Context) {
         folderId = folderId,
         coverColor = coverColor,
         updatedAt = updatedAt,
-        syncedRevision = syncPrefs.getString("base-$id", null),
+        syncedRevision = synchronized(syncPrefsLock) { syncPrefs.getString("base-$id", null) },
         favorite = favorite,
         tags = tags
     )
 
+    suspend fun clearSyncState() = withContext(storeDispatcher) {
+        mutex.withLock {
+            synchronized(syncPrefsLock) {
+                val editor = syncPrefs.edit()
+                syncPrefs.all.keys.forEach { key ->
+                    if (key.startsWith("base-") || key.startsWith("history-") || key == "purged_doc_ids") {
+                        editor.remove(key)
+                    }
+                }
+                editor.commit()
+            }
+            summaries.value = summaries.value.map { it.copy(syncedRevision = null) }
+        }
+    }
+
     // Serialize acknowledgements with saves so an older upload cannot mark newer edits synced.
-    suspend fun recordSyncedRevision(id: String, revision: String?) {
+    suspend fun recordSyncedRevision(id: String, revision: String?) = withContext(storeDispatcher) {
         mutex.withLock {
             val key = "base-$id"
-            if (syncPrefs.getString(key, null) == revision) return
-            syncPrefs.edit().putString(key, revision).commit()
+            val changed = synchronized(syncPrefsLock) {
+                if (syncPrefs.getString(key, null) == revision) false
+                else {
+                    syncPrefs.edit().putString(key, revision).commit()
+                    true
+                }
+            }
+            if (!changed) return@withLock
             summaries.value = summaries.value.map {
                 if (it.id == id) it.copy(syncedRevision = revision) else it
             }
         }
     }
 
-    suspend fun load(id: String): TextDocument = withContext(Dispatchers.IO) {
-        mutex.withLock { json.decodeFromString<TextDocument>(AtomicFile(file(id)).openRead().bufferedReader().use { it.readText() }) }
+    private fun loadLocked(id: String): TextDocument =
+        json.decodeFromString<TextDocument>(AtomicFile(file(id)).openRead().bufferedReader().use { it.readText() })
+
+    private fun saveLocked(doc: TextDocument) {
+        val atomic = AtomicFile(file(doc.id))
+        val stream = atomic.startWrite()
+        try { stream.write(json.encodeToString(doc).toByteArray()); atomic.finishWrite(stream) }
+        catch (e: Exception) { atomic.failWrite(stream); throw e }
+        recordKnownRevision(doc.id, doc.revision)
+        val summary = doc.toSummary()
+        summaries.value = (summaries.value.filterNot { it.id == doc.id } + summary).sortedBy { it.title.lowercase() }
+        indexScope.launch {
+            indexMutex.withLock {
+                indexBuilder.putIfChanged(doc)?.let { index.value = it }
+            }
+        }
     }
-    fun recordKnownRevision(docId: String, revision: String) {
+
+    suspend fun load(id: String): TextDocument = withContext(storeDispatcher) {
+        mutex.withLock { loadLocked(id) }
+    }
+    fun recordKnownRevision(docId: String, revision: String) = synchronized(syncPrefsLock) {
         val key = "history-$docId"
         val updated = DocumentRevisions.appendHistory(syncPrefs.getString(key, null), revision)
         syncPrefs.edit().putString(key, updated).commit()
     }
-    fun knownRevisions(docId: String): Set<String> =
+    fun knownRevisions(docId: String): Set<String> = synchronized(syncPrefsLock) {
         DocumentRevisions.parseHistory(syncPrefs.getString("history-$docId", null))
+    }
     fun existingDocumentIds(): Set<String> =
         root.listFiles { f -> isDocumentJsonFile(f) }
             ?.mapTo(HashSet()) { it.nameWithoutExtension }
             .orEmpty()
-    fun purgedIds(): Set<String> =
+    fun purgedIds(): Set<String> = synchronized(syncPrefsLock) {
         DocumentRevisions.parsePurgedIds(syncPrefs.getString("purged_doc_ids", null))
-    fun markPurged(id: String) {
+    }
+    fun markPurged(id: String) = synchronized(syncPrefsLock) {
         val updated = DocumentRevisions.appendPurgedId(syncPrefs.getString("purged_doc_ids", null), id)
         syncPrefs.edit().putString("purged_doc_ids", updated).commit()
     }
-    suspend fun prunePurgedIds(archivedIds: Set<String>) = withContext(Dispatchers.IO) {
+    suspend fun prunePurgedIds(archivedIds: Set<String>) = withContext(storeDispatcher) {
         if (archivedIds.isEmpty()) return@withContext
         mutex.withLock {
-            val existing = purgedIds()
-            val remaining = existing - archivedIds
-            if (remaining.size != existing.size) {
-                syncPrefs.edit().apply {
-                    if (remaining.isEmpty()) {
-                        remove("purged_doc_ids")
-                    } else {
-                        putString("purged_doc_ids", remaining.joinToString("\n"))
-                    }
-                }.commit()
+            synchronized(syncPrefsLock) {
+                val existing = purgedIds()
+                val remaining = existing - archivedIds
+                if (remaining.size != existing.size) {
+                    syncPrefs.edit().apply {
+                        if (remaining.isEmpty()) {
+                            remove("purged_doc_ids")
+                        } else {
+                            putString("purged_doc_ids", remaining.joinToString("\n"))
+                        }
+                    }.commit()
+                }
             }
         }
     }
-    suspend fun save(doc: TextDocument, notify: Boolean = true) = withContext(Dispatchers.IO) {
-        mutex.withLock {
-            val atomic = AtomicFile(file(doc.id))
-            val stream = atomic.startWrite()
-            try { stream.write(json.encodeToString(doc).toByteArray()); atomic.finishWrite(stream) }
-            catch (e: Exception) { atomic.failWrite(stream); throw e }
-            recordKnownRevision(doc.id, doc.revision)
-            val summary = doc.toSummary()
-            summaries.value = (summaries.value.filterNot { it.id == doc.id } + summary).sortedBy { it.title.lowercase() }
-            index.value = indexBuilder.put(doc)
+    suspend fun save(doc: TextDocument, notify: Boolean = true) {
+        withContext(storeDispatcher) {
+            mutex.withLock { saveLocked(doc) }
         }
         if (notify) onChanged()
+    }
+    /** Atomically loads, transforms, and persists a document under [mutex] with no unlock gap. */
+    suspend fun updateDocument(
+        id: String,
+        notify: Boolean = true,
+        notifyHistory: Boolean = false,
+        transform: (TextDocument) -> TextDocument?
+    ): TextDocument? {
+        val saved = withContext(storeDispatcher) {
+            mutex.withLock {
+                val f = runCatching { file(id) }.getOrNull() ?: return@withLock null
+                if (!f.exists()) return@withLock null
+                val existing = loadLocked(id)
+                val next = transform(existing) ?: return@withLock null
+                saveLocked(next)
+                next
+            }
+        }
+        if (saved != null) {
+            if (notifyHistory) onHistoryChanged()
+            else if (notify) onChanged()
+        }
+        return saved
     }
     suspend fun createDocument(folderId: String? = null, title: String = "Untitled document"): TextDocument {
         val doc = TextDocument(title = title, folderId = folderId)
@@ -120,130 +188,178 @@ class DocumentStore(context: Context) {
         return doc
     }
     suspend fun moveDocument(id: String, folderId: String?) {
-        val existing = load(id)
-        save(
+        updateDocument(id) { existing ->
             existing.copy(
                 folderId = folderId,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
             )
-        )
+        }
     }
     suspend fun moveDocuments(ids: Collection<String>, folderId: String?): Int {
         var moved = 0
-        for (id in ids.distinct()) {
-            val f = runCatching { file(id) }.getOrNull() ?: continue
-            if (!f.exists()) continue
-            val existing = runCatching { load(id) }.getOrNull() ?: continue
-            if (existing.deleted || existing.folderId == folderId) continue
-            save(
-                existing.copy(
-                    folderId = folderId,
-                    revision = UUID.randomUUID().toString(),
-                    updatedAt = System.currentTimeMillis()
-                ),
-                notify = false
-            )
-            moved++
+        withContext(storeDispatcher) {
+            mutex.withLock {
+                for (id in ids.distinct()) {
+                    val f = runCatching { file(id) }.getOrNull() ?: continue
+                    if (!f.exists()) continue
+                    val existing = runCatching { loadLocked(id) }.getOrNull() ?: continue
+                    if (existing.deleted || existing.folderId == folderId) continue
+                    saveLocked(
+                        existing.copy(
+                            folderId = folderId,
+                            revision = UUID.randomUUID().toString(),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    moved++
+                }
+            }
         }
         if (moved > 0) onChanged()
         return moved
     }
     suspend fun deleteDocument(id: String) {
-        val existing = load(id)
-        save(
+        updateDocument(id, notify = false, notifyHistory = true) { existing ->
             existing.copy(
                 deleted = true,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
-            ),
-            notify = false
-        )
-        onHistoryChanged()
+            )
+        }
     }
     suspend fun deleteDocuments(ids: Collection<String>): Int {
         var trashed = 0
-        for (id in ids.distinct()) {
-            val f = runCatching { file(id) }.getOrNull() ?: continue
-            if (!f.exists()) continue
-            val existing = runCatching { load(id) }.getOrNull() ?: continue
-            if (existing.deleted) continue
-            save(
-                existing.copy(
-                    deleted = true,
-                    revision = UUID.randomUUID().toString(),
-                    updatedAt = System.currentTimeMillis()
-                ),
-                notify = false
-            )
-            trashed++
+        withContext(storeDispatcher) {
+            mutex.withLock {
+                for (id in ids.distinct()) {
+                    val f = runCatching { file(id) }.getOrNull() ?: continue
+                    if (!f.exists()) continue
+                    val existing = runCatching { loadLocked(id) }.getOrNull() ?: continue
+                    if (existing.deleted) continue
+                    saveLocked(
+                        existing.copy(
+                            deleted = true,
+                            revision = UUID.randomUUID().toString(),
+                            updatedAt = System.currentTimeMillis()
+                        )
+                    )
+                    trashed++
+                }
+            }
         }
         if (trashed > 0) onHistoryChanged()
         return trashed
     }
     suspend fun toggleFavorite(id: String): Boolean {
-        val existing = load(id)
-        val next = !existing.favorite
-        save(
+        val updated = updateDocument(id) { existing ->
             existing.copy(
-                favorite = next,
+                favorite = !existing.favorite,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
             )
-        )
-        return next
+        } ?: error("Document not found: $id")
+        return updated.favorite
     }
     suspend fun duplicateDocument(id: String): TextDocument {
-        val existing = load(id)
-        val baseTitle = existing.title.ifBlank { "Untitled document" }
-        val copy = existing.copy(
-            id = UUID.randomUUID().toString(),
-            title = "$baseTitle (Copy)",
-            deleted = false,
-            revision = UUID.randomUUID().toString(),
-            updatedAt = System.currentTimeMillis()
-        )
-        save(copy)
-        return copy
-    }
-    suspend fun reparentDocumentsFromFolder(deletedFolderId: String, targetFolderId: String?) {
-        val matchingIds = summaries.value.filter { it.folderId == deletedFolderId }.map { it.id }
-        for (docId in matchingIds) {
-            runCatching {
-                val existing = load(docId)
-                if (existing.folderId == deletedFolderId) {
-                    save(
-                        existing.copy(
-                            folderId = targetFolderId,
-                            revision = UUID.randomUUID().toString(),
-                            updatedAt = System.currentTimeMillis()
-                        )
+        val copy = withContext(storeDispatcher) {
+            mutex.withLock {
+                val existing = loadLocked(id)
+                val baseTitle = existing.title.ifBlank { "Untitled document" }
+                val remappedAttachments = LinkedHashMap<String, String>()
+                val copiedFiles = mutableListOf<File>()
+                try {
+                    for (name in existing.blocks.mapNotNull { it.attachment }.distinct()) {
+                        val src = runCatching { attachment(name) }.getOrNull() ?: continue
+                        if (!src.isFile) continue
+                        val ext = src.extension.lowercase()
+                        val newName = "${UUID.randomUUID()}.$ext"
+                        val dest = attachment(newName)
+                        val tmp = File(attachments, "$newName.tmp")
+                        try {
+                            src.inputStream().buffered().use { input ->
+                                tmp.outputStream().buffered().use { output -> input.copyTo(output) }
+                            }
+                            if (!tmp.renameTo(dest)) {
+                                tmp.copyTo(dest, overwrite = true)
+                                tmp.delete()
+                            }
+                        } finally {
+                            if (tmp.exists()) tmp.delete()
+                        }
+                        copiedFiles.add(dest)
+                        remappedAttachments[name] = newName
+                    }
+                    val dupBlocks = if (remappedAttachments.isEmpty()) existing.blocks else {
+                        existing.blocks.map { block ->
+                            val oldName = block.attachment
+                            if (oldName != null && oldName in remappedAttachments) {
+                                block.copy(attachment = remappedAttachments.getValue(oldName))
+                            } else block
+                        }
+                    }
+                    val dup = existing.copy(
+                        id = UUID.randomUUID().toString(),
+                        title = "$baseTitle (Copy)",
+                        blocks = dupBlocks,
+                        deleted = false,
+                        revision = UUID.randomUUID().toString(),
+                        updatedAt = System.currentTimeMillis()
                     )
+                    saveLocked(dup)
+                    dup
+                } catch (t: Throwable) {
+                    copiedFiles.forEach { runCatching { it.delete() } }
+                    throw t
                 }
             }
         }
+        onChanged()
+        return copy
+    }
+    suspend fun reparentDocumentsFromFolder(deletedFolderId: String, targetFolderId: String?) {
+        var changed = false
+        withContext(storeDispatcher) {
+            mutex.withLock {
+                val matchingIds = summaries.value.filter { it.folderId == deletedFolderId }.map { it.id }
+                for (docId in matchingIds) {
+                    runCatching {
+                        val f = file(docId)
+                        if (!f.exists()) return@runCatching
+                        val existing = loadLocked(docId)
+                        if (existing.folderId == deletedFolderId) {
+                            saveLocked(
+                                existing.copy(
+                                    folderId = targetFolderId,
+                                    revision = UUID.randomUUID().toString(),
+                                    updatedAt = System.currentTimeMillis()
+                                )
+                            )
+                            changed = true
+                        }
+                    }
+                }
+            }
+        }
+        if (changed) onChanged()
     }
     suspend fun restoreDocument(id: String, validFolderIds: Set<String>? = null) {
-        if (!file(id).exists()) return
-        val existing = load(id)
-        if (!existing.deleted) return
-        val safeFolderId = if (validFolderIds != null && existing.folderId != null && existing.folderId !in validFolderIds) {
-            null
-        } else {
-            existing.folderId
-        }
-        save(
+        updateDocument(id, notify = false, notifyHistory = true) { existing ->
+            if (!existing.deleted) return@updateDocument null
+            val safeFolderId = if (validFolderIds != null && existing.folderId != null && existing.folderId !in validFolderIds) {
+                null
+            } else {
+                existing.folderId
+            }
             existing.copy(
                 deleted = false,
                 folderId = safeFolderId,
                 revision = UUID.randomUUID().toString(),
                 updatedAt = System.currentTimeMillis()
-            ),
-            notify = false
-        )
-        onHistoryChanged()
+            )
+        }
     }
-    suspend fun referencedAttachmentsExcluding(excludedDocIds: Set<String>): Set<String>? = withContext(Dispatchers.IO) {
+    suspend fun referencedAttachmentsExcluding(excludedDocIds: Set<String>): Set<String>? = withContext(storeDispatcher) {
         mutex.withLock {
             val referenced = HashSet<String>()
             for (f in root.listFiles { f -> isDocumentJsonFile(f) && f.nameWithoutExtension !in excludedDocIds }.orEmpty()) {
@@ -264,7 +380,7 @@ class DocumentStore(context: Context) {
         id: String,
         notify: Boolean = true,
         recordLocalPurge: Boolean = true
-    ) = withContext(Dispatchers.IO) {
+    ) = withContext(storeDispatcher) {
         mutex.withLock {
             val targetFile = file(id)
             val candidateAttachments = if (targetFile.exists()) {
@@ -275,10 +391,16 @@ class DocumentStore(context: Context) {
                 }.getOrDefault(emptySet())
             } else emptySet()
             if (recordLocalPurge) markPurged(id)
-            syncPrefs.edit().remove("base-$id").remove("history-$id").commit()
+            synchronized(syncPrefsLock) {
+                syncPrefs.edit().remove("base-$id").remove("history-$id").commit()
+            }
             if (targetFile.exists()) AtomicFile(targetFile).delete()
             summaries.value = summaries.value.filterNot { it.id == id }
-            index.value = indexBuilder.remove(id)
+            indexScope.launch {
+                indexMutex.withLock {
+                    index.value = indexBuilder.remove(id)
+                }
+            }
             if (candidateAttachments.isNotEmpty()) {
                 val referenced = HashSet<String>()
                 var allReadable = true
@@ -312,18 +434,34 @@ class DocumentStore(context: Context) {
         for (id in trashedIds) deleteDocumentPermanently(id, notify = false)
         onHistoryChanged()
     }
+    /** Blocks until every queued [enqueueSave] has finished writing to disk. */
+    suspend fun flushPendingSaves() {
+        while (true) {
+            val job = synchronized(pendingSaveLock) { lastPendingSaveJob } ?: break
+            job.join()
+            if (synchronized(pendingSaveLock) { lastPendingSaveJob === job }) break
+        }
+        withContext(storeDispatcher) { }
+    }
     /** Runs outside the UI lifecycle, so leaving a tab cannot cancel its last local save. */
     fun enqueueSave(doc: TextDocument, onSaved: (() -> Unit)? = null) {
-        scope.launch {
-            try {
-                save(doc)
-                onSaved?.invoke()
-            } catch (e: Exception) {
-                error.value = "Could not save document: ${e.message}"
+        synchronized(pendingSaveLock) {
+            val prev = lastPendingSaveJob
+            val next = scope.launch {
+                prev?.join()
+                try {
+                    save(doc)
+                    onSaved?.invoke()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    error.value = "Could not save document: ${e.message}"
+                }
             }
+            lastPendingSaveJob = next
         }
     }
-    suspend fun refresh() = withContext(Dispatchers.IO) {
+    suspend fun refresh() = withContext(storeDispatcher) {
         mutex.withLock {
             val purged = purgedIds()
             val loadedDocs = ArrayList<TextDocument>()
@@ -340,24 +478,80 @@ class DocumentStore(context: Context) {
                 } catch (e: Exception) { error.value = "Could not read ${f.name}; original kept"; null }
             }
             summaries.value = list.sortedBy { it.title.lowercase() }
-            index.value = indexBuilder.replaceAll(loadedDocs)
+            indexScope.launch {
+                indexMutex.withLock {
+                    index.value = indexBuilder.replaceAll(loadedDocs)
+                }
+            }
             loaded.value = true
         }
     }
     suspend fun importImage(uri: Uri): String = withContext(Dispatchers.IO) {
         // Decode at a bounded size; never retain a camera-resolution bitmap in the editor.
+        val orientation = runCatching {
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                android.media.ExifInterface(stream).getAttributeInt(
+                    android.media.ExifInterface.TAG_ORIENTATION,
+                    android.media.ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: android.media.ExifInterface.ORIENTATION_NORMAL
+        }.getOrDefault(android.media.ExifInterface.ORIENTATION_NORMAL)
+
         val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
         context.contentResolver.openInputStream(uri)!!.use { android.graphics.BitmapFactory.decodeStream(it, null, bounds) }
         require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Unsupported image" }
         var sample = 1
         while (maxOf(bounds.outWidth, bounds.outHeight) / sample > 1280) sample *= 2
-        val bitmap = context.contentResolver.openInputStream(uri)!!.use {
+        val decoded = context.contentResolver.openInputStream(uri)!!.use {
             android.graphics.BitmapFactory.decodeStream(it, null, android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
         } ?: error("Cannot decode image")
+        val bitmap = applyExifOrientation(decoded, orientation)
         val name = "${UUID.randomUUID()}.jpg"
-        try { attachment(name).outputStream().use { require(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 84, it)) } }
-        finally { bitmap.recycle() }
+        val dest = attachment(name)
+        val temp = File(attachments, "$name.tmp")
+        try {
+            temp.outputStream().use {
+                require(bitmap.compress(android.graphics.Bitmap.CompressFormat.JPEG, 84, it))
+            }
+            check(temp.renameTo(dest)) { "Could not save image attachment" }
+        } catch (e: Throwable) {
+            runCatching { temp.delete() }
+            runCatching { dest.delete() }
+            throw e
+        } finally {
+            bitmap.recycle()
+        }
         name
+    }
+
+    private fun applyExifOrientation(
+        source: android.graphics.Bitmap,
+        orientation: Int
+    ): android.graphics.Bitmap {
+        val matrix = android.graphics.Matrix()
+        when (orientation) {
+            android.media.ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            android.media.ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            android.media.ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            android.media.ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            android.media.ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+            }
+            android.media.ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+            }
+            else -> return source
+        }
+        return try {
+            val rotated = android.graphics.Bitmap.createBitmap(
+                source, 0, 0, source.width, source.height, matrix, true
+            )
+            if (rotated !== source) source.recycle()
+            rotated
+        } catch (_: Throwable) {
+            source
+        }
     }
     suspend fun queryDisplayName(uri: Uri): String? = withContext(Dispatchers.IO) {
         runCatching {
@@ -461,14 +655,20 @@ class DocumentStore(context: Context) {
         if (thumb.exists() && thumb.length() > 0L) return@withContext thumb
         val source = runCatching { attachment(attachmentName) }.getOrNull() ?: return@withContext null
         if (!source.exists()) return@withContext null
+        val tmp = File(thumb.parentFile, "${thumb.name}.${UUID.randomUUID()}.tmp")
         var bitmap: android.graphics.Bitmap? = null
         try {
             android.os.ParcelFileDescriptor.open(source, android.os.ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
                 android.graphics.pdf.PdfRenderer(pfd).use { renderer ->
                     if (renderer.pageCount <= 0) return@withContext null
                     renderer.openPage(0).use { page ->
-                        val maxW = 360
-                        val scale = (maxW.toFloat() / page.width.coerceAtLeast(1)).coerceAtMost(2f)
+                        val maxW = 360f
+                        val maxH = 720f
+                        val scale = minOf(
+                            maxW / page.width.coerceAtLeast(1),
+                            maxH / page.height.coerceAtLeast(1),
+                            2f
+                        )
                         val w = (page.width * scale).toInt().coerceAtLeast(1)
                         val h = (page.height * scale).toInt().coerceAtLeast(1)
                         bitmap = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
@@ -476,7 +676,7 @@ class DocumentStore(context: Context) {
                         val canvas = android.graphics.Canvas(bmp)
                         canvas.drawColor(android.graphics.Color.WHITE)
                         page.render(bmp, null, null, android.graphics.pdf.PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        thumb.outputStream().use { out ->
+                        tmp.outputStream().use { out ->
                             if (!bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 82, out)) {
                                 return@withContext null
                             }
@@ -484,12 +684,16 @@ class DocumentStore(context: Context) {
                     }
                 }
             }
-            thumb.takeIf { it.exists() && it.length() > 0L }
+            if (tmp.exists() && tmp.length() > 0L && tmp.renameTo(thumb)) {
+                thumb.takeIf { it.exists() && it.length() > 0L }
+            } else {
+                null
+            }
         } catch (_: Throwable) {
-            runCatching { thumb.delete() }
             null
         } finally {
             bitmap?.recycle()
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 }

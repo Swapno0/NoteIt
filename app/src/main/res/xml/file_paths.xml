@@ -3,4 +3,5 @@
     <cache-path name="exports" path="exports/" />
     <files-path name="pdfs" path="pdfs/" />
     <files-path name="images" path="images/" />
+    <files-path name="document_attachments" path="documents/attachments/" />
 </paths>

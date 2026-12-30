@@ -19,13 +19,32 @@ class PdfPageCache(
     maxCacheBytes: Int = DEFAULT_MAX_CACHE_BYTES
 ) {
     companion object {
-        const val EXACT_MEASURE_PAGE_LIMIT = 100
+        const val EXACT_MEASURE_PAGE_LIMIT = 2000
         const val DEFAULT_MAX_CACHE_BYTES = 64 * 1024 * 1024 // 64 MB
         private const val MAX_OPEN_HANDLES = 3
+        internal const val MAX_RENDER_HEIGHT_PX = 4096
 
         fun computeRecommendedCacheBytes(memoryClassMb: Int): Int {
             val kb = (memoryClassMb * 1024 / 6).coerceIn(48 * 1024, 112 * 1024)
             return kb * 1024
+        }
+
+        internal fun computeBoundedRenderSize(
+            pageWidth: Int,
+            pageHeight: Int,
+            targetWidthPx: Int
+        ): Pair<Int, Int> {
+            val safeW = pageWidth.coerceAtLeast(1)
+            val safeH = pageHeight.coerceAtLeast(1)
+            val scale = targetWidthPx.toFloat() / safeW.toFloat()
+            var bmpW = targetWidthPx.coerceAtLeast(100)
+            var bmpH = (safeH * scale).toInt().coerceAtLeast(100)
+            if (bmpH > MAX_RENDER_HEIGHT_PX) {
+                val clamp = MAX_RENDER_HEIGHT_PX.toFloat() / bmpH.toFloat()
+                bmpH = MAX_RENDER_HEIGHT_PX
+                bmpW = (bmpW * clamp).toInt().coerceAtLeast(1)
+            }
+            return bmpW to bmpH
         }
     }
 
@@ -42,21 +61,21 @@ class PdfPageCache(
     }
 
     private val rendererLock = Any()
-    private var maxCacheKb = (maxCacheBytes / 1024).coerceAtLeast(16 * 1024)
     @Volatile
-    private var cache = createCache(maxCacheKb)
+    private var maxCacheKb = (maxCacheBytes / 1024).coerceAtLeast(16 * 1024)
+    private val cache = createCache(maxCacheKb)
     private val openHandles = LinkedHashMap<String, OpenPdfHandle>(4, 0.75f, true)
 
-    internal fun cacheKey(pdfFileName: String, pageIndex: Int, targetWidthPx: Int): String =
-        "$pdfFileName:$pageIndex:$targetWidthPx"
+    internal fun cacheKey(pdfFileName: String, lastModified: Long, pageIndex: Int, targetWidthPx: Int): String =
+        "$pdfFileName:$lastModified:$pageIndex:$targetWidthPx"
 
     /**
      * Lock-free O(1) L1 memory lookup safe on the Main thread (never acquires [rendererLock]).
      */
     fun getMemoryCached(pdfFile: File, pageIndex: Int, targetWidthPx: Int): Bitmap? {
         if (pageIndex < 0) return null
-        val c = cache
-        return c.get(cacheKey(pdfFile.name, pageIndex, targetWidthPx))?.takeIf { !it.isRecycled }
+        return cache.get(cacheKey(pdfFile.name, pdfFile.lastModified(), pageIndex, targetWidthPx))
+            ?.takeIf { !it.isRecycled }
     }
 
     /**
@@ -86,18 +105,17 @@ class PdfPageCache(
 
     fun configureCacheCapacity(maxBytes: Int) {
         val targetKb = (maxBytes / 1024).coerceAtLeast(16 * 1024)
-        synchronized(rendererLock) {
-            maxCacheKb = targetKb
-            cache.evictAll()
-            cache = createCache(targetKb)
-        }
+        maxCacheKb = targetKb
+        cache.resize(targetKb)
     }
 
     fun trimMemory(targetFraction: Float) {
         val clamped = targetFraction.coerceIn(0f, 1f)
-        synchronized(rendererLock) {
-            cache.trimToSize((maxCacheKb * clamped).toInt().coerceAtLeast(0))
-        }
+        cache.trimToSize((maxCacheKb * clamped).toInt().coerceAtLeast(0))
+    }
+
+    fun evictMemoryCacheOnly() {
+        cache.evictAll()
     }
 
     private fun closeAllRenderersLocked() {
@@ -173,7 +191,7 @@ class PdfPageCache(
         targetWidthPx: Int = 1200
     ): Bitmap? = withContext(Dispatchers.IO) {
         if (!pdfFile.exists() || pageIndex < 0) return@withContext null
-        val key = cacheKey(pdfFile.name, pageIndex, targetWidthPx)
+        val key = cacheKey(pdfFile.name, pdfFile.lastModified(), pageIndex, targetWidthPx)
         cache.get(key)?.let { if (!it.isRecycled) return@withContext it }
 
         synchronized(rendererLock) {
@@ -182,9 +200,7 @@ class PdfPageCache(
                 val renderer = getOrOpenRendererLocked(pdfFile) ?: return@runCatching null
                 if (pageIndex >= renderer.pageCount) return@runCatching null
                 renderer.openPage(pageIndex).use { page ->
-                    val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val bmpW = targetWidthPx.coerceAtLeast(100)
-                    val bmpH = (page.height * scale).toInt().coerceAtLeast(100)
+                    val (bmpW, bmpH) = computeBoundedRenderSize(page.width, page.height, targetWidthPx)
                     val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -208,14 +224,24 @@ class PdfPageCache(
                 val renderer = getOrOpenRendererLocked(pdfFile) ?: return@runCatching null
                 if (pageIndex >= renderer.pageCount) return@runCatching null
                 renderer.openPage(pageIndex).use { page ->
-                    val scale = targetWidthPx.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                    val bmpW = targetWidthPx.coerceAtLeast(100)
-                    val bmpH = (page.height * scale).toInt().coerceAtLeast(100)
+                    val (bmpW, bmpH) = computeBoundedRenderSize(page.width, page.height, targetWidthPx)
                     val bitmap = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
                     bitmap.eraseColor(Color.WHITE)
                     page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                     bitmap
                 }
+            }.onFailure {
+                openHandles.remove(pdfFile.absolutePath)?.close()
+            }.getOrNull()
+        }
+    }
+
+    suspend fun getPageCount(pdfFile: File): Int? = withContext(Dispatchers.IO) {
+        if (!pdfFile.exists()) return@withContext null
+        synchronized(rendererLock) {
+            runCatching {
+                val renderer = getOrOpenRendererLocked(pdfFile) ?: return@runCatching null
+                renderer.pageCount
             }.onFailure {
                 openHandles.remove(pdfFile.absolutePath)?.close()
             }.getOrNull()
@@ -233,13 +259,15 @@ class PdfPageCache(
                     val dims = if (count <= EXACT_MEASURE_PAGE_LIMIT) {
                         (0 until count).map { i ->
                             renderer.openPage(i).use { page ->
-                                val ratio = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                                val ratio = (page.height.toFloat() / page.width.coerceAtLeast(1).toFloat())
+                                    .coerceIn(0.2f, 5f)
                                 baseW to (baseW * ratio)
                             }
                         }
                     } else {
                         val firstDims = renderer.openPage(0).use { page ->
-                            val ratio = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
+                            val ratio = (page.height.toFloat() / page.width.coerceAtLeast(1).toFloat())
+                                .coerceIn(0.2f, 5f)
                             baseW to (baseW * ratio)
                         }
                         List(count) { firstDims }

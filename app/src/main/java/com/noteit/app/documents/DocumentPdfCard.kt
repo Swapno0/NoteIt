@@ -3,10 +3,7 @@ package com.noteit.app.documents
 import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.Canvas
-import android.graphics.Color as AndroidColor
-import android.graphics.pdf.PdfRenderer
-import android.os.ParcelFileDescriptor
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -44,9 +41,9 @@ import androidx.core.content.FileProvider
 import coil.compose.AsyncImage
 import coil.request.CachePolicy
 import coil.request.ImageRequest
+import com.noteit.app.NoteItApplication
+import com.noteit.app.pdf.PdfPageCache
 import com.noteit.app.ui.theme.LocalDocumentTheme
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -58,6 +55,7 @@ fun DocumentPdfCard(
     onCaptionChange: (String) -> Unit,
     onOpenReader: (attachmentName: String, title: String) -> Unit,
     onDelete: (() -> Unit)? = null,
+    readOnly: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
@@ -76,23 +74,38 @@ fun DocumentPdfCard(
         modifier = modifier.fillMaxWidth().padding(vertical = 4.dp)
     ) {
         if (block.attachment == null) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth().padding(10.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilledTonalButton(
-                    onClick = onPickPdf,
-                    shape = RoundedCornerShape(8.dp),
-                    modifier = Modifier.weight(1f)
+            if (readOnly) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(Icons.Default.PictureAsPdf, null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(8.dp))
-                    Text("Choose PDF")
+                    Icon(Icons.Default.PictureAsPdf, null, tint = docTheme.mutedTextColor, modifier = Modifier.size(18.dp))
+                    Text(
+                        "No PDF attached",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = docTheme.chromeFontFamily),
+                        color = docTheme.mutedTextColor
+                    )
                 }
-                if (onDelete != null) {
-                    IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
-                        Icon(Icons.Default.DeleteOutline, "Remove PDF", tint = docTheme.dangerColor, modifier = Modifier.size(18.dp))
+            } else {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = onPickPdf,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.PictureAsPdf, null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Choose PDF")
+                    }
+                    if (onDelete != null) {
+                        IconButton(onClick = onDelete, modifier = Modifier.size(30.dp)) {
+                            Icon(Icons.Default.DeleteOutline, "Remove PDF", tint = docTheme.dangerColor, modifier = Modifier.size(18.dp))
+                        }
                     }
                 }
             }
@@ -118,7 +131,6 @@ fun DocumentPdfCard(
                             model = ImageRequest.Builder(context)
                                 .data(thumbFile)
                                 .size(240, 320)
-                                .memoryCachePolicy(CachePolicy.DISABLED)
                                 .bitmapConfig(Bitmap.Config.RGB_565)
                                 .build(),
                             contentDescription = "PDF preview",
@@ -135,32 +147,44 @@ fun DocumentPdfCard(
                     }
                 }
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    BasicTextField(
-                        value = block.text,
-                        onValueChange = onCaptionChange,
-                        singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = docTheme.editorFontFamily,
-                            fontWeight = FontWeight.Medium,
-                            color = docTheme.bodyTextColor
-                        ),
-                        cursorBrush = SolidColor(docTheme.linkColor),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .onFocusChanged { if (it.isFocused) onFocused() },
-                        decorationBox = { inner ->
-                            Box {
-                                if (block.text.isEmpty()) {
-                                    Text(
-                                        "PDF attachment",
-                                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = docTheme.editorFontFamily),
-                                        color = docTheme.mutedTextColor
-                                    )
+                    if (readOnly) {
+                        Text(
+                            text = block.text.ifBlank { "PDF attachment" },
+                            style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = docTheme.editorFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                color = if (block.text.isEmpty()) docTheme.mutedTextColor else docTheme.bodyTextColor
+                            ),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    } else {
+                        BasicTextField(
+                            value = block.text,
+                            onValueChange = onCaptionChange,
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = docTheme.editorFontFamily,
+                                fontWeight = FontWeight.Medium,
+                                color = docTheme.bodyTextColor
+                            ),
+                            cursorBrush = SolidColor(docTheme.linkColor),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { if (it.isFocused) onFocused() },
+                            decorationBox = { inner ->
+                                Box {
+                                    if (block.text.isEmpty()) {
+                                        Text(
+                                            "PDF attachment",
+                                            style = MaterialTheme.typography.bodyMedium.copy(fontFamily = docTheme.editorFontFamily),
+                                            color = docTheme.mutedTextColor
+                                        )
+                                    }
+                                    inner()
                                 }
-                                inner()
                             }
-                        }
-                    )
+                        )
+                    }
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -212,35 +236,45 @@ fun DocumentPdfCard(
 }
 
 private fun shareOrOpenPdf(context: Context, file: File, openOnly: Boolean) {
-    if (!file.exists()) return
-    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-    val intent = if (openOnly) {
-        Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, "application/pdf")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
-    } else {
-        Intent(Intent.ACTION_SEND).apply {
-            type = "application/pdf"
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        }
+    if (!file.exists()) {
+        Toast.makeText(context, "PDF file not found", Toast.LENGTH_SHORT).show()
+        return
     }
-    context.startActivity(Intent.createChooser(intent, if (openOnly) "Open PDF" else "Share PDF"))
+    try {
+        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+        val intent = if (openOnly) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, "application/pdf")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_SEND).apply {
+                type = "application/pdf"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+        context.startActivity(Intent.createChooser(intent, if (openOnly) "Open PDF" else "Share PDF"))
+    } catch (e: Throwable) {
+        Toast.makeText(context, "Could not ${if (openOnly) "open" else "share"} PDF: ${e.message ?: "error"}", Toast.LENGTH_SHORT).show()
+    }
 }
 
 /**
- * Built-in lazy PDF reader dialog: opens one PdfRenderer, renders only the currently visible page
- * into a bounded bitmap, supports pinch-to-zoom & pan, and recycles/closes everything on dispose.
+ * Built-in lazy PDF reader dialog backed by the shared [PdfPageCache].
  */
 @Composable
 fun DocumentPdfReaderDialog(
     file: File,
     title: String,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    pdfPageCache: PdfPageCache? = null
 ) {
     val docTheme = LocalDocumentTheme.current
     val context = LocalContext.current
+    val resolvedCache = remember(context, pdfPageCache) {
+        pdfPageCache ?: (context.applicationContext as? NoteItApplication)?.container?.pdfPageCache
+    }
     var pageIndex by remember(file.absolutePath) { mutableIntStateOf(0) }
     var pageCount by remember(file.absolutePath) { mutableIntStateOf(0) }
     var renderedBitmap by remember(file.absolutePath) { mutableStateOf<Bitmap?>(null) }
@@ -249,58 +283,34 @@ fun DocumentPdfReaderDialog(
     var offsetX by remember(pageIndex) { mutableFloatStateOf(0f) }
     var offsetY by remember(pageIndex) { mutableFloatStateOf(0f) }
 
-    val rendererHolder = remember(file.absolutePath) { arrayOfNulls<PdfRenderer>(1) }
-    val pfdHolder = remember(file.absolutePath) { arrayOfNulls<ParcelFileDescriptor>(1) }
-    val renderLock = remember(file.absolutePath) { Any() }
-
-    DisposableEffect(file.absolutePath) {
-        onDispose {
-            val bmp = renderedBitmap
-            renderedBitmap = null
-            synchronized(renderLock) {
-                runCatching { rendererHolder[0]?.close() }
-                runCatching { pfdHolder[0]?.close() }
-                rendererHolder[0] = null
-                pfdHolder[0] = null
+    LaunchedEffect(file.absolutePath, resolvedCache) {
+        loadError = null
+        val cache = resolvedCache
+        if (cache == null) {
+            loadError = "PDF renderer unavailable"
+            return@LaunchedEffect
+        }
+        val count = cache.getPageCount(file)
+        if (count == null) {
+            loadError = if (!file.exists()) "PDF file not found" else "Could not open PDF"
+        } else {
+            pageCount = count
+            if (count > 0 && pageIndex >= count) {
+                pageIndex = count - 1
             }
-            bmp?.recycle()
         }
     }
 
-    LaunchedEffect(file.absolutePath, pageIndex) {
-        val next = withContext(Dispatchers.IO) {
-            synchronized(renderLock) {
-                try {
-                    if (rendererHolder[0] == null) {
-                        val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-                        pfdHolder[0] = pfd
-                        rendererHolder[0] = PdfRenderer(pfd)
-                    }
-                    val renderer = rendererHolder[0] ?: return@withContext null
-                    val total = renderer.pageCount
-                    if (total <= 0) return@withContext 0 to null
-                    val safeIdx = pageIndex.coerceIn(0, total - 1)
-                    renderer.openPage(safeIdx).use { page ->
-                        val maxW = 1440f
-                        val ratio = (maxW / page.width.coerceAtLeast(1)).coerceIn(1f, 2.5f)
-                        val w = (page.width * ratio).toInt().coerceAtLeast(1)
-                        val h = (page.height * ratio).toInt().coerceAtLeast(1)
-                        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-                        Canvas(bmp).drawColor(AndroidColor.WHITE)
-                        page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                        total to bmp
-                    }
-                } catch (e: Throwable) {
-                    loadError = "Could not render PDF: ${e.message}"
-                    null
-                }
-            }
-        }
-        if (next != null) {
-            pageCount = next.first
-            val old = renderedBitmap
-            renderedBitmap = next.second
-            old?.recycle()
+    LaunchedEffect(file.absolutePath, pageIndex, pageCount, resolvedCache) {
+        val cache = resolvedCache ?: return@LaunchedEffect
+        if (pageCount <= 0) return@LaunchedEffect
+        val safeIdx = pageIndex.coerceIn(0, pageCount - 1)
+        val bmp = cache.renderPage(file, safeIdx, targetWidthPx = 1440)
+        if (bmp != null) {
+            loadError = null
+            renderedBitmap = bmp
+        } else {
+            loadError = "Could not render PDF page ${safeIdx + 1}"
         }
     }
 
@@ -310,7 +320,7 @@ fun DocumentPdfReaderDialog(
     ) {
         Surface(
             color = docTheme.editorCanvas,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize().safeDrawingPadding()
         ) {
             Column(Modifier.fillMaxSize()) {
                 Row(

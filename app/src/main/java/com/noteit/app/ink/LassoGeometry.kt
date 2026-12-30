@@ -96,8 +96,33 @@ object LassoGeometry {
     fun findSelectedIds(content: PageContent, polygon: List<Pair<Float, Float>>): SelectionSet {
         if (polygon.size < 3) return SelectionSet()
 
+        var polyMinX = polygon[0].first
+        var polyMaxX = polyMinX
+        var polyMinY = polygon[0].second
+        var polyMaxY = polyMinY
+        for (i in 1 until polygon.size) {
+            val pt = polygon[i]
+            if (pt.first < polyMinX) polyMinX = pt.first
+            if (pt.first > polyMaxX) polyMaxX = pt.first
+            if (pt.second < polyMinY) polyMinY = pt.second
+            if (pt.second > polyMaxY) polyMaxY = pt.second
+        }
+
         val selectedStrokes = content.strokes.filter { stroke ->
-            stroke.points.any { isPointInPolygon(it.x, it.y, polygon) }
+            val pts = stroke.points
+            if (pts.isEmpty()) return@filter false
+            val compact = pts as? com.noteit.app.model.CompactStrokePointList
+            if (compact != null && compact.hasBounds()) {
+                if (compact.boundsRight < polyMinX || compact.boundsLeft > polyMaxX ||
+                    compact.boundsBottom < polyMinY || compact.boundsTop > polyMaxY
+                ) {
+                    return@filter false
+                }
+            }
+            pts.any { p ->
+                p.x in polyMinX..polyMaxX && p.y in polyMinY..polyMaxY &&
+                    isPointInPolygon(p.x, p.y, polygon)
+            }
         }.map { it.id }.toSet()
 
         val selectedShapes = content.shapes.filter { shape ->
@@ -355,14 +380,28 @@ object LassoGeometry {
             for (i in pts.indices) {
                 if (i > 0 && pointToSegmentDistance(x, y, pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y) <= hitRadius) {
                     if (current.size >= 2) {
-                        out.add(stroke.copy(id = UUID.randomUUID().toString(), points = current.toList()))
+                        out.add(
+                            stroke.copy(
+                                id = UUID.randomUUID().toString(),
+                                points = current.toList(),
+                                inkInputBatchBase64 = null,
+                                inkMeshBase64 = null
+                            )
+                        )
                     }
                     current.clear()
                 }
                 current.add(pts[i])
             }
             if (current.size >= 2) {
-                out.add(stroke.copy(id = UUID.randomUUID().toString(), points = current.toList()))
+                out.add(
+                    stroke.copy(
+                        id = UUID.randomUUID().toString(),
+                        points = current.toList(),
+                        inkInputBatchBase64 = null,
+                        inkMeshBase64 = null
+                    )
+                )
             }
             return out
         }
@@ -380,7 +419,12 @@ object LassoGeometry {
         if (current.size >= 2) chunks.add(current.toList())
 
         return chunks.map { chunk ->
-            stroke.copy(id = UUID.randomUUID().toString(), points = chunk)
+            stroke.copy(
+                id = UUID.randomUUID().toString(),
+                points = chunk,
+                inkInputBatchBase64 = null,
+                inkMeshBase64 = null
+            )
         }
     }
 

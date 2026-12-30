@@ -39,9 +39,20 @@ internal object NotebookHistory {
     fun parse(item: RemoteDriveItem): NotebookEvent? {
         if (item.trashed || item.itemKind != KIND && !item.name.startsWith("state.")) return null
         val parts = item.name.split('.')
-        require(parts.size == 3 && parts[0] == "state" && parts[1] in setOf(TRASH, RESTORE, PURGE) &&
-            parts[2].isNotBlank() && !item.noteItId.isNullOrBlank()) { "Unreadable notebook history. Sync paused." }
-        return NotebookEvent(item.noteItId, parts[1], parts[2])
+        val looksLikePurge = parts.size >= 2 && parts[0] == "state" && parts[1] == PURGE
+        if (looksLikePurge) {
+            require(parts.size == 3 && parts[2].isNotBlank() && !item.noteItId.isNullOrBlank()) {
+                "Unreadable notebook history. Sync paused."
+            }
+            return NotebookEvent(item.noteItId, PURGE, parts[2])
+        }
+        val valid = parts.size == 3 &&
+            parts[0] == "state" &&
+            parts[1] in setOf(TRASH, RESTORE) &&
+            parts[2].isNotBlank() &&
+            !item.noteItId.isNullOrBlank()
+        if (!valid) return null
+        return NotebookEvent(item.noteItId!!, parts[1], parts[2])
     }
 
     fun isCoveredByArchive(event: NotebookEvent, archive: SyncHistoryArchivePayload): Boolean {
@@ -209,12 +220,34 @@ internal data class NotebookFingerprint(
             "isDatabaseNotebook" to bundle.isDatabaseNotebook.toString()
         )
 
-        /** Exact v1-compatible per-page digest. */
+        /** Content-addressed per-page digest (independent of `pageIndex` and `updatedAt`). */
         fun pageHash(page: PageExportBundle): String =
-            digest(json.encodeToString(page.copy(updatedAt = 0)))
+            digest(json.encodeToString(page.copy(pageIndex = 0, updatedAt = 0)))
 
         fun pageHash(entry: PageManifestEntry, content: PageContent): String =
             pageHash(
+                PageExportBundle(
+                    id = entry.id,
+                    pageIndex = 0,
+                    widthPt = entry.widthPt,
+                    heightPt = entry.heightPt,
+                    template = entry.template,
+                    paperColorHex = entry.paperColorHex,
+                    pdfPageIndex = entry.pdfPageIndex,
+                    pdfFileName = entry.pdfFileName,
+                    content = content,
+                    updatedAt = 0L,
+                    bookmarkLabel = entry.bookmarkLabel,
+                    bookmarkColorHex = entry.bookmarkColorHex
+                )
+            )
+
+        /** Legacy v1/early-v2 digest that included `pageIndex`, kept for reading older Drive manifests. */
+        fun legacyPageHashWithIndex(page: PageExportBundle): String =
+            digest(json.encodeToString(page.copy(updatedAt = 0)))
+
+        fun legacyPageHashWithIndex(entry: PageManifestEntry, content: PageContent): String =
+            legacyPageHashWithIndex(
                 PageExportBundle(
                     id = entry.id,
                     pageIndex = entry.pageIndex,
@@ -231,30 +264,30 @@ internal data class NotebookFingerprint(
                 )
             )
 
-        fun pageContentHash(page: PageExportBundle): String =
-            pageHash(page.copy(pageIndex = 0, updatedAt = 0))
+        fun pageContentHash(page: PageExportBundle): String = pageHash(page)
 
-        fun pageContentHash(entry: PageManifestEntry, content: PageContent): String =
-            pageHash(entry.copy(pageIndex = 0), content)
+        fun pageContentHash(entry: PageManifestEntry, content: PageContent): String = pageHash(entry, content)
 
         fun pageHashes(page: PageExportBundle): Pair<String, String> {
-            val normalized = page.copy(updatedAt = 0L)
-            val encoded = json.encodeToString(normalized)
-            val fullHash = digest(encoded)
-            if (normalized.pageIndex == 0) return fullHash to fullHash
-            val idPrefix = """{"id":${json.encodeToString(normalized.id)},"pageIndex":${normalized.pageIndex},"""
-            val contentHash = if (encoded.startsWith(idPrefix)) {
-                val zeroPrefix = """{"id":${json.encodeToString(normalized.id)},"pageIndex":0,"""
-                digest(zeroPrefix + encoded.substring(idPrefix.length))
-            } else {
-                digest(json.encodeToString(normalized.copy(pageIndex = 0)))
-            }
-            return fullHash to contentHash
+            val h = pageHash(page)
+            return h to h
         }
 
         fun emptyPageHash(entry: PageManifestEntry): String = pageHash(entry, EMPTY_PAGE_CONTENT)
 
-        fun emptyPageContentHash(entry: PageManifestEntry): String = pageContentHash(entry, EMPTY_PAGE_CONTENT)
+        fun legacyEmptyPageHash(entry: PageManifestEntry): String = legacyPageHashWithIndex(entry, EMPTY_PAGE_CONTENT)
+
+        fun emptyPageContentHash(entry: PageManifestEntry): String = emptyPageHash(entry)
+
+        fun matchesPageHash(entry: PageManifestEntry, content: PageContent, expectedHash: String): Boolean {
+            if (pageHash(entry, content) == expectedHash) return true
+            return entry.pageIndex != 0 && legacyPageHashWithIndex(entry, content) == expectedHash
+        }
+
+        fun matchesEmptyPageHash(entry: PageManifestEntry): Boolean {
+            if (entry.pageHash == emptyPageHash(entry)) return true
+            return entry.pageIndex != 0 && entry.pageHash == legacyEmptyPageHash(entry)
+        }
 
         fun blobHexFromPageHash(pageHash: String): String {
             val bytes = sha256Bytes(pageHash.toByteArray(Charsets.UTF_8))
@@ -385,7 +418,7 @@ internal fun liveDrivePdfNames(manifest: NotebookManifestV2): Set<String> =
         .mapTo(HashSet()) { drivePdfName(manifest.id, manifest.pdfFileName, it) }
 
 internal fun PageManifestEntry.isSparseEmpty(): Boolean =
-    pageBlobName.isNullOrBlank() || pageHash == NotebookFingerprint.emptyPageHash(this)
+    pageBlobName.isNullOrBlank() || NotebookFingerprint.matchesEmptyPageHash(this)
 
 internal fun PageManifestEntry.effectiveContentHash(): String? =
     contentHash?.takeIf { it.isNotBlank() }
@@ -407,13 +440,20 @@ internal fun computeImagesToUpload(
     NotebookFingerprint.imageBlobName(notebookId, it) !in existingImageBlobNames
 }
 
+internal const val ORPHAN_BLOB_GRACE_PERIOD_MS = 24L * 60L * 60L * 1000L
+
 internal fun computeOrphanBlobsToDelete(
     manifest: NotebookManifestV2,
     remotePageBlobs: List<RemoteDriveItem>,
     remoteImageBlobs: List<RemoteDriveItem>,
     legacyV1Items: List<RemoteDriveItem>,
-    remotePdfBlobs: List<RemoteDriveItem> = emptyList()
+    remotePdfBlobs: List<RemoteDriveItem> = emptyList(),
+    minAgeMs: Long = ORPHAN_BLOB_GRACE_PERIOD_MS,
+    nowMs: Long = System.currentTimeMillis()
 ): List<RemoteDriveItem> {
+    fun isOldEnough(item: RemoteDriveItem): Boolean =
+        minAgeMs <= 0L || item.modifiedTimeMs <= 0L || (nowMs - item.modifiedTimeMs) >= minAgeMs
+
     val livePages = manifest.pages.mapNotNullTo(HashSet(manifest.pages.size)) {
         it.pageBlobName?.takeIf(String::isNotBlank)
     }
@@ -421,10 +461,10 @@ internal fun computeOrphanBlobsToDelete(
         NotebookFingerprint.imageBlobName(manifest.id, it)
     }
     val livePdfs = liveDrivePdfNames(manifest)
-    return remotePageBlobs.filter { it.name !in livePages } +
-        remoteImageBlobs.filter { it.name !in liveImages } +
+    return remotePageBlobs.filter { it.name !in livePages && isOldEnough(it) } +
+        remoteImageBlobs.filter { it.name !in liveImages && isOldEnough(it) } +
         legacyV1Items +
-        remotePdfBlobs.filter { it.name !in livePdfs }
+        remotePdfBlobs.filter { it.name !in livePdfs && isOldEnough(it) }
 }
 
 internal const val CONFLICT_BOOKMARK_COLOR_HEX = "#EF4444"

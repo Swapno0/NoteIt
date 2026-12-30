@@ -202,4 +202,41 @@ class PageContentStorageTest {
             tempDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun writeBinaryVersionedPreservesPreviousFileAndRejectsPathTraversal() {
+        val tempDir = Files.createTempDirectory("noteit_versioned_storage_test").toFile()
+        try {
+            PageContentStorage.init(tempDir)
+            val content = PageContent(
+                strokes = listOf(
+                    InkStroke(
+                        id = "s-v1",
+                        toolType = ToolType.FOUNTAIN,
+                        colorArgb = 0xFF000000,
+                        strokeWidth = 3f,
+                        points = listOf(StrokePoint(5f, 5f, 0.5f, 1L))
+                    )
+                )
+            )
+            val ref1 = PageContentStorage.writeBinaryVersioned("p-ver", content, versionNonce = 100L)
+            val file1 = PageContentStorage.resolveExternalFile(ref1)!!
+            assertTrue(file1.exists())
+
+            val ref2 = PageContentStorage.writeBinaryVersioned("p-ver", content, versionNonce = 200L)
+            val file2 = PageContentStorage.resolveExternalFile(ref2)!!
+            assertTrue(file2.exists())
+            assertTrue("Versioned write must keep prior file intact until DB commit", file1.exists())
+            assertEquals("", PageContentStorage.writeBinaryVersioned("p-ver", PageContent(), versionNonce = 300L))
+            assertTrue("Empty versioned write must not delete existing file before DB commit", file2.exists())
+
+            assertNull(PageContentStorage.resolveExternalFile("@file:.."))
+            assertNull(PageContentStorage.resolveExternalFile("@file:."))
+            assertNull(PageContentStorage.resolveExternalFile("@file:../secret.nbin.gz"))
+            assertNull(PageContentStorage.resolveExternalFile("@file:sub/page.nbin.gz"))
+            assertNull(PageContentStorage.resolveExternalFile("@file:sub\\page.nbin.gz"))
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

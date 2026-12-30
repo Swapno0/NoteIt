@@ -78,6 +78,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -446,10 +447,11 @@ fun UnifiedSecondaryPane(
                             .background(MaterialTheme.colorScheme.surfaceVariant)
                             .then(
                                 if (!isSplitMode) {
+                                    val latestOnInteract by rememberUpdatedState(onInteract)
                                     Modifier.pointerInput(workspaceWidthPx, workspaceHeightPx) {
                                         detectDragGestures { change, drag ->
                                             change.consume()
-                                            onInteract()
+                                            latestOnInteract()
                                             val curMaxX = if (workspaceWidthPx > 0f) (workspaceWidthPx - popupWidthPx.coerceIn(minWidthPx, maxWidthPx)).coerceAtLeast(0f) else Float.MAX_VALUE
                                             val curMaxY = if (workspaceHeightPx > 0f) (workspaceHeightPx - popupHeightPx.coerceIn(minHeightPx, maxHeightPx)).coerceAtLeast(0f) else Float.MAX_VALUE
                                             offsetX = if (workspaceWidthPx > 0f) (offsetX + drag.x).coerceIn(0f, curMaxX) else offsetX + drag.x
@@ -1269,7 +1271,8 @@ fun UnifiedSecondaryPane(
                         .pointerInput(minWidthPx, maxWidthPx, workspaceWidthPx) {
                             detectDragGestures { change, drag ->
                                 change.consume()
-                                val limit = if (workspaceWidthPx > 0f) (workspaceWidthPx - clampedOffsetX).coerceAtLeast(minWidthPx) else maxWidthPx
+                                val curX = if (workspaceWidthPx > 0f) offsetX.coerceIn(0f, (workspaceWidthPx - popupWidthPx).coerceAtLeast(0f)) else offsetX
+                                val limit = if (workspaceWidthPx > 0f) (workspaceWidthPx - curX).coerceAtLeast(minWidthPx) else maxWidthPx
                                 popupWidthPx = (popupWidthPx + drag.x).coerceIn(minWidthPx, minOf(maxWidthPx, limit))
                             }
                         }
@@ -1301,7 +1304,8 @@ fun UnifiedSecondaryPane(
                         .pointerInput(minHeightPx, maxHeightPx, workspaceHeightPx) {
                             detectDragGestures { change, drag ->
                                 change.consume()
-                                val limit = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                val curY = if (workspaceHeightPx > 0f) offsetY.coerceIn(0f, (workspaceHeightPx - popupHeightPx).coerceAtLeast(0f)) else offsetY
+                                val limit = if (workspaceHeightPx > 0f) (workspaceHeightPx - curY).coerceAtLeast(minHeightPx) else maxHeightPx
                                 popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limit))
                             }
                         }
@@ -1319,7 +1323,8 @@ fun UnifiedSecondaryPane(
                                 val appliedDelta = nextX - offsetX
                                 offsetX = nextX
                                 popupWidthPx = (popupWidthPx - appliedDelta).coerceIn(minWidthPx, maxWidthPx)
-                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                val curY = if (workspaceHeightPx > 0f) offsetY.coerceIn(0f, (workspaceHeightPx - popupHeightPx).coerceAtLeast(0f)) else offsetY
+                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - curY).coerceAtLeast(minHeightPx) else maxHeightPx
                                 popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limitH))
                             }
                         },
@@ -1337,8 +1342,10 @@ fun UnifiedSecondaryPane(
                         .pointerInput(minWidthPx, maxWidthPx, minHeightPx, maxHeightPx, workspaceWidthPx, workspaceHeightPx) {
                             detectDragGestures { change, drag ->
                                 change.consume()
-                                val limitW = if (workspaceWidthPx > 0f) (workspaceWidthPx - clampedOffsetX).coerceAtLeast(minWidthPx) else maxWidthPx
-                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - clampedOffsetY).coerceAtLeast(minHeightPx) else maxHeightPx
+                                val curX = if (workspaceWidthPx > 0f) offsetX.coerceIn(0f, (workspaceWidthPx - popupWidthPx).coerceAtLeast(0f)) else offsetX
+                                val curY = if (workspaceHeightPx > 0f) offsetY.coerceIn(0f, (workspaceHeightPx - popupHeightPx).coerceAtLeast(0f)) else offsetY
+                                val limitW = if (workspaceWidthPx > 0f) (workspaceWidthPx - curX).coerceAtLeast(minWidthPx) else maxWidthPx
+                                val limitH = if (workspaceHeightPx > 0f) (workspaceHeightPx - curY).coerceAtLeast(minHeightPx) else maxHeightPx
                                 popupWidthPx = (popupWidthPx + drag.x).coerceIn(minWidthPx, minOf(maxWidthPx, limitW))
                                 popupHeightPx = (popupHeightPx + drag.y).coerceIn(minHeightPx, minOf(maxHeightPx, limitH))
                             }

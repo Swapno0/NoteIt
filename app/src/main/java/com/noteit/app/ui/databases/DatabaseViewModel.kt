@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
@@ -83,7 +84,7 @@ class DatabaseViewModel(
         notebooks.associate { nb ->
             nb.id to NotebookMeta(nb.id, nb.title, nb.pageCount)
         }
-    }.flowOn(Dispatchers.Default)
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     private data class ViewParams(
         val requestedViewId: String?,
@@ -193,7 +194,7 @@ class DatabaseViewModel(
                 visibleProps.forEach { prop ->
                     val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
                     if (calc != ColumnCalculation.NONE) {
-                        PlannerEngine.computeColumnCalculation(group.rows, prop, calc)?.let { res ->
+                        PlannerEngine.computeColumnCalculation(group.rows, prop, calc, schema)?.let { res ->
                             perProp[prop.id] = res
                         }
                     }
@@ -204,7 +205,7 @@ class DatabaseViewModel(
             visibleProps.forEach { prop ->
                 val calc = PlannerEngine.effectiveCalculationFor(prop, activeView)
                 if (calc != ColumnCalculation.NONE) {
-                    PlannerEngine.computeColumnCalculation(sorted, prop, calc)?.let { res ->
+                    PlannerEngine.computeColumnCalculation(sorted, prop, calc, schema)?.let { res ->
                         overallCalcs[prop.id] = res
                     }
                 }

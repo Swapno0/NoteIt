@@ -51,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -979,6 +980,11 @@ fun GroupEditorDialog(
     )
 }
 
+private data class EditableFilterEntry(
+    val key: String = UUID.randomUUID().toString(),
+    val rule: DatabaseFilterRule
+)
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FilterEditorDialog(
@@ -988,7 +994,9 @@ fun FilterEditorDialog(
     onApply: (List<DatabaseFilterRule>) -> Unit
 ) {
     val context = LocalContext.current
-    var rules by remember(initialFilters) { mutableStateOf(initialFilters) }
+    var entries by remember(initialFilters) {
+        mutableStateOf(initialFilters.map { EditableFilterEntry(rule = it) })
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -998,111 +1006,135 @@ fun FilterEditorDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (rules.isEmpty()) {
+                if (entries.isEmpty()) {
                     Text("No active filters.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                rules.forEachIndexed { idx, rule ->
+                entries.forEachIndexed { idx, entry ->
+                    val rule = entry.rule
                     val prop = schema.properties.firstOrNull { it.id == rule.propertyId } ?: schema.properties.firstOrNull()
                     if (prop != null) {
-                        var propMenu by remember { mutableStateOf(false) }
-                        var opMenu by remember { mutableStateOf(false) }
-                        Surface(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
-                            shape = MaterialTheme.shapes.medium,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Box {
-                                        FilterChip(selected = true, onClick = { propMenu = true }, label = { Text(prop.name, maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                                        DropdownMenu(expanded = propMenu, onDismissRequest = { propMenu = false }) {
-                                            schema.properties.forEach { p ->
-                                                DropdownMenuItem(text = { Text(p.name) }, onClick = {
-                                                    val ops = operatorsFor(p.type)
-                                                    rules = rules.toMutableList().also {
-                                                        it[idx] = rule.copy(propertyId = p.id, operator = ops.first(), value = "", values = emptyList(), numberValue = null, dateEpochDay = null)
+                        key(entry.key) {
+                            var propMenu by remember { mutableStateOf(false) }
+                            var opMenu by remember { mutableStateOf(false) }
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                                shape = MaterialTheme.shapes.medium,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Box {
+                                            FilterChip(selected = true, onClick = { propMenu = true }, label = { Text(prop.name, maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                                            DropdownMenu(expanded = propMenu, onDismissRequest = { propMenu = false }) {
+                                                schema.properties.forEach { p ->
+                                                    DropdownMenuItem(text = { Text(p.name) }, onClick = {
+                                                        val ops = operatorsFor(p.type)
+                                                        entries = entries.toMutableList().also {
+                                                            it[idx] = entry.copy(rule = rule.copy(propertyId = p.id, operator = ops.first(), value = "", values = emptyList(), numberValue = null, dateEpochDay = null))
+                                                        }
+                                                        propMenu = false
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        Box {
+                                            FilterChip(selected = false, onClick = { opMenu = true }, label = { Text(rule.operator.displayName) })
+                                            DropdownMenu(expanded = opMenu, onDismissRequest = { opMenu = false }) {
+                                                operatorsFor(prop.type).forEach { op ->
+                                                    DropdownMenuItem(text = { Text(op.displayName) }, onClick = {
+                                                        entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(operator = op)) }
+                                                        opMenu = false
+                                                    })
+                                                }
+                                            }
+                                        }
+                                        Spacer(Modifier.weight(1f))
+                                        IconButton(onClick = { entries = entries.filterIndexed { i, _ -> i != idx } }, modifier = Modifier.size(28.dp)) {
+                                            Icon(Icons.Default.Delete, contentDescription = "Remove filter", modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    val needsValue = rule.operator !in setOf(
+                                        FilterOperator.IS_EMPTY, FilterOperator.IS_NOT_EMPTY,
+                                        FilterOperator.IS_CHECKED, FilterOperator.IS_UNCHECKED,
+                                        FilterOperator.DATE_IS_TODAY, FilterOperator.DATE_IS_TOMORROW,
+                                        FilterOperator.DATE_IS_PAST, FilterOperator.DATE_IS_THIS_WEEK, FilterOperator.DATE_IS_THIS_MONTH
+                                    )
+                                    if (needsValue) {
+                                        when {
+                                            rule.operator == FilterOperator.STATUS_GROUP_IS || rule.operator == FilterOperator.STATUS_GROUP_IS_NOT -> {
+                                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    StatusGroup.entries.forEach { g ->
+                                                        val sel = rule.value == g.name || g.name in rule.values
+                                                        FilterChip(selected = sel, onClick = {
+                                                            entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(value = g.name, values = listOf(g.name))) }
+                                                        }, label = { Text(g.displayName) })
                                                     }
-                                                    propMenu = false
-                                                })
-                                            }
-                                        }
-                                    }
-                                    Box {
-                                        FilterChip(selected = false, onClick = { opMenu = true }, label = { Text(rule.operator.displayName) })
-                                        DropdownMenu(expanded = opMenu, onDismissRequest = { opMenu = false }) {
-                                            operatorsFor(prop.type).forEach { op ->
-                                                DropdownMenuItem(text = { Text(op.displayName) }, onClick = {
-                                                    rules = rules.toMutableList().also { it[idx] = rule.copy(operator = op) }
-                                                    opMenu = false
-                                                })
-                                            }
-                                        }
-                                    }
-                                    Spacer(Modifier.weight(1f))
-                                    IconButton(onClick = { rules = rules.filterIndexed { i, _ -> i != idx } }, modifier = Modifier.size(28.dp)) {
-                                        Icon(Icons.Default.Delete, contentDescription = "Remove filter", modifier = Modifier.size(16.dp))
-                                    }
-                                }
-                                val needsValue = rule.operator !in setOf(
-                                    FilterOperator.IS_EMPTY, FilterOperator.IS_NOT_EMPTY,
-                                    FilterOperator.IS_CHECKED, FilterOperator.IS_UNCHECKED,
-                                    FilterOperator.DATE_IS_TODAY, FilterOperator.DATE_IS_TOMORROW,
-                                    FilterOperator.DATE_IS_PAST, FilterOperator.DATE_IS_THIS_WEEK, FilterOperator.DATE_IS_THIS_MONTH
-                                )
-                                if (needsValue) {
-                                    when {
-                                        rule.operator == FilterOperator.STATUS_GROUP_IS || rule.operator == FilterOperator.STATUS_GROUP_IS_NOT -> {
-                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                StatusGroup.entries.forEach { g ->
-                                                    val sel = rule.value == g.name || g.name in rule.values
-                                                    FilterChip(selected = sel, onClick = {
-                                                        rules = rules.toMutableList().also { it[idx] = rule.copy(value = g.name, values = listOf(g.name)) }
-                                                    }, label = { Text(g.displayName) })
                                                 }
                                             }
-                                        }
-                                        prop.type == PropertyType.SELECT || prop.type == PropertyType.MULTI_SELECT || prop.type == PropertyType.STATUS -> {
-                                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                prop.options.forEach { opt ->
-                                                    val sel = opt.id == rule.value || opt.id in rule.values
-                                                    FilterChip(selected = sel, onClick = {
-                                                        val next = if (sel) rule.values - opt.id else rule.values + opt.id
-                                                        rules = rules.toMutableList().also { it[idx] = rule.copy(value = next.firstOrNull().orEmpty(), values = next) }
-                                                    }, label = { Text(opt.name) })
+                                            prop.type == PropertyType.SELECT || prop.type == PropertyType.MULTI_SELECT || prop.type == PropertyType.STATUS -> {
+                                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    prop.options.forEach { opt ->
+                                                        val sel = opt.id == rule.value || opt.id in rule.values
+                                                        FilterChip(selected = sel, onClick = {
+                                                            val next = if (sel) rule.values - opt.id else rule.values + opt.id
+                                                            entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(value = next.firstOrNull().orEmpty(), values = next)) }
+                                                        }, label = { Text(opt.name) })
+                                                    }
                                                 }
                                             }
-                                        }
-                                        prop.type == PropertyType.NUMBER -> {
-                                            OutlinedTextField(
-                                                value = rule.numberValue?.let { PlannerEngine.formatNumber(it) }.orEmpty(),
-                                                onValueChange = { raw ->
-                                                    rules = rules.toMutableList().also { it[idx] = rule.copy(numberValue = raw.toDoubleOrNull()) }
-                                                },
-                                                singleLine = true,
-                                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
-                                                placeholder = { Text("Value") },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
-                                        }
-                                        prop.type == PropertyType.DATE -> {
-                                            OutlinedButton(onClick = {
-                                                showAndroidDatePicker(context, rule.dateEpochDay) { day ->
-                                                    rules = rules.toMutableList().also { it[idx] = rule.copy(dateEpochDay = day) }
+                                            prop.type == PropertyType.NUMBER -> {
+                                                var numStr by remember(entry.key, rule.propertyId) {
+                                                    mutableStateOf(rule.numberValue?.let { PlannerEngine.formatNumber(it) }.orEmpty())
                                                 }
-                                            }) {
-                                                Text(rule.dateEpochDay?.let { PlannerEngine.formatEpochDay(it) } ?: "Pick Date")
+                                                var numError by remember(entry.key, rule.propertyId) { mutableStateOf(false) }
+                                                OutlinedTextField(
+                                                    value = numStr,
+                                                    onValueChange = { raw ->
+                                                        numStr = raw
+                                                        val normalized = raw.trim().replace(',', '.')
+                                                        if (normalized.isEmpty()) {
+                                                            numError = false
+                                                            entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(numberValue = null)) }
+                                                        } else {
+                                                            val parsed = normalized.toDoubleOrNull()?.takeIf { it.isFinite() }
+                                                            if (parsed != null) {
+                                                                numError = false
+                                                                entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(numberValue = parsed)) }
+                                                            } else {
+                                                                numError = true
+                                                            }
+                                                        }
+                                                    },
+                                                    isError = numError,
+                                                    supportingText = if (numError) {
+                                                        { Text("Enter a valid number") }
+                                                    } else null,
+                                                    singleLine = true,
+                                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                                                    placeholder = { Text("Value") },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
                                             }
-                                        }
-                                        else -> {
-                                            OutlinedTextField(
-                                                value = rule.value,
-                                                onValueChange = { v ->
-                                                    rules = rules.toMutableList().also { it[idx] = rule.copy(value = v) }
-                                                },
-                                                singleLine = true,
-                                                placeholder = { Text("Text…") },
-                                                modifier = Modifier.fillMaxWidth()
-                                            )
+                                            prop.type == PropertyType.DATE -> {
+                                                OutlinedButton(onClick = {
+                                                    showAndroidDatePicker(context, rule.dateEpochDay) { day ->
+                                                        entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(dateEpochDay = day)) }
+                                                    }
+                                                }) {
+                                                    Text(rule.dateEpochDay?.let { PlannerEngine.formatEpochDay(it) } ?: "Pick Date")
+                                                }
+                                            }
+                                            else -> {
+                                                OutlinedTextField(
+                                                    value = rule.value,
+                                                    onValueChange = { v ->
+                                                        entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(value = v)) }
+                                                    },
+                                                    singleLine = true,
+                                                    placeholder = { Text("Text…") },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -1113,9 +1145,11 @@ fun FilterEditorDialog(
                 OutlinedButton(
                     onClick = {
                         val first = schema.properties.firstOrNull() ?: return@OutlinedButton
-                        rules = rules + DatabaseFilterRule(
-                            propertyId = first.id,
-                            operator = operatorsFor(first.type).first()
+                        entries = entries + EditableFilterEntry(
+                            rule = DatabaseFilterRule(
+                                propertyId = first.id,
+                                operator = operatorsFor(first.type).first()
+                            )
                         )
                     },
                     modifier = Modifier.fillMaxWidth()
@@ -1128,14 +1162,14 @@ fun FilterEditorDialog(
         },
         confirmButton = {
             Button(onClick = {
-                onApply(rules)
+                onApply(entries.map { it.rule })
                 onDismiss()
             }) { Text("Apply") }
         },
         dismissButton = {
             Row {
-                if (rules.isNotEmpty()) {
-                    TextButton(onClick = { rules = emptyList() }) { Text("Clear all") }
+                if (entries.isNotEmpty()) {
+                    TextButton(onClick = { entries = emptyList() }) { Text("Clear all") }
                 }
                 TextButton(onClick = onDismiss) { Text("Cancel") }
             }

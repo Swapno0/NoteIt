@@ -40,6 +40,7 @@ data class UserPreferences(
     val defaultTemplate: PaperTemplate = PaperTemplate.RULED,
     val defaultPaperColorHex: String = "#FFFFFF",
     val googleAccountEmail: String? = null,
+    val syncOwnerEmail: String? = null,
     val driveRootFolderId: String? = null,
     val autoSyncEnabled: Boolean = true,
     val lastSyncTimestampMs: Long = 0L,
@@ -125,6 +126,7 @@ class UserPreferencesRepository(private val context: Context) {
             defaultTemplate = parseEnum(p[Keys.DEFAULT_TEMPLATE], PaperTemplate.RULED),
             defaultPaperColorHex = p[Keys.DEFAULT_PAPER_COLOR] ?: "#FFFFFF",
             googleAccountEmail = p[Keys.GOOGLE_EMAIL]?.takeIf { it.isNotBlank() },
+            syncOwnerEmail = p[Keys.SYNC_OWNER]?.takeIf { it.isNotBlank() },
             driveRootFolderId = p[Keys.DRIVE_ROOT_ID]?.takeIf { it.isNotBlank() },
             autoSyncEnabled = p[Keys.AUTO_SYNC] ?: true,
             lastSyncTimestampMs = p[Keys.LAST_SYNC_TS] ?: 0L,
@@ -253,6 +255,26 @@ class UserPreferencesRepository(private val context: Context) {
             } else {
                 it[Keys.GOOGLE_EMAIL] = email
             }
+        }
+    }
+
+    suspend fun clearSyncSessionPrefs() {
+        context.dataStore.edit {
+            it.remove(Keys.GOOGLE_EMAIL)
+            it.remove(Keys.DRIVE_ROOT_ID)
+            it.remove(Keys.LEGACY_DRIVE_MIGRATION_DONE)
+            it.remove(Keys.CALENDAR_EVENTS_LAST_SYNCED_AT)
+            it.remove(Keys.SYNCED_BLOCKS_LAST_SYNCED_AT)
+            it.remove(Keys.PEN_PRESETS_LAST_SYNCED_AT)
+            it.remove(Keys.LAST_SYNC_TS)
+            it[Keys.LAST_SYNC_MSG] = "Not synced yet"
+        }
+    }
+
+    suspend fun resetSyncOwner(newEmail: String?) {
+        context.dataStore.edit {
+            if (newEmail.isNullOrBlank()) it.remove(Keys.SYNC_OWNER)
+            else it[Keys.SYNC_OWNER] = newEmail
         }
     }
 

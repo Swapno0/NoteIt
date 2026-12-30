@@ -2,9 +2,7 @@ package com.noteit.app
 
 import com.noteit.app.ink.PageTileMath
 import com.noteit.app.ink.TileCoord
-import com.noteit.app.ink.TileInvalidationPlanner
 import com.noteit.app.ink.TileRect
-import com.noteit.app.ink.TileUpdatePlan
 import com.noteit.app.model.BlockType
 import com.noteit.app.model.CanvasBlock
 import com.noteit.app.model.CanvasImage
@@ -122,50 +120,6 @@ class PageTileMathTest {
     }
 
     @Test
-    fun invalidationPlannerDistinguishesNoOpFastStampHighlighterEraseAndClear() {
-        val s1 = makeStroke("s1", 20f, 20f, 80f, 80f)
-        val s2 = makeStroke("s2", 700f, 700f, 750f, 750f)
-        val baseStrokes = listOf(s1, s2)
-        val shapes = listOf<CanvasShape>()
-        val images = listOf<CanvasImage>()
-
-        val blocks = listOf<CanvasBlock>()
-
-        // No-op (e.g. only text boxes edited)
-        assertEquals(
-            TileUpdatePlan.NoOp,
-            TileInvalidationPlanner.planUpdate(baseStrokes, baseStrokes, shapes, shapes, images, images, blocks, blocks, 1200f, 1697f, 1)
-        )
-
-        // Append 1 regular ink stroke -> FastStamp touching only tile (0, 0)
-        val addedPen = makeStroke("s3", 100f, 100f, 140f, 140f, tool = ToolType.FOUNTAIN)
-        val afterPen = baseStrokes + addedPen
-        val penPlan = TileInvalidationPlanner.planUpdate(baseStrokes, afterPen, shapes, shapes, images, images, blocks, blocks, 1200f, 1697f, 1)
-        assertTrue(penPlan is TileUpdatePlan.FastStamp)
-        assertEquals(setOf(TileCoord(0, 0)), (penPlan as TileUpdatePlan.FastStamp).affectedTiles)
-        assertEquals(listOf(addedPen), penPlan.addedStrokes)
-
-        // Append 1 highlighter stroke -> RedrawTiles (NOT FastStamp, preserves z-order beneath ink)
-        val addedHl = makeStroke("hl1", 100f, 100f, 140f, 140f, tool = ToolType.HIGHLIGHTER, width = 24f)
-        val afterHl = baseStrokes + addedHl
-        val hlPlan = TileInvalidationPlanner.planUpdate(baseStrokes, afterHl, shapes, shapes, images, images, blocks, blocks, 1200f, 1697f, 1)
-        assertTrue(hlPlan is TileUpdatePlan.RedrawTiles)
-        assertEquals(setOf(TileCoord(0, 0)), (hlPlan as TileUpdatePlan.RedrawTiles).dirtyTiles)
-
-        // Erase 1 stroke -> RedrawTiles touching only the erased stroke's tile (1, 1)
-        val afterErase = listOf(s1)
-        val erasePlan = TileInvalidationPlanner.planUpdate(baseStrokes, afterErase, shapes, shapes, images, images, blocks, blocks, 1200f, 1697f, 1)
-        assertTrue(erasePlan is TileUpdatePlan.RedrawTiles)
-        assertEquals(setOf(TileCoord(1, 1)), (erasePlan as TileUpdatePlan.RedrawTiles).dirtyTiles)
-
-        // Clear page -> InvalidateAll
-        assertEquals(
-            TileUpdatePlan.InvalidateAll,
-            TileInvalidationPlanner.planUpdate(baseStrokes, emptyList(), shapes, emptyList(), images, emptyList(), blocks, emptyList(), 1200f, 1697f, 1)
-        )
-    }
-
-    @Test
     fun tileRectIntersectionAndShapeBoundsWork() {
         val shape = CanvasShape(
             id = "sh1", shapeType = ShapeType.RECTANGLE,
@@ -178,7 +132,7 @@ class PageTileMathTest {
     }
 
     @Test
-    fun blockBoundsUsesEffectiveHeightAndInvalidationTracksBlockEditsAndMoves() {
+    fun blockBoundsUsesEffectiveHeight() {
         val collapsedToggle = CanvasBlock(
             id = "b1",
             blockType = BlockType.TOGGLE,
@@ -194,44 +148,5 @@ class PageTileMathTest {
         val collapsedBounds = PageTileMath.blockBounds(collapsedToggle)
         val expandedBounds = PageTileMath.blockBounds(expandedToggle)
         assertTrue(expandedBounds.bottom > collapsedBounds.bottom)
-
-        val baseStrokes = listOf(makeStroke("s1", 20f, 20f, 80f, 80f))
-        val shapes = listOf<CanvasShape>()
-        val images = listOf<CanvasImage>()
-        val baseBlocks = listOf(collapsedToggle)
-
-        // Same block reference -> NoOp
-        assertEquals(
-            TileUpdatePlan.NoOp,
-            TileInvalidationPlanner.planUpdate(
-                baseStrokes, baseStrokes, shapes, shapes, images, images, baseBlocks, baseBlocks, 1200f, 1697f, 1
-            )
-        )
-
-        // Appending a regular pen stroke while a Notion block exists -> FastStamp (blocks stay in Layer 0)
-        val addedPen = makeStroke("s2", 100f, 100f, 140f, 140f, tool = ToolType.FOUNTAIN)
-        val penPlan = TileInvalidationPlanner.planUpdate(
-            baseStrokes, baseStrokes + addedPen, shapes, shapes, images, images, baseBlocks, baseBlocks, 1200f, 1697f, 1
-        )
-        assertTrue(penPlan is TileUpdatePlan.FastStamp)
-        assertEquals(setOf(TileCoord(0, 0)), (penPlan as TileUpdatePlan.FastStamp).affectedTiles)
-
-        // Moving block to a far tile -> RedrawTiles includes both old and new tiles only
-        val movedBlock = collapsedToggle.copy(x = 700f, y = 700f)
-        val movePlan = TileInvalidationPlanner.planUpdate(
-            baseStrokes, baseStrokes, shapes, shapes, images, images, baseBlocks, listOf(movedBlock), 1200f, 1697f, 1
-        )
-        assertTrue(movePlan is TileUpdatePlan.RedrawTiles)
-        val dirty = (movePlan as TileUpdatePlan.RedrawTiles).dirtyTiles
-        assertTrue(TileCoord(0, 0) in dirty)
-        assertTrue(TileCoord(1, 1) in dirty)
-        assertEquals(2, dirty.size)
-
-        // Toggling expansion -> RedrawTiles touching only the block's tiles
-        val togglePlan = TileInvalidationPlanner.planUpdate(
-            baseStrokes, baseStrokes, shapes, shapes, images, images, baseBlocks, listOf(expandedToggle), 1200f, 1697f, 1
-        )
-        assertTrue(togglePlan is TileUpdatePlan.RedrawTiles)
-        assertEquals(setOf(TileCoord(0, 0)), (togglePlan as TileUpdatePlan.RedrawTiles).dirtyTiles)
     }
 }

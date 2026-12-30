@@ -23,11 +23,16 @@ import com.noteit.app.ui.editor.PageContentCacheBudgets
 import com.noteit.app.ui.editor.SharedEditorResources
 import com.noteit.app.ui.editor.WeightedPageContentCache
 import com.noteit.app.update.AppUpdateManager
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
+    private val appCallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile var memoryClassMb: Int = 256
     @Volatile var memoryProfile: DeviceMemoryProfile = DeviceMemoryProfile(
@@ -51,18 +56,39 @@ class AppContainer(context: Context) {
         memoryTrimGeneration.value = memoryTrimGeneration.value + 1
     }
 
-    val documentStore by lazy { com.noteit.app.documents.DocumentStore(appContext) }
-    val documentFolderStore by lazy { com.noteit.app.documents.DocumentFolderStore(appContext) }
+    val documentStore by lazy {
+        com.noteit.app.documents.DocumentStore(appContext).also { store ->
+            store.onChanged = { driveSyncManager.requestDebouncedSync() }
+            store.onHistoryChanged = { driveSyncManager.requestHistorySync() }
+        }
+    }
+    val documentFolderStore by lazy {
+        com.noteit.app.documents.DocumentFolderStore(appContext).also { store ->
+            store.onChanged = {
+                appCallbackScope.launch {
+                    syncMetadataStore.markDocumentFoldersDirty()
+                    driveSyncManager.requestDebouncedSync()
+                }
+            }
+        }
+    }
     val documentPdfExporter by lazy { com.noteit.app.documents.DocumentPdfExporter(appContext, documentStore) }
     val documentMarkdownExporter by lazy { com.noteit.app.documents.DocumentMarkdownExporter(appContext) }
     val documentMarkdownImporter by lazy { com.noteit.app.documents.DocumentMarkdownImporter(appContext) }
-    val syncMetadataStore by lazy { com.noteit.app.sync.SyncMetadataStore(appContext) }
+    val syncMetadataStore by lazy { com.noteit.app.sync.SyncMetadataStore(appContext, database) }
 
     val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
-    val noteRepository: NoteRepository by lazy { NoteRepository(appContext, database, syncMetadataStore) }
+    val noteRepository: NoteRepository by lazy {
+        NoteRepository(appContext, database, syncMetadataStore).also { repo ->
+            repo.onHistoryChanged = { driveSyncManager.requestHistorySync() }
+            repo.onLocalDataChanged = { driveSyncManager.requestDebouncedSync() }
+        }
+    }
     val plannerRepository: PlannerRepository by lazy {
-        PlannerRepository(database, noteRepository, preferencesRepository, syncMetadataStore)
+        PlannerRepository(database, noteRepository, preferencesRepository, syncMetadataStore).also { repo ->
+            repo.onLocalDataChanged = { driveSyncManager.markPlannerDataChanged() }
+        }
     }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val notebookSessionStore by lazy { com.noteit.app.ui.editor.NotebookUiSessionStore(appContext) }
@@ -80,7 +106,23 @@ class AppContainer(context: Context) {
         SharedEditorResources(
             maxContentBytes = DeviceMemoryBudgets.sharedPageContentBudgetBytes(memoryProfile)
         ) { notebookId, pageId, content ->
-            noteRepository.savePageContentDetached(notebookId, pageId, content)
+            noteRepository.savePageContentDetached(
+                notebookId = notebookId,
+                pageId = pageId,
+                content = content,
+                onStored = { stored ->
+                    sharedEditorResources.markSaved(
+                        pageId = pageId,
+                        storedJson = stored,
+                        savedContent = content,
+                        savedRevision = null,
+                        fingerprint = "${stored.length}:${stored.hashCode()}"
+                    )
+                },
+                onComplete = {
+                    sharedEditorResources.endDetachedSave(pageId)
+                }
+            )
         }
     }
     val sharedPageContentCache: WeightedPageContentCache
@@ -117,20 +159,6 @@ class AppContainer(context: Context) {
             documentStore = documentStore,
             syncMeta = syncMetadataStore,
             documentFolderStore = documentFolderStore
-        ).also { manager ->
-            documentStore.onChanged = manager::requestDebouncedSync
-            documentStore.onHistoryChanged = manager::requestHistorySync
-            documentFolderStore.onChanged = {
-                syncMetadataStore.markDocumentFoldersDirty()
-                manager.requestDebouncedSync()
-            }
-            noteRepository.onHistoryChanged = manager::requestHistorySync
-            noteRepository.onLocalDataChanged = {
-                manager.requestDebouncedSync()
-            }
-            plannerRepository.onLocalDataChanged = {
-                manager.markPlannerDataChanged()
-            }
-        }
+        )
     }
 }

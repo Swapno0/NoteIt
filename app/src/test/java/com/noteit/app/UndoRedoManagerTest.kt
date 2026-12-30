@@ -182,4 +182,26 @@ class UndoRedoManagerTest {
         assertEquals(1, manager.undoSize)
         assertEquals(s1, manager.undo(cur))
     }
+
+    @Test
+    fun trimToBytesEvictsOldestRedoAndPreservesTopRedoDeltaChain() {
+        val manager = UndoRedoManager(maxHistory = 20, maxBudgetBytes = 1_000_000)
+        val s0 = PageContent()
+        val s1 = s0.copy(strokes = listOf(makeStroke("1", 40)))
+        val s2 = s1.copy(strokes = s1.strokes + makeStroke("2", 40))
+        val s3 = s2.copy(strokes = s2.strokes + makeStroke("3", 40))
+        manager.recordTransition(s0, s1)
+        manager.recordTransition(s1, s2)
+        manager.recordTransition(s2, s3)
+
+        var cur = manager.undo(s3)!! // cur=s2, redo=[delta(s2->s3)]
+        cur = manager.undo(cur)!!    // cur=s1, redo=[delta(s2->s3), delta(s1->s2)]
+        assertEquals(2, manager.redoSize)
+
+        // Trim just below total bytes so 1 redo entry (the oldest: s2->s3) is evicted while s1->s2 stays valid.
+        val target = (manager.estimatedBytes - 1L).toInt()
+        manager.trimToBytes(target)
+        assertEquals(1, manager.redoSize)
+        assertEquals("Top redo delta must cleanly reconstruct s2 from s1", s2, manager.redo(cur))
+    }
 }

@@ -82,7 +82,8 @@ data class MergedDatabaseResult(
     val updatedAt: Long,
     val rows: List<DatabaseRowSyncRecord>,
     val folderId: String? = null,
-    val metaUpdatedAt: Long? = null
+    val metaUpdatedAt: Long? = null,
+    val deletedViewIds: Set<String> = emptySet()
 )
 
 object PlannerEngine {
@@ -292,18 +293,97 @@ object PlannerEngine {
     ): List<RowModel> {
         if (sorts.isEmpty()) return rows.sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
         val propsById = schema.properties.associateBy { it.id }
+        val activeRules = sorts.mapNotNull { rule ->
+            propsById[rule.propertyId]?.let { prop -> rule to prop }
+        }
+        if (activeRules.isEmpty()) return rows.sortedWith(compareBy({ it.sortOrder }, { it.createdAt }))
 
-        return rows.sortedWith { a, b ->
-            for (rule in sorts) {
-                val prop = propsById[rule.propertyId] ?: continue
-                val cmp = compareByProperty(a, b, prop, schema, todayEpochDay)
-                if (cmp != 0) {
-                    return@sortedWith if (rule.ascending) cmp else -cmp
+        val locale = Locale.getDefault()
+        // Precompute per-rule option lookup maps and per-row sort keys once (O(N * R))
+        // instead of allocating HashMaps and sorting option strings inside the comparator (O(N log N)).
+        val ruleKeys: List<Array<Any?>> = activeRules.map { (_, prop) ->
+            when (prop.type) {
+                PropertyType.TITLE -> Array<Any?>(rows.size) { i -> rows[i].title.lowercase(locale) }
+                PropertyType.TEXT -> Array<Any?>(rows.size) { i ->
+                    rows[i].props[prop.id]?.text?.takeIf { it.isNotBlank() }?.lowercase(locale)
+                }
+                PropertyType.NUMBER -> Array<Any?>(rows.size) { i ->
+                    rows[i].props[prop.id]?.number
+                }
+                PropertyType.CHECKBOX -> Array<Any?>(rows.size) { i ->
+                    rows[i].props[prop.id]?.checkbox == true
+                }
+                PropertyType.DATE -> Array<Any?>(rows.size) { i ->
+                    val cell = rows[i].props[prop.id]
+                    val day = cell?.dateEpochDay
+                    if (day == null) null else day to (cell.startTimeMinutes ?: Int.MAX_VALUE)
+                }
+                PropertyType.DUE_COUNTDOWN -> Array<Any?>(rows.size) { i ->
+                    computeDueCountdown(resolveTargetDateEpochDay(rows[i], prop, schema), todayEpochDay).daysDiff
+                }
+                PropertyType.SELECT, PropertyType.STATUS -> {
+                    val indexMap = prop.options.mapIndexed { idx, opt -> opt.id to idx }.toMap()
+                    Array<Any?>(rows.size) { i ->
+                        rows[i].props[prop.id]?.optionId?.let { indexMap[it] } ?: Int.MAX_VALUE
+                    }
+                }
+                PropertyType.MULTI_SELECT -> {
+                    val optNames = prop.options.associate { it.id to it.name.lowercase(locale) }
+                    Array<Any?>(rows.size) { i ->
+                        rows[i].props[prop.id]?.optionIds
+                            ?.mapNotNull { optNames[it] }
+                            ?.sorted()
+                            ?.joinToString(",")
+                            ?.ifEmpty { null }
+                    }
+                }
+                PropertyType.NOTEBOOK -> Array<Any?>(rows.size) { i ->
+                    !rows[i].props[prop.id]?.notebookId.isNullOrBlank()
                 }
             }
+        }
+
+        val order = Array(rows.size) { it }
+        order.sortWith { ia, ib ->
+            for (r in activeRules.indices) {
+                val (rule, prop) = activeRules[r]
+                val ka = ruleKeys[r][ia]
+                val kb = ruleKeys[r][ib]
+                val cmp = when (prop.type) {
+                    PropertyType.TITLE -> (ka as String).compareTo(kb as String)
+                    PropertyType.TEXT, PropertyType.MULTI_SELECT -> compareNullableStringsPreLower(ka as String?, kb as String?)
+                    PropertyType.NUMBER -> compareNullableNumbers(ka as Double?, kb as Double?)
+                    PropertyType.CHECKBOX -> (ka as Boolean).compareTo(kb as Boolean)
+                    PropertyType.DATE -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val da = ka as Pair<Long, Int>?
+                        @Suppress("UNCHECKED_CAST")
+                        val db = kb as Pair<Long, Int>?
+                        compareNullableLongs(da?.first, db?.first, da?.second ?: Int.MAX_VALUE, db?.second ?: Int.MAX_VALUE)
+                    }
+                    PropertyType.DUE_COUNTDOWN -> compareNullableLongs(ka as Long?, kb as Long?, 0, 0)
+                    PropertyType.SELECT, PropertyType.STATUS -> (ka as Int).compareTo(kb as Int)
+                    PropertyType.NOTEBOOK -> (kb as Boolean).compareTo(ka as Boolean)
+                }
+                if (cmp != 0) {
+                    return@sortWith if (rule.ascending) cmp else -cmp
+                }
+            }
+            val a = rows[ia]
+            val b = rows[ib]
             val orderCmp = a.sortOrder.compareTo(b.sortOrder)
             if (orderCmp != 0) orderCmp else a.createdAt.compareTo(b.createdAt)
         }
+        return ArrayList<RowModel>(rows.size).also { out ->
+            for (idx in order) out.add(rows[idx])
+        }
+    }
+
+    private fun compareNullableStringsPreLower(na: String?, nb: String?): Int = when {
+        na == null && nb == null -> 0
+        na == null -> 1
+        nb == null -> -1
+        else -> na.compareTo(nb)
     }
 
     private fun compareByProperty(
@@ -644,12 +724,12 @@ object PlannerEngine {
         if (maxOccStart < startEpochDay) return emptyList()
 
         val baseStart = LocalDate.ofEpochDay(startEpochDay)
-        val winStart = LocalDate.ofEpochDay(windowStart)
+        val winStartForDuration = LocalDate.ofEpochDay(windowStart - duration)
         val maxStartDate = LocalDate.ofEpochDay(maxOccStart)
         val excluded = recurrenceSpec.excludedEpochDays
         val results = mutableListOf<Pair<Long, Long>>()
         var iterations = 0
-        val maxIterations = 400
+        val maxIterations = 20_000
 
         when (recurrenceRule) {
             RecurrenceRule.DAILY -> {
@@ -687,7 +767,7 @@ object PlannerEngine {
             RecurrenceRule.MONTHLY -> {
                 val anchorDayOfMonth = baseStart.dayOfMonth
                 var monthIndex = 0L
-                val approxMonths = ((winStart.year - baseStart.year) * 12L + (winStart.monthValue - baseStart.monthValue)) - 1L
+                val approxMonths = ((winStartForDuration.year - baseStart.year) * 12L + (winStartForDuration.monthValue - baseStart.monthValue)) - 1L
                 if (approxMonths > 0L) monthIndex = approxMonths
                 while (iterations++ < maxIterations) {
                     val firstOfMonth = baseStart.withDayOfMonth(1).plusMonths(monthIndex)
@@ -705,6 +785,77 @@ object PlannerEngine {
             RecurrenceRule.NONE -> Unit
         }
         return results
+    }
+
+    private fun hasAnyOccurrenceInWindow(
+        startEpochDay: Long,
+        endEpochDay: Long,
+        recurrenceSpec: RecurrenceSpec,
+        windowStart: Long,
+        windowEnd: Long
+    ): Boolean {
+        val duration = (endEpochDay - startEpochDay).coerceAtLeast(0L)
+        val rule = recurrenceSpec.rule
+        if (rule == RecurrenceRule.NONE) {
+            return startEpochDay <= windowEnd && endEpochDay >= windowStart &&
+                startEpochDay !in recurrenceSpec.excludedEpochDays
+        }
+        val effectiveUntil = recurrenceSpec.untilEpochDay
+            ?: RecurrenceSpec.defaultUntilEpochDay(rule, startEpochDay)
+        if (effectiveUntil != null && effectiveUntil < startEpochDay) return false
+        val maxOccStart = if (effectiveUntil != null) minOf(windowEnd, effectiveUntil) else windowEnd
+        if (maxOccStart < startEpochDay) return false
+        val excluded = recurrenceSpec.excludedEpochDays
+        val baseStart = LocalDate.ofEpochDay(startEpochDay)
+        val maxStartDate = LocalDate.ofEpochDay(maxOccStart)
+        var iterations = 0
+        val maxIterations = 20_000
+        when (rule) {
+            RecurrenceRule.DAILY -> {
+                var day = maxOf(startEpochDay, windowStart - duration)
+                while (day <= maxOccStart && iterations++ < maxIterations) {
+                    if (day + duration >= windowStart && day !in excluded) return true
+                    day += 1L
+                }
+            }
+            RecurrenceRule.WEEKDAYS -> {
+                var day = maxOf(startEpochDay, windowStart - duration)
+                while (day <= maxOccStart && iterations++ < maxIterations) {
+                    val d = LocalDate.ofEpochDay(day)
+                    if (d.dayOfWeek != DayOfWeek.SATURDAY && d.dayOfWeek != DayOfWeek.SUNDAY &&
+                        day + duration >= windowStart && day !in excluded
+                    ) return true
+                    day += 1L
+                }
+            }
+            RecurrenceRule.WEEKLY -> {
+                var day = startEpochDay
+                if (day < windowStart - duration) {
+                    val weeksToSkip = (((windowStart - duration) - day) / 7L).coerceAtLeast(0L)
+                    day += weeksToSkip * 7L
+                }
+                while (day <= maxOccStart && iterations++ < maxIterations) {
+                    if (day + duration >= windowStart && day !in excluded) return true
+                    day += 7L
+                }
+            }
+            RecurrenceRule.MONTHLY -> {
+                val anchorDayOfMonth = baseStart.dayOfMonth
+                val winStartForDuration = LocalDate.ofEpochDay(windowStart - duration)
+                var monthIndex = (((winStartForDuration.year - baseStart.year) * 12L + (winStartForDuration.monthValue - baseStart.monthValue)) - 1L).coerceAtLeast(0L)
+                while (iterations++ < maxIterations) {
+                    val firstOfMonth = baseStart.withDayOfMonth(1).plusMonths(monthIndex)
+                    val clampedDay = minOf(anchorDayOfMonth, firstOfMonth.lengthOfMonth())
+                    val occDate = firstOfMonth.withDayOfMonth(clampedDay)
+                    if (occDate.isAfter(maxStartDate)) break
+                    val occStart = occDate.toEpochDay()
+                    if (occStart >= startEpochDay && occStart + duration >= windowStart && occStart !in excluded) return true
+                    monthIndex++
+                }
+            }
+            RecurrenceRule.NONE -> Unit
+        }
+        return false
     }
 
     /**
@@ -731,29 +882,17 @@ object PlannerEngine {
                 if (newUntil < startEpochDay) return null
                 val prunedExcluded = spec.excludedEpochDays.filterTo(linkedSetOf()) { it <= newUntil }
                 val updated = spec.copy(untilEpochDay = newUntil, excludedEpochDays = prunedExcluded)
-                val remaining = expandRecurrenceInWindow(
-                    startEpochDay = startEpochDay,
-                    endEpochDay = endEpochDay,
-                    recurrenceSpec = updated,
-                    windowStart = startEpochDay,
-                    windowEnd = newUntil
-                )
-                if (remaining.isEmpty()) null else updated
+                if (!hasAnyOccurrenceInWindow(startEpochDay, endEpochDay, updated, startEpochDay, newUntil)) null else updated
             }
             RecurringDeleteScope.THIS_ONLY -> {
                 val updated = spec.copy(
                     untilEpochDay = effectiveUntil,
                     excludedEpochDays = spec.excludedEpochDays + occurrenceStartEpochDay
                 )
-                if (effectiveUntil != null) {
-                    val remaining = expandRecurrenceInWindow(
-                        startEpochDay = startEpochDay,
-                        endEpochDay = endEpochDay,
-                        recurrenceSpec = updated,
-                        windowStart = startEpochDay,
-                        windowEnd = effectiveUntil
-                    )
-                    if (remaining.isEmpty()) return null
+                if (effectiveUntil != null &&
+                    !hasAnyOccurrenceInWindow(startEpochDay, endEpochDay, updated, startEpochDay, effectiveUntil)
+                ) {
+                    return null
                 }
                 updated
             }
@@ -830,12 +969,59 @@ object PlannerEngine {
             remote.updatedAt >= local.updatedAt -> remote
             else -> local
         }
+        val other = if (local == null) null else if (base === remote) local else remote
+
+        val allDeletedProps = (local?.schema?.deletedPropertyIds.orEmpty() + remote.schema.deletedPropertyIds)
+        val mergedPropsById = LinkedHashMap<String, DatabaseProperty>()
+        base.schema.properties.forEach { prop ->
+            if (prop.id !in allDeletedProps) mergedPropsById[prop.id] = prop
+        }
+        other?.schema?.properties?.forEach { prop ->
+            if (prop.id in allDeletedProps) return@forEach
+            val existing = mergedPropsById[prop.id]
+            if (existing == null) {
+                mergedPropsById[prop.id] = prop
+            } else if (existing.type == prop.type &&
+                prop.type in setOf(PropertyType.SELECT, PropertyType.MULTI_SELECT, PropertyType.STATUS) &&
+                prop.options.isNotEmpty()
+            ) {
+                val mergedOptions = LinkedHashMap<String, PropertyOption>()
+                existing.options.forEach { mergedOptions[it.id] = it }
+                prop.options.forEach { opt -> if (opt.id !in mergedOptions) mergedOptions[opt.id] = opt }
+                if (mergedOptions.size != existing.options.size) {
+                    mergedPropsById[prop.id] = existing.copy(options = mergedOptions.values.toList())
+                }
+            }
+        }
+        val mergedSchema = DatabaseSchema(
+            properties = mergedPropsById.values.mapIndexed { idx, prop -> prop.copy(sortOrder = idx) },
+            deletedPropertyIds = allDeletedProps - mergedPropsById.keys
+        )
+
+        val allDeletedViews = (local?.deletedViewIds.orEmpty() + remote.deletedViewIds)
+        val mergedViewsById = LinkedHashMap<String, SavedDatabaseView>()
+        base.views.forEach { view ->
+            if (view.id !in allDeletedViews) mergedViewsById[view.id] = view
+        }
+        other?.views?.forEach { view ->
+            if (view.id !in allDeletedViews && view.id !in mergedViewsById) {
+                mergedViewsById[view.id] = view
+            }
+        }
+
         val rowMap = LinkedHashMap<String, DatabaseRowSyncRecord>()
         local?.rows?.forEach { rowMap[it.id] = it }
         remote.rows.forEach { rem ->
             val existing = rowMap[rem.id]
-            if (existing == null || rem.updatedAt > existing.updatedAt) {
-                rowMap[rem.id] = rem
+            when {
+                existing == null -> rowMap[rem.id] = rem
+                existing.isDeleted && rem.isDeleted ->
+                    rowMap[rem.id] = if (rem.updatedAt >= existing.updatedAt) rem else existing
+                existing.isDeleted ->
+                    rowMap[rem.id] = existing.copy(updatedAt = maxOf(existing.updatedAt, rem.updatedAt))
+                rem.isDeleted ->
+                    rowMap[rem.id] = rem.copy(updatedAt = maxOf(existing.updatedAt, rem.updatedAt))
+                rem.updatedAt > existing.updatedAt -> rowMap[rem.id] = rem
             }
         }
         val mergedUpdatedAt = maxOf(local?.updatedAt ?: 0L, remote.updatedAt)
@@ -852,14 +1038,15 @@ object PlannerEngine {
             icon = base.icon,
             colorHex = base.colorHex,
             folderId = base.folderId,
-            schema = base.schema,
-            views = base.views,
+            schema = mergedSchema,
+            views = mergedViewsById.values.toList(),
             showInCalendar = base.showInCalendar,
-            isDeleted = base.isDeleted,
+            isDeleted = base.isDeleted || (local?.isDeleted == true) || remote.isDeleted,
             createdAt = createdAt,
             updatedAt = mergedUpdatedAt,
             rows = rowMap.values.toList(),
-            metaUpdatedAt = mergedMetaUpdatedAt
+            metaUpdatedAt = mergedMetaUpdatedAt,
+            deletedViewIds = allDeletedViews - mergedViewsById.keys
         )
     }
 
@@ -884,20 +1071,33 @@ object PlannerEngine {
                 merged[rem.id] = rem
             } else {
                 val winner = if (rem.updatedAt > existing.updatedAt) rem else existing
-                merged[rem.id] = if (!existing.isDeleted && !rem.isDeleted) {
-                    val localSpec = RecurrenceSpec.parse(existing.recurrenceRule)
-                    val remoteSpec = RecurrenceSpec.parse(rem.recurrenceRule)
-                    if (localSpec.rule != RecurrenceRule.NONE && localSpec.rule == remoteSpec.rule) {
-                        val mergedSpec = mergeRecurrenceSpecs(localSpec, remoteSpec)
-                        winner.copy(
-                            recurrenceRule = mergedSpec.encode(),
-                            updatedAt = maxOf(existing.updatedAt, rem.updatedAt)
-                        )
-                    } else {
-                        winner
+                val maxUpdatedAt = maxOf(existing.updatedAt, rem.updatedAt)
+                merged[rem.id] = when {
+                    existing.isDeleted || rem.isDeleted ->
+                        (if (rem.isDeleted) rem else existing).copy(isDeleted = true, updatedAt = maxUpdatedAt)
+                    else -> {
+                        val localSpec = RecurrenceSpec.parse(existing.recurrenceRule)
+                        val remoteSpec = RecurrenceSpec.parse(rem.recurrenceRule)
+                        if (localSpec.rule != RecurrenceRule.NONE && localSpec.rule == remoteSpec.rule) {
+                            val mergedSpec = if (existing.startDateEpochDay == rem.startDateEpochDay) {
+                                mergeRecurrenceSpecs(localSpec, remoteSpec)
+                            } else {
+                                val winnerSpec = if (winner === rem) remoteSpec else localSpec
+                                val filteredExcluded = (localSpec.excludedEpochDays + remoteSpec.excludedEpochDays)
+                                    .filterTo(linkedSetOf()) { day ->
+                                        day >= winner.startDateEpochDay &&
+                                            (winnerSpec.untilEpochDay == null || day <= winnerSpec.untilEpochDay)
+                                    }
+                                RecurrenceSpec(winnerSpec.rule, winnerSpec.untilEpochDay, filteredExcluded)
+                            }
+                            winner.copy(
+                                recurrenceRule = mergedSpec.encode(),
+                                updatedAt = maxUpdatedAt
+                            )
+                        } else {
+                            winner
+                        }
                     }
-                } else {
-                    winner
                 }
             }
         }
@@ -915,11 +1115,12 @@ object PlannerEngine {
     fun computeColumnCalculation(
         rows: List<RowModel>,
         property: DatabaseProperty,
-        calculation: ColumnCalculation
+        calculation: ColumnCalculation,
+        schema: DatabaseSchema? = null
     ): CalculationResult? {
         if (calculation == ColumnCalculation.NONE) return null
 
-        val nonEmptyCount = rows.count { row -> isCellNonEmpty(row, property) }
+        val nonEmptyCount = rows.count { row -> isCellNonEmpty(row, property, schema) }
         val totalCount = rows.size
         val emptyCount = totalCount - nonEmptyCount
 
@@ -963,7 +1164,7 @@ object PlannerEngine {
         )
     }
 
-    private fun isCellNonEmpty(row: RowModel, prop: DatabaseProperty): Boolean {
+    private fun isCellNonEmpty(row: RowModel, prop: DatabaseProperty, schema: DatabaseSchema? = null): Boolean {
         val cell = row.props[prop.id]
         return when (prop.type) {
             PropertyType.TITLE -> row.title.isNotBlank()
@@ -972,7 +1173,13 @@ object PlannerEngine {
             PropertyType.SELECT, PropertyType.STATUS -> !cell?.optionId.isNullOrBlank()
             PropertyType.MULTI_SELECT -> cell?.optionIds?.isNotEmpty() == true
             PropertyType.DATE -> cell?.dateEpochDay != null
-            PropertyType.DUE_COUNTDOWN -> cell?.dateEpochDay != null
+            PropertyType.DUE_COUNTDOWN -> if (schema != null) {
+                resolveTargetDateEpochDay(row, prop, schema) != null
+            } else {
+                val targetId = prop.targetDatePropertyId
+                if (targetId != null) row.props[targetId]?.dateEpochDay != null
+                else cell?.dateEpochDay != null
+            }
             PropertyType.CHECKBOX -> cell?.checkbox == true
             PropertyType.NOTEBOOK -> !cell?.notebookId.isNullOrBlank()
         }
@@ -980,12 +1187,12 @@ object PlannerEngine {
 
     /**
      * Converts Android CalendarContract all-day timestamps (stored in UTC with exclusive end)
-     * into inclusive local epoch days.
+     * into inclusive local epoch days. Also handles non-standard inclusive 23:59:59Z and 0-length ranges.
      */
     fun convertAllDayUtcRangeToEpochDays(beginMillisUtc: Long, endMillisUtc: Long): Pair<Long, Long> {
         val startDay = Instant.ofEpochMilli(beginMillisUtc).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay()
-        val rawEndDay = Instant.ofEpochMilli(endMillisUtc).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay()
-        val inclusiveEnd = (rawEndDay - 1L).coerceAtLeast(startDay)
+        val inclusiveEndMillis = (endMillisUtc - 1L).coerceAtLeast(beginMillisUtc)
+        val inclusiveEnd = Instant.ofEpochMilli(inclusiveEndMillis).atZone(ZoneOffset.UTC).toLocalDate().toEpochDay().coerceAtLeast(startDay)
         return startDay to inclusiveEnd
     }
 

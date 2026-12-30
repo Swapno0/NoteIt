@@ -6,29 +6,34 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.decodeFromStream
 
 @Serializable
-enum class ToolType(val displayName: String) {
-    FOUNTAIN("Fountain"),
-    FOUNTAIN_SOFT("Fountain 2"),
-    BALLPOINT("Ballpoint"),
-    BRUSH("Brush"),
-    PENCIL("Pencil"),
-    HIGHLIGHTER("Highlighter"),
-    ERASER("Eraser"),
-    LASSO("Lasso"),
-    CAPTURE("Capture"),
-    SHAPE("Shape"),
-    TEXT("Text"),
-    BLOCK("Blocks"),
-    IMAGE("Image"),
-    LASER("Laser"),
-    HAND("Pan / Zoom"),
-    CHANGE_STYLE("Change Style");
+enum class ToolType(val displayName: String, val binaryId: Int) {
+    FOUNTAIN("Fountain", 0),
+    FOUNTAIN_SOFT("Fountain 2", 1),
+    BALLPOINT("Ballpoint", 2),
+    BRUSH("Brush", 3),
+    PENCIL("Pencil", 4),
+    HIGHLIGHTER("Highlighter", 5),
+    ERASER("Eraser", 6),
+    LASSO("Lasso", 7),
+    CAPTURE("Capture", 8),
+    SHAPE("Shape", 9),
+    TEXT("Text", 10),
+    BLOCK("Blocks", 11),
+    IMAGE("Image", 12),
+    LASER("Laser", 13),
+    HAND("Pan / Zoom", 14),
+    CHANGE_STYLE("Change Style", 15);
 
     val isInkPen: Boolean
         get() = this == FOUNTAIN || this == FOUNTAIN_SOFT || this == BALLPOINT || this == BRUSH || this == PENCIL
 
     val isDrawingTool: Boolean
         get() = isInkPen || this == HIGHLIGHTER
+
+    companion object {
+        private val byBinaryId: Map<Int, ToolType> = entries.associateBy { it.binaryId }
+        fun fromBinaryId(id: Int): ToolType = byBinaryId[id] ?: FOUNTAIN
+    }
 }
 
 @Serializable

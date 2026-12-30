@@ -45,7 +45,8 @@ object InkGeometryEraser {
         segments: List<EraserSegment>,
         radius: Float,
         highlighterOnly: Boolean,
-        isDarkPaper: Boolean
+        isDarkPaper: Boolean,
+        candidateMask: BooleanArray? = null
     ): EraserResult {
         if (segments.isEmpty()) return EraserResult(strokes, shapes, false)
 
@@ -58,7 +59,12 @@ object InkGeometryEraser {
         var changed = false
         val keptStrokes = ArrayList<InkStroke>(strokes.size)
 
-        for (stroke in strokes) {
+        for (i in strokes.indices) {
+            val stroke = strokes[i]
+            if (candidateMask != null && i < candidateMask.size && !candidateMask[i]) {
+                keptStrokes.add(stroke)
+                continue
+            }
             if (highlighterOnly && stroke.toolType != ToolType.HIGHLIGHTER) {
                 keptStrokes.add(stroke)
                 continue
@@ -122,7 +128,8 @@ object InkGeometryEraser {
         segments: List<EraserSegment>,
         radius: Float,
         highlighterOnly: Boolean,
-        isDarkPaper: Boolean
+        isDarkPaper: Boolean,
+        candidateMask: BooleanArray? = null
     ): EraserResult {
         if (segments.isEmpty()) return EraserResult(strokes, shapes, false)
 
@@ -140,7 +147,12 @@ object InkGeometryEraser {
         var changed = false
         val outStrokes = ArrayList<InkStroke>(strokes.size)
 
-        for (stroke in strokes) {
+        for (i in strokes.indices) {
+            val stroke = strokes[i]
+            if (candidateMask != null && i < candidateMask.size && !candidateMask[i]) {
+                outStrokes.add(stroke)
+                continue
+            }
             if (highlighterOnly && stroke.toolType != ToolType.HIGHLIGHTER) {
                 outStrokes.add(stroke)
                 continue
@@ -184,15 +196,17 @@ object InkGeometryEraser {
             for (part in parts) {
                 val partBox = part.shape.computeBoundingBox() ?: continue
                 val pad = stroke.strokeWidth + radius * 0.25f
-                val filteredPts = stroke.points.filter { p ->
-                    p.x in (partBox.xMin - pad)..(partBox.xMax + pad) &&
-                        p.y in (partBox.yMin - pad)..(partBox.yMax + pad)
-                }.ifEmpty {
-                    listOf(
-                        StrokePoint(partBox.xMin, partBox.yMin, 0.5f, stroke.points.firstOrNull()?.timestampMs ?: 0L),
-                        StrokePoint(partBox.xMax, partBox.yMax, 0.5f, stroke.points.lastOrNull()?.timestampMs ?: 0L)
-                    )
-                }
+                val filteredPts = filterSurvivingPointsForPart(
+                    points = stroke.points,
+                    partBoxMinX = partBox.xMin,
+                    partBoxMinY = partBox.yMin,
+                    partBoxMaxX = partBox.xMax,
+                    partBoxMaxY = partBox.yMax,
+                    pad = pad,
+                    segments = segments,
+                    eraserRadius = radius,
+                    strokeWidth = stroke.strokeWidth
+                )
 
                 outStrokes.add(
                     InkStrokeBridge.toInkStrokeModel(
@@ -213,6 +227,90 @@ object InkGeometryEraser {
         }
 
         return EraserResult(outStrokes, shapes, changed)
+    }
+
+    internal fun filterSurvivingPointsForPart(
+        points: List<StrokePoint>,
+        partBoxMinX: Float,
+        partBoxMinY: Float,
+        partBoxMaxX: Float,
+        partBoxMaxY: Float,
+        pad: Float,
+        segments: List<EraserSegment>,
+        eraserRadius: Float,
+        strokeWidth: Float
+    ): List<StrokePoint> {
+        val eraseHitRadius = eraserRadius + strokeWidth * 0.45f
+        val runs = mutableListOf<List<StrokePoint>>()
+        var current = mutableListOf<StrokePoint>()
+
+        fun flushRun() {
+            if (current.isNotEmpty()) {
+                runs.add(current)
+                current = mutableListOf()
+            }
+        }
+
+        fun pointHitByEraser(px: Float, py: Float): Boolean =
+            segments.any { seg -> pointToSegmentDist(px, py, seg.x0, seg.y0, seg.x1, seg.y1) <= eraseHitRadius }
+
+        fun segmentHitByEraser(p0: StrokePoint, p1: StrokePoint): Boolean {
+            val midX = (p0.x + p1.x) * 0.5f
+            val midY = (p0.y + p1.y) * 0.5f
+            return segments.any { seg ->
+                pointToSegmentDist(seg.x0, seg.y0, p0.x, p0.y, p1.x, p1.y) <= eraseHitRadius ||
+                    pointToSegmentDist(seg.x1, seg.y1, p0.x, p0.y, p1.x, p1.y) <= eraseHitRadius ||
+                    pointToSegmentDist(midX, midY, seg.x0, seg.y0, seg.x1, seg.y1) <= eraseHitRadius
+            }
+        }
+
+        for (i in points.indices) {
+            val p = points[i]
+            val inBox = p.x in (partBoxMinX - pad)..(partBoxMaxX + pad) &&
+                p.y in (partBoxMinY - pad)..(partBoxMaxY + pad)
+            if (!inBox || pointHitByEraser(p.x, p.y)) {
+                flushRun()
+                continue
+            }
+            if (i > 0 && current.isNotEmpty() && segmentHitByEraser(points[i - 1], p)) {
+                flushRun()
+            }
+            current.add(p)
+        }
+        flushRun()
+
+        val multiPointRuns = runs.filter { it.size >= 2 }
+        val candidates = multiPointRuns.ifEmpty { runs }
+        if (candidates.size == 2 && points.size >= 3) {
+            val seamThreshold = max(strokeWidth * 3f, 24f)
+            val originalClosed = hypot(
+                points.last().x - points.first().x,
+                points.last().y - points.first().y
+            ) <= seamThreshold
+            val runEndsMeet = hypot(
+                candidates[1].last().x - candidates[0].first().x,
+                candidates[1].last().y - candidates[0].first().y
+            ) <= seamThreshold
+            if (originalClosed && runEndsMeet) {
+                return candidates[1] + candidates[0]
+            }
+        }
+        if (candidates.isNotEmpty()) {
+            return candidates.maxBy { it.size }
+        }
+        return listOf(
+            StrokePoint(partBoxMinX, partBoxMinY, 0.5f, points.firstOrNull()?.timestampMs ?: 0L),
+            StrokePoint(partBoxMaxX, partBoxMaxY, 0.5f, points.lastOrNull()?.timestampMs ?: 0L)
+        )
+    }
+
+    private fun pointToSegmentDist(px: Float, py: Float, x0: Float, y0: Float, x1: Float, y1: Float): Float {
+        val dx = x1 - x0
+        val dy = y1 - y0
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-6f) return hypot(px - x0, py - y0)
+        val t = (((px - x0) * dx + (py - y0) * dy) / lenSq).coerceIn(0f, 1f)
+        return hypot(px - (x0 + t * dx), py - (y0 + t * dy))
     }
 
     private fun intersectsSegmentNative(

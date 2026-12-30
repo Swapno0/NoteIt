@@ -169,6 +169,22 @@ private fun DocumentThemeTokens.toPalette(): DecorationPalette = DecorationPalet
     findHighlightActive = linkColor.copy(alpha = 0.50f).toArgb()
 )
 
+private fun replaceEditableMinimal(s: Editable, nextText: String) {
+    val oldText = s.toString()
+    if (oldText == nextText) return
+    val oldLen = oldText.length
+    val newLen = nextText.length
+    var prefix = 0
+    while (prefix < oldLen && prefix < newLen && oldText[prefix] == nextText[prefix]) prefix++
+    var suffix = 0
+    while (
+        suffix < oldLen - prefix &&
+        suffix < newLen - prefix &&
+        oldText[oldLen - 1 - suffix] == nextText[newLen - 1 - suffix]
+    ) suffix++
+    s.replace(prefix, oldLen - suffix, nextText.substring(prefix, newLen - suffix))
+}
+
 @SuppressLint("AppCompatCustomView")
 private class ContinuousEditText(context: Context) : EditText(context) {
     private var initialized = false
@@ -185,6 +201,8 @@ private class ContinuousEditText(context: Context) : EditText(context) {
     var lastRenderedFindMatches: List<FindMatch>? = null
     var lastRenderedActiveMatch: FindMatch? = null
     var lastAutoCorrectEnabled: Boolean? = null
+    var awaitingEchoOldBlocks: List<TextBlock>? = null
+    var awaitingEchoNewBlocks: List<TextBlock>? = null
     var densityScale: Float = resources.displayMetrics.density
     var indentStepPx: Int = (20f * densityScale).toInt()
     var onSelectionUpdate: (Int, Int) -> Unit = { _, _ -> }
@@ -201,6 +219,7 @@ private class ContinuousEditText(context: Context) : EditText(context) {
     private var downBlockIndex = -1
     private var isPrefixTap = false
     private var currentListNumbers: IntArray = IntArray(0)
+    private var lastRenderedListNumbers: IntArray = IntArray(0)
     private val decorPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val clipRect = Rect()
     private val scratchRectF = RectF()
@@ -481,150 +500,216 @@ private class ContinuousEditText(context: Context) : EditText(context) {
     ) {
         val editable = text ?: return
         val len = editable.length
-        // Remove ONLY our own tagged spans — never touch IME composing or selection spans.
-        editable.getSpans(0, len, DocRenderSpan::class.java).forEach { editable.removeSpan(it) }
-
-        val matchByBlock = if (findMatches.isEmpty()) emptyMap() else findMatches.groupBy { it.blockId }
+        val listNumMap = TextEditing.computeListNumbers(allBlocks)
         val nums = IntArray(blocks.size)
         for (i in blocks.indices) {
-            nums[i] = if (blocks[i].kind == TextBlockKind.NUMBER) {
-                TextEditing.number(allBlocks, blocks[i].id)
-            } else 1
+            val b = blocks[i]
+            nums[i] = if (b.kind == TextBlockKind.NUMBER) (listNumMap[b.id] ?: 1) else 1
         }
+        val matchByBlock = if (findMatches.isEmpty()) emptyMap() else findMatches.groupBy { it.blockId }
+
+        // Fast incremental path: when block count/IDs, palette, font, and find highlights match,
+        // update only the paragraphs whose block data or list number actually changed.
+        val prevBlocks = lastRenderedBlocks
+        val prevNums = lastRenderedListNumbers
+        val canIncremental = prevBlocks != null &&
+            prevBlocks.size == blocks.size &&
+            prevNums.size == nums.size &&
+            lastRenderedPalette == colors &&
+            lastRenderedFindMatches == findMatches &&
+            lastRenderedActiveMatch == activeFindMatch &&
+            blocks.indices.all { idx -> prevBlocks[idx].id == blocks[idx].id }
+
+        if (canIncremental) {
+            val changedIndices = ArrayList<Int>(4)
+            for (i in blocks.indices) {
+                if (prevBlocks!![i] != blocks[i] || prevNums[i] != nums[i]) {
+                    changedIndices.add(i)
+                    if (changedIndices.size > 3) break
+                }
+            }
+            if (changedIndices.isEmpty()) {
+                currentListNumbers = nums
+                return
+            }
+            if (changedIndices.size <= 3) {
+                currentListNumbers = nums
+                for (i in changedIndices) {
+                    val r = joined.ranges.getOrNull(i) ?: continue
+                    val pStart = r.first.coerceIn(0, len)
+                    val pEnd = r.last.coerceIn(pStart, len)
+                    val paraEnd = if (i < blocks.size - 1) (pEnd + 1).coerceAtMost(len) else len
+                    val existing = editable.getSpans(pStart, paraEnd, DocRenderSpan::class.java)
+                    for (sp in existing) {
+                        val spStart = editable.getSpanStart(sp)
+                        val spEnd = editable.getSpanEnd(sp)
+                        val inside = if (i < blocks.size - 1) {
+                            spStart >= pStart && spStart < paraEnd && spEnd <= paraEnd
+                        } else {
+                            spStart >= pStart && spEnd <= len
+                        }
+                        if (inside) editable.removeSpan(sp)
+                    }
+                    applyBlockRenderSpans(editable, len, i, blocks, r, colors, matchByBlock, activeFindMatch)
+                }
+                lastRenderedListNumbers = nums
+                invalidate()
+                return
+            }
+        }
+
+        // Full pass: remove ONLY our own tagged spans — never touch IME composing or selection spans.
+        editable.getSpans(0, len, DocRenderSpan::class.java).forEach { editable.removeSpan(it) }
         currentListNumbers = nums
-
         for (i in blocks.indices) {
-            val block = blocks[i]
             val r = joined.ranges.getOrNull(i) ?: continue
-            val pStart = r.first.coerceIn(0, len)
-            val pEnd = r.last.coerceIn(pStart, len)
-            val spanFlags = if (pStart == pEnd) {
-                Spanned.SPAN_INCLUSIVE_INCLUSIVE
-            } else {
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-            }
-            val paraRange = computeParagraphSpanRange(i, blocks.size, r, len)
-            val leadingMarginPx = block.depth.coerceIn(0, 6) * indentStepPx + prefixWidthFor(block.kind)
+            applyBlockRenderSpans(editable, len, i, blocks, r, colors, matchByBlock, activeFindMatch)
+        }
+        lastRenderedListNumbers = nums
+        invalidate()
+    }
 
-            // Layout-only leading margin span scoped to non-empty paragraph ranges (including trailing '\n' for non-final blocks)
-            // so Android's Layout never leaks paragraph styles onto adjacent blank lines.
-            if (paraRange != null && leadingMarginPx > 0) {
-                editable.setSpan(
-                    DocLeadingMarginSpan(leadingMarginPx),
-                    paraRange.start,
-                    paraRange.end,
-                    paraRange.flags
-                )
-            }
+    private fun applyBlockRenderSpans(
+        editable: Editable,
+        len: Int,
+        i: Int,
+        blocks: List<TextBlock>,
+        r: IntRange,
+        colors: DecorationPalette,
+        matchByBlock: Map<String, List<FindMatch>>,
+        activeFindMatch: FindMatch?
+    ) {
+        val block = blocks[i]
+        val pStart = r.first.coerceIn(0, len)
+        val pEnd = r.last.coerceIn(pStart, len)
+        val spanFlags = if (pStart == pEnd) {
+            Spanned.SPAN_INCLUSIVE_INCLUSIVE
+        } else {
+            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+        }
+        val paraRange = computeParagraphSpanRange(i, blocks.size, r, len)
+        val leadingMarginPx = block.depth.coerceIn(0, 6) * indentStepPx + prefixWidthFor(block.kind)
 
-            // Alignment span.
-            val align = when (block.alignment) {
-                "center" -> Layout.Alignment.ALIGN_CENTER
-                "right" -> Layout.Alignment.ALIGN_OPPOSITE
-                else -> Layout.Alignment.ALIGN_NORMAL
-            }
-            if (align != Layout.Alignment.ALIGN_NORMAL && paraRange != null) {
-                editable.setSpan(DocAlignmentSpan(align), paraRange.start, paraRange.end, paraRange.flags)
-            }
+        // Layout-only leading margin span scoped to non-empty paragraph ranges (including trailing '\n' for non-final blocks)
+        // so Android's Layout never leaks paragraph styles onto adjacent blank lines.
+        if (paraRange != null && leadingMarginPx > 0) {
+            editable.setSpan(
+                DocLeadingMarginSpan(leadingMarginPx),
+                paraRange.start,
+                paraRange.end,
+                paraRange.flags
+            )
+        }
 
-            // Block-level typography & color.
-            val blockFg: Int = when {
-                block.textColor != "default" -> documentColors[block.textColor]?.toArgb() ?: colors.body
-                block.kind == TextBlockKind.H1 || block.kind == TextBlockKind.H2 -> colors.headingPrimary
-                block.kind == TextBlockKind.H3 -> colors.headingTertiary
-                block.kind == TextBlockKind.TODO && block.checked -> colors.muted
-                block.kind == TextBlockKind.QUOTE -> colors.muted
-                else -> colors.body
-            }
-            if (pEnd > pStart) {
-                editable.setSpan(DocForegroundSpan(blockFg), pStart, pEnd, spanFlags)
-                when (block.kind) {
-                    TextBlockKind.H1 -> {
-                        editable.setSpan(DocRelativeSizeSpan(1.52f), pStart, pEnd, spanFlags)
-                        editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
-                    }
-                    TextBlockKind.H2 -> {
-                        editable.setSpan(DocRelativeSizeSpan(1.24f), pStart, pEnd, spanFlags)
-                        editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
-                    }
-                    TextBlockKind.H3 -> {
-                        editable.setSpan(DocRelativeSizeSpan(1.06f), pStart, pEnd, spanFlags)
-                        editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
-                    }
-                    TextBlockKind.TODO -> if (block.checked) {
-                        editable.setSpan(DocStrikeSpan(), pStart, pEnd, spanFlags)
-                    }
-                    TextBlockKind.QUOTE -> {
-                        editable.setSpan(DocStyleSpan(Typeface.ITALIC), pStart, pEnd, spanFlags)
-                    }
-                    TextBlockKind.CODE -> {
-                        editable.setSpan(DocTypefaceSpan("monospace"), pStart, pEnd, spanFlags)
-                        editable.setSpan(DocRelativeSizeSpan(0.92f), pStart, pEnd, spanFlags)
-                    }
-                    else -> Unit
+        // Alignment span.
+        val align = when (block.alignment) {
+            "center" -> Layout.Alignment.ALIGN_CENTER
+            "right" -> Layout.Alignment.ALIGN_OPPOSITE
+            else -> Layout.Alignment.ALIGN_NORMAL
+        }
+        if (align != Layout.Alignment.ALIGN_NORMAL && paraRange != null) {
+            editable.setSpan(DocAlignmentSpan(align), paraRange.start, paraRange.end, paraRange.flags)
+        }
+
+        // Block-level typography & color.
+        val blockFg: Int = when {
+            block.textColor != "default" -> documentColors[block.textColor]?.toArgb() ?: colors.body
+            block.kind == TextBlockKind.H1 || block.kind == TextBlockKind.H2 -> colors.headingPrimary
+            block.kind == TextBlockKind.H3 -> colors.headingTertiary
+            block.kind == TextBlockKind.TODO && block.checked -> colors.muted
+            block.kind == TextBlockKind.QUOTE -> colors.muted
+            else -> colors.body
+        }
+        if (pEnd > pStart) {
+            editable.setSpan(DocForegroundSpan(blockFg), pStart, pEnd, spanFlags)
+            when (block.kind) {
+                TextBlockKind.H1 -> {
+                    editable.setSpan(DocRelativeSizeSpan(1.52f), pStart, pEnd, spanFlags)
+                    editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
                 }
+                TextBlockKind.H2 -> {
+                    editable.setSpan(DocRelativeSizeSpan(1.24f), pStart, pEnd, spanFlags)
+                    editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
+                }
+                TextBlockKind.H3 -> {
+                    editable.setSpan(DocRelativeSizeSpan(1.06f), pStart, pEnd, spanFlags)
+                    editable.setSpan(DocStyleSpan(Typeface.BOLD), pStart, pEnd, spanFlags)
+                }
+                TextBlockKind.TODO -> if (block.checked) {
+                    editable.setSpan(DocStrikeSpan(), pStart, pEnd, spanFlags)
+                }
+                TextBlockKind.QUOTE -> {
+                    editable.setSpan(DocStyleSpan(Typeface.ITALIC), pStart, pEnd, spanFlags)
+                }
+                TextBlockKind.CODE -> {
+                    editable.setSpan(DocTypefaceSpan("monospace"), pStart, pEnd, spanFlags)
+                    editable.setSpan(DocRelativeSizeSpan(0.92f), pStart, pEnd, spanFlags)
+                }
+                else -> Unit
+            }
 
-                // Inline spans inside this block.
-                for (sp in block.spans) {
-                    val s = (pStart + sp.start).coerceIn(pStart, pEnd)
-                    val e = (pStart + sp.end).coerceIn(s, pEnd)
-                    if (s >= e) continue
-                    when {
-                        sp.bold && sp.italic -> editable.setSpan(DocStyleSpan(Typeface.BOLD_ITALIC), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sp.bold -> editable.setSpan(DocStyleSpan(Typeface.BOLD), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        sp.italic -> editable.setSpan(DocStyleSpan(Typeface.ITALIC), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    }
-                    if (sp.underline) editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    if (sp.strikethrough) editable.setSpan(DocStrikeSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    if (sp.code) {
-                        editable.setSpan(DocTypefaceSpan("monospace"), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        editable.setSpan(DocRelativeSizeSpan(0.92f), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        if (sp.highlight == null) {
-                            editable.setSpan(DocBackgroundSpan(colors.elevatedBg), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        }
-                    }
-                    sp.highlight?.let { hl ->
-                        documentColors[hl]?.copy(alpha = 0.34f)?.toArgb()?.let { argb ->
-                            editable.setSpan(DocBackgroundSpan(argb), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        }
-                    }
-                    val customFg = sp.color?.let { documentColors[it]?.toArgb() }
-                    val isWikilink = !sp.linkedDocId.isNullOrBlank()
-                    if (isWikilink) {
-                        editable.setSpan(DocForegroundSpan(customFg ?: colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        if (sp.highlight == null && !sp.code) {
-                            editable.setSpan(DocBackgroundSpan(colors.link and 0x00FFFFFF or 0x1F000000), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        }
-                    } else if (customFg != null) {
-                        editable.setSpan(DocForegroundSpan(customFg), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                    } else if (!sp.linkUrl.isNullOrBlank()) {
-                        editable.setSpan(DocForegroundSpan(colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                        editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            // Inline spans inside this block.
+            for (sp in block.spans) {
+                val s = (pStart + sp.start).coerceIn(pStart, pEnd)
+                val e = (pStart + sp.end).coerceIn(s, pEnd)
+                if (s >= e) continue
+                when {
+                    sp.bold && sp.italic -> editable.setSpan(DocStyleSpan(Typeface.BOLD_ITALIC), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sp.bold -> editable.setSpan(DocStyleSpan(Typeface.BOLD), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sp.italic -> editable.setSpan(DocStyleSpan(Typeface.ITALIC), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                if (sp.underline) editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (sp.strikethrough) editable.setSpan(DocStrikeSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                if (sp.code) {
+                    editable.setSpan(DocTypefaceSpan("monospace"), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    editable.setSpan(DocRelativeSizeSpan(0.92f), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (sp.highlight == null) {
+                        editable.setSpan(DocBackgroundSpan(colors.elevatedBg), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
                 }
-
-                // Find-in-Document match highlights.
-                matchByBlock[block.id]?.forEach { m ->
-                    val s = (pStart + m.start).coerceIn(pStart, pEnd)
-                    val e = (pStart + m.end).coerceIn(s, pEnd)
-                    if (s < e) {
-                        val isActive = activeFindMatch != null &&
-                            activeFindMatch.blockId == m.blockId &&
-                            activeFindMatch.start == m.start &&
-                            activeFindMatch.end == m.end &&
-                            activeFindMatch.columnIndex == null
-                        editable.setSpan(
-                            DocBackgroundSpan(if (isActive) colors.findHighlightActive else colors.findHighlight),
-                            s,
-                            e,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
-                        )
+                sp.highlight?.let { hl ->
+                    documentColors[hl]?.copy(alpha = 0.34f)?.toArgb()?.let { argb ->
+                        editable.setSpan(DocBackgroundSpan(argb), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                     }
+                }
+                val customFg = sp.color?.let { documentColors[it]?.toArgb() }
+                val isWikilink = !sp.linkedDocId.isNullOrBlank()
+                if (isWikilink) {
+                    editable.setSpan(DocForegroundSpan(customFg ?: colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (sp.highlight == null && !sp.code) {
+                        editable.setSpan(DocBackgroundSpan(colors.link and 0x00FFFFFF or 0x1F000000), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                } else if (customFg != null) {
+                    editable.setSpan(DocForegroundSpan(customFg), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    if (!sp.linkUrl.isNullOrBlank()) {
+                        editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    }
+                } else if (!sp.linkUrl.isNullOrBlank()) {
+                    editable.setSpan(DocForegroundSpan(colors.link), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    editable.setSpan(DocUnderlineSpan(), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+            }
+
+            // Find-in-Document match highlights.
+            matchByBlock[block.id]?.forEach { m ->
+                val s = (pStart + m.start).coerceIn(pStart, pEnd)
+                val e = (pStart + m.end).coerceIn(s, pEnd)
+                if (s < e) {
+                    val isActive = activeFindMatch != null &&
+                        activeFindMatch.blockId == m.blockId &&
+                        activeFindMatch.start == m.start &&
+                        activeFindMatch.end == m.end &&
+                        activeFindMatch.columnIndex == null
+                    editable.setSpan(
+                        DocBackgroundSpan(if (isActive) colors.findHighlightActive else colors.findHighlight),
+                        s,
+                        e,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                    )
                 }
             }
         }
-        invalidate()
     }
 
     override fun onDraw(canvas: Canvas) {
@@ -883,12 +968,12 @@ fun ContinuousTextRunEditor(
 
     val joined = remember(runBlocks) { ContinuousRunCodec.join(runBlocks) }
 
-    fun reportSelection(et: ContinuousEditText, blocks: List<TextBlock>, s: Int, e: Int) {
-        val j = ContinuousRunCodec.join(blocks)
+    fun reportSelection(et: ContinuousEditText, blocks: List<TextBlock>, s: Int, e: Int, precomputedJoined: JoinedRun? = null) {
+        val j = precomputedJoined?.takeIf { it.ranges.size == blocks.size } ?: ContinuousRunCodec.join(blocks)
         val clampedS = s.coerceIn(0, j.text.length)
         val clampedE = e.coerceIn(0, j.text.length)
         val style = if (clampedS != clampedE) {
-            val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE)
+            val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE, j)
             pendingTypingStyle = computed
             typingStylePinned = false
             et.activeTypingStyle = computed
@@ -897,7 +982,7 @@ fun ContinuousTextRunEditor(
             if (!pendingTypingStyle.isEmpty) {
                 pendingTypingStyle
             } else if (lastCursorPos >= 0 && abs(clampedS - lastCursorPos) > 1) {
-                val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE)
+                val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE, j)
                 pendingTypingStyle = computed
                 typingStylePinned = false
                 et.activeTypingStyle = computed
@@ -906,7 +991,7 @@ fun ContinuousTextRunEditor(
                 pendingTypingStyle
             }
         } else {
-            val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE)
+            val computed = ContinuousRunCodec.styleForGlobalRange(blocks, clampedS, clampedE, j)
             pendingTypingStyle = computed
             et.activeTypingStyle = computed
             computed
@@ -924,8 +1009,8 @@ fun ContinuousTextRunEditor(
         val focusIdx = j.blockIndexForOffset(clampedS)
         val focusedBlock = blocks.getOrNull(focusIdx)
         val focusedId = focusedBlock?.id.orEmpty()
-        val linkInfo = if (clampedS == clampedE) ContinuousRunCodec.linkAtOffset(blocks, clampedS) else null
-        val wikilinkInfo = if (clampedS == clampedE) ContinuousRunCodec.wikilinkAtOffset(blocks, clampedS) else null
+        val linkInfo = if (clampedS == clampedE) ContinuousRunCodec.linkAtOffset(blocks, clampedS, j) else null
+        val wikilinkInfo = if (clampedS == clampedE) ContinuousRunCodec.wikilinkAtOffset(blocks, clampedS, j) else null
         latestOnSel(
             RunSelectionState(
                 runKey = runKey,
@@ -943,7 +1028,7 @@ fun ContinuousTextRunEditor(
         } else {
             latestOnSlash(focusedId, null)
         }
-        val wlTrigger = if (clampedS == clampedE) ContinuousRunCodec.detectWikilinkQuery(blocks, clampedS) else null
+        val wlTrigger = if (clampedS == clampedE) ContinuousRunCodec.detectWikilinkQuery(blocks, clampedS, j) else null
         latestOnWikilink(runKey, wlTrigger)
     }
 
@@ -1001,7 +1086,8 @@ fun ContinuousTextRunEditor(
 
         if (minS == maxE && formatRequest.op in listOf(
                 RunFormatOp.BOLD, RunFormatOp.ITALIC, RunFormatOp.UNDERLINE,
-                RunFormatOp.STRIKETHROUGH, RunFormatOp.CODE
+                RunFormatOp.STRIKETHROUGH, RunFormatOp.CODE,
+                RunFormatOp.HIGHLIGHT, RunFormatOp.COLOR
             )
         ) {
             val next = when (formatRequest.op) {
@@ -1010,6 +1096,8 @@ fun ContinuousTextRunEditor(
                 RunFormatOp.UNDERLINE -> pendingTypingStyle.copy(underline = !pendingTypingStyle.underline)
                 RunFormatOp.STRIKETHROUGH -> pendingTypingStyle.copy(strikethrough = !pendingTypingStyle.strikethrough)
                 RunFormatOp.CODE -> pendingTypingStyle.copy(code = !pendingTypingStyle.code)
+                RunFormatOp.HIGHLIGHT -> pendingTypingStyle.copy(highlight = formatRequest.arg?.takeIf { it != "default" })
+                RunFormatOp.COLOR -> pendingTypingStyle.copy(color = formatRequest.arg?.takeIf { it != "default" })
                 else -> pendingTypingStyle
             }
             pendingTypingStyle = next
@@ -1136,6 +1224,7 @@ fun ContinuousTextRunEditor(
             ContinuousEditText(ctx).apply {
                 densityScale = density
                 indentStepPx = (20f * density).toInt()
+                contentDescription = ctx.getString(com.noteit.app.R.string.cd_document_editor)
                 applyAutoCorrect(autoCorrectEnabled, fontTag)
                 typeface = ThemeTypefaces.resolve(Typeface.NORMAL, fontTag)
                 setTextColor(palette.body)
@@ -1156,7 +1245,7 @@ fun ContinuousTextRunEditor(
                 isProgrammaticUpdate = false
 
                 onSelectionUpdate = { s, e ->
-                    reportSelection(this, this.currentBlocks, s, e)
+                    reportSelection(this, this.currentBlocks, s, e, this.currentJoined)
                 }
                 this.onSwipeIndent = onSwipeIndent
                 this.onIndentSelection = onIndentSelection
@@ -1191,7 +1280,8 @@ fun ContinuousTextRunEditor(
                             newCursor = cursor,
                             activeStyle = pendingTypingStyle,
                             isFirstBlockInDoc = latestIsFirst,
-                            hasExistingProperties = latestHasProps
+                            hasExistingProperties = latestHasProps,
+                            precomputedJoined = this@apply.currentJoined
                         )
                         val nextJoined = ContinuousRunCodec.join(result.blocks)
                         val updatedAllBlocks = ContinuousRunCodec.replaceRunBlocks(latestAllBlocks, oldBlocks, result.blocks)
@@ -1207,7 +1297,7 @@ fun ContinuousTextRunEditor(
                         if (nextJoined.text != newText) {
                             val targetSel = result.newSelection
                             isProgrammaticUpdate = true
-                            s.replace(0, s.length, nextJoined.text)
+                            replaceEditableMinimal(s, nextJoined.text)
                             val selS = (targetSel?.first ?: cursor).coerceIn(0, nextJoined.text.length)
                             val selE = (targetSel?.last ?: selS).coerceIn(0, nextJoined.text.length)
                             runCatching { setSelection(selS, selE) }
@@ -1220,7 +1310,7 @@ fun ContinuousTextRunEditor(
                             lastRenderedActiveMatch = latestActiveMatch
                             isProgrammaticUpdate = false
                             lastCursorPos = selS
-                            reportSelection(this@apply, result.blocks, selS, selE)
+                            reportSelection(this@apply, result.blocks, selS, selE, nextJoined)
                         } else {
                             isProgrammaticUpdate = true
                             applyRenderSpans(result.blocks, updatedAllBlocks, nextJoined, latestPalette, latestFindMatches, latestActiveMatch)
@@ -1232,10 +1322,12 @@ fun ContinuousTextRunEditor(
                             lastRenderedActiveMatch = latestActiveMatch
                             isProgrammaticUpdate = false
                             lastCursorPos = selectionStart.coerceIn(0, nextJoined.text.length)
-                            reportSelection(this@apply, result.blocks, selectionStart, selectionEnd)
+                            reportSelection(this@apply, result.blocks, selectionStart, selectionEnd, nextJoined)
                         }
 
                         if (result.blocks != oldBlocks) {
+                            awaitingEchoOldBlocks = oldBlocks
+                            awaitingEchoNewBlocks = result.blocks
                             latestOnChanged(oldBlocks, result.blocks)
                         }
                         if (result.specialAction != RunSpecialAction.None) {
@@ -1255,6 +1347,23 @@ fun ContinuousTextRunEditor(
             et.onKeyAction = onKeyAction
             et.applyAutoCorrect(autoCorrectEnabled, fontTag)
 
+            if (et.awaitingEchoNewBlocks != null) {
+                when (runBlocks) {
+                    et.awaitingEchoNewBlocks -> {
+                        et.awaitingEchoOldBlocks = null
+                        et.awaitingEchoNewBlocks = null
+                    }
+                    et.awaitingEchoOldBlocks -> {
+                        // Stale recomposition before local edit echoed back; skip clobbering EditText.
+                        return@AndroidView
+                    }
+                    else -> {
+                        et.awaitingEchoOldBlocks = null
+                        et.awaitingEchoNewBlocks = null
+                    }
+                }
+            }
+
             val existingText = et.text?.toString().orEmpty()
             if (existingText != joined.text) {
                 val prevS = et.selectionStart.coerceIn(0, joined.text.length)
@@ -1266,7 +1375,12 @@ fun ContinuousTextRunEditor(
                 et.currentBlocks = runBlocks
                 et.allDocBlocks = allDocBlocks
                 et.currentJoined = joined
-                et.setText(joined.text)
+                val editable = et.text
+                if (editable != null) {
+                    replaceEditableMinimal(editable, joined.text)
+                } else {
+                    et.setText(joined.text)
+                }
                 runCatching { et.setSelection(prevS, prevE) }
                 et.applyRenderSpans(runBlocks, allDocBlocks, joined, palette, findMatches, activeFindMatch)
                 et.lastRenderedBlocks = runBlocks

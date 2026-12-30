@@ -64,6 +64,68 @@ internal class NotebookSync(
     private val remotePageBlobs = mutableMapOf<String, MutableMap<String, RemoteDriveItem>>()
     private val remoteImageBlobs = mutableMapOf<String, MutableMap<String, RemoteDriveItem>>()
 
+    private data class PageHashCacheKey(
+        val id: String,
+        val contentJson: String,
+        val widthPt: Float,
+        val heightPt: Float,
+        val template: String,
+        val paperColorHex: String,
+        val pdfPageIndex: Int?,
+        val pdfFileName: String?,
+        val bookmarkLabel: String?,
+        val bookmarkColorHex: String?
+    )
+
+    private data class CachedPageScan(
+        val pageHash: String,
+        val isEmpty: Boolean,
+        val imageNames: Set<String>,
+        val strokeCount: Int
+    )
+
+    companion object {
+        private val pageHashCacheLock = Any()
+        private val pageHashCache = object : LinkedHashMap<PageHashCacheKey, CachedPageScan>(128, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<PageHashCacheKey, CachedPageScan>?): Boolean =
+                size > 500
+        }
+
+        private fun getCachedPageScan(p: PageEntity): CachedPageScan? {
+            if (p.contentJson.isEmpty()) return null
+            val key = PageHashCacheKey(
+                id = p.id,
+                contentJson = p.contentJson,
+                widthPt = p.widthPt,
+                heightPt = p.heightPt,
+                template = p.template,
+                paperColorHex = p.paperColorHex,
+                pdfPageIndex = p.pdfPageIndex,
+                pdfFileName = p.pdfFileName,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex
+            )
+            return synchronized(pageHashCacheLock) { pageHashCache[key] }
+        }
+
+        private fun putCachedPageScan(p: PageEntity, scan: CachedPageScan) {
+            if (p.contentJson.isEmpty()) return
+            val key = PageHashCacheKey(
+                id = p.id,
+                contentJson = p.contentJson,
+                widthPt = p.widthPt,
+                heightPt = p.heightPt,
+                template = p.template,
+                paperColorHex = p.paperColorHex,
+                pdfPageIndex = p.pdfPageIndex,
+                pdfFileName = p.pdfFileName,
+                bookmarkLabel = p.bookmarkLabel,
+                bookmarkColorHex = p.bookmarkColorHex
+            )
+            synchronized(pageHashCacheLock) { pageHashCache[key] = scan }
+        }
+    }
+
     private data class LocalManifestScan(
         val manifest: NotebookManifestV2,
         val pagesById: Map<String, PageEntity>,
@@ -322,7 +384,7 @@ internal class NotebookSync(
             val stagedSources = loserManifest.pages.sortedBy { it.pageIndex }.map { entry ->
                 checkpoint()
                 if (entry.isSparseEmpty()) {
-                    check(entry.pageHash == NotebookFingerprint.emptyPageHash(entry)) {
+                    check(NotebookFingerprint.matchesEmptyPageHash(entry)) {
                         "Page hash mismatch for blank page ${entry.pageIndex + 1}."
                     }
                     entry to PreparedPageSource.Empty
@@ -511,31 +573,47 @@ internal class NotebookSync(
 
         val entries = pages.map { p ->
             checkpoint()
-            val content = PageContentSerializer.decodeOrNull(p.contentJson)
-                ?: error("Could not read page ${p.pageIndex + 1}. Sync stopped to protect the stored copy.")
-            val pageImages = content.images.mapTo(linkedSetOf()) { it.fileName }
+            val cached = getCachedPageScan(p)
+            val hash: String
+            val contentHash: String
+            val isEmpty: Boolean
+            val pageImages: Set<String>
+            if (cached != null) {
+                pageImages = cached.imageNames
+                hash = cached.pageHash
+                contentHash = cached.pageHash
+                isEmpty = cached.isEmpty
+            } else {
+                val content = PageContentSerializer.decodeOrNull(p.contentJson)
+                    ?: error("Could not read page ${p.pageIndex + 1}. Sync stopped to protect the stored copy.")
+                pageImages = content.images.mapTo(linkedSetOf()) { it.fileName }
+                val pageBundle = PageExportBundle(
+                    id = p.id,
+                    pageIndex = p.pageIndex,
+                    widthPt = p.widthPt,
+                    heightPt = p.heightPt,
+                    template = p.template,
+                    paperColorHex = p.paperColorHex,
+                    pdfPageIndex = p.pdfPageIndex,
+                    pdfFileName = p.pdfFileName,
+                    content = content,
+                    updatedAt = 0L,
+                    bookmarkLabel = p.bookmarkLabel,
+                    bookmarkColorHex = p.bookmarkColorHex
+                )
+                val (h, ch) = NotebookFingerprint.pageHashes(pageBundle)
+                hash = h
+                contentHash = ch
+                isEmpty = content.isEmpty
+                putCachedPageScan(p, CachedPageScan(hash, isEmpty, pageImages, content.strokes.size))
+            }
             for (imgName in pageImages) {
-                require(imgName.isNotBlank() && File(imgName).name == imgName)
+                require(PageContentStorage.isSafeFileName(imgName)) { "Unsafe image name in notebook" }
                 val file = repository.imageFile(imgName)
                 check(file.isFile && file.length() > 0L) { "Missing image in ${notebook.title}" }
             }
             allImages.addAll(pageImages)
             imagesByPageId[p.id] = pageImages
-            val pageBundle = PageExportBundle(
-                id = p.id,
-                pageIndex = p.pageIndex,
-                widthPt = p.widthPt,
-                heightPt = p.heightPt,
-                template = p.template,
-                paperColorHex = p.paperColorHex,
-                pdfPageIndex = p.pdfPageIndex,
-                pdfFileName = p.pdfFileName,
-                content = content,
-                updatedAt = 0L,
-                bookmarkLabel = p.bookmarkLabel,
-                bookmarkColorHex = p.bookmarkColorHex
-            )
-            val (hash, contentHash) = NotebookFingerprint.pageHashes(pageBundle)
             PageManifestEntry(
                 id = p.id,
                 pageIndex = p.pageIndex,
@@ -549,7 +627,7 @@ internal class NotebookSync(
                 bookmarkColorHex = p.bookmarkColorHex,
                 updatedAt = p.updatedAt,
                 pageHash = hash,
-                pageBlobName = if (content.isEmpty) null else NotebookFingerprint.pageBlobName(notebook.id, p.id, hash),
+                pageBlobName = if (isEmpty) null else NotebookFingerprint.pageBlobName(notebook.id, p.id, hash),
                 contentHash = contentHash
             )
         }
@@ -684,7 +762,7 @@ internal class NotebookSync(
         for ((idx, name) in toUpload.withIndex()) {
             checkpoint()
             onStatus?.invoke("Uploading photos for \"$label\" (${idx + 1}/${toUpload.size})…")
-            require(name.isNotBlank() && File(name).name == name)
+            require(PageContentStorage.isSafeFileName(name)) { "Unsafe image name" }
             val file = repository.imageFile(name)
             check(file.isFile && file.length() > 0L) { "Missing image in $notebookTitle" }
             val blobName = NotebookFingerprint.imageBlobName(notebookId, name)
@@ -914,7 +992,7 @@ internal class NotebookSync(
 
                 MergedPageOrigin.REMOTE -> {
                     if (source.isSparseEmpty()) {
-                        check(source.pageHash == NotebookFingerprint.emptyPageHash(source)) {
+                        check(NotebookFingerprint.matchesEmptyPageHash(source)) {
                             "Page hash mismatch for blank page ${entry.pageIndex + 1}. Sync stopped to protect your notes."
                         }
                         val normalized = entry.copy(
@@ -1053,7 +1131,7 @@ internal class NotebookSync(
             images = finalImages.toList(),
             hasPdfBackground = merged.pdfFileName != null || normalizedEntries.any { it.pdfFileName != null }
         )
-        val uploadedManifest = uploadManifestFile(notebook, finalManifest, remoteItem, recordPending = false)
+        val uploadedManifest = uploadManifestFile(notebook, finalManifest, remoteItem, recordPending = true)
         materializeStagedImages(merged.id, finalImages)
         val mergedPageEntities = materializePreparedPages(merged.id, preparedPages)
         applyManifestPages(notebook, uploadedManifest, finalManifest, mergedPageEntities, mainPdfId, conflict = false)
@@ -1118,7 +1196,7 @@ internal class NotebookSync(
             }
             uploadPageBlobFromContent(bundle.id, entry, pageById.getValue(entry.id).content)
         }
-        val uploadedManifest = uploadManifestFile(notebook, manifest, existingManifest = null, recordPending = false)
+        val uploadedManifest = uploadManifestFile(notebook, manifest, existingManifest = null, recordPending = true)
         val pageEntities = bundle.pages.sortedBy { it.pageIndex }.map { p ->
             checkpoint()
             PageEntity(
@@ -1232,7 +1310,7 @@ internal class NotebookSync(
             if (entry.pageBlobName.isNullOrBlank()) {
                 // Already validated against emptyPageHash in readManifestV2.
                 entry to PreparedPageSource.Empty
-            } else if (entry.pageHash == NotebookFingerprint.emptyPageHash(entry)) {
+            } else if (NotebookFingerprint.matchesEmptyPageHash(entry)) {
                 entry to PreparedPageSource.Empty
             } else {
                 val reused = localReuse[entry.id]?.takeIf { it.first == entry.pageHash }
@@ -1323,7 +1401,7 @@ internal class NotebookSync(
         val cachedFile = restoreStaging.pageFile(notebookId, blobName)
         if (cachedFile.isFile && cachedFile.length() > 0L) {
             val cachedContent = decodeBinaryOrGzipFile(cachedFile)
-            if (cachedContent != null && NotebookFingerprint.pageHash(entry, cachedContent) == entry.pageHash) {
+            if (cachedContent != null && NotebookFingerprint.matchesPageHash(entry, cachedContent, entry.pageHash)) {
                 return StagedPageResult(
                     file = cachedFile,
                     strokeCount = cachedContent.strokes.size,
@@ -1353,8 +1431,7 @@ internal class NotebookSync(
             cachedFile.delete()
             error("Corrupted page blob $blobName. Both versions have been kept.")
         }
-        val computedHash = NotebookFingerprint.pageHash(entry, decoded)
-        if (computedHash != entry.pageHash) {
+        if (!NotebookFingerprint.matchesPageHash(entry, decoded, entry.pageHash)) {
             cachedFile.delete()
             error("Page hash mismatch for $blobName. Sync stopped to protect your notes.")
         }
@@ -1376,7 +1453,9 @@ internal class NotebookSync(
             val isGzip = read == 2 && magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
             if (isGzip) {
                 GZIPInputStream(pbis).use { gz ->
-                    PageBinaryCache.readContentFromStream(gz, expectedStamp = null)
+                    BoundedInputStream(gz, 64L * 1024L * 1024L).use { bounded ->
+                        PageBinaryCache.readContentFromStream(bounded, expectedStamp = null)
+                    }
                 }
             } else {
                 PageBinaryCache.readContentFromStream(pbis, expectedStamp = null)
@@ -1394,7 +1473,7 @@ internal class NotebookSync(
         val label = shortTitle(notebookTitle)
         for (name in pdfNames(mainPdfName, pages)) {
             checkpoint()
-            require(name.isNotBlank() && File(name).name == name)
+            require(PageContentStorage.isSafeFileName(name)) { "Unsafe PDF name" }
             val file = repository.pdfFile(name)
             if (file.isFile && file.length() > 0L) continue
             val pdf = sources[notebookId to drivePdfName(notebookId, mainPdfName, name)]
@@ -1432,7 +1511,7 @@ internal class NotebookSync(
         val blobMap = remoteImageBlobs[notebookId].orEmpty()
         val label = shortTitle(notebookTitle)
         val missing = imageNames.distinct().filter { name ->
-            require(name.isNotBlank() && File(name).name == name)
+            require(PageContentStorage.isSafeFileName(name)) { "Unsafe image name" }
             val out = repository.imageFile(name)
             if (out.isFile && out.length() > 0L) return@filter false
             val staged = restoreStaging.imageFile(notebookId, name)
@@ -1540,10 +1619,12 @@ internal class NotebookSync(
             remotePdfBlobs = pdfBlobs
         )
         for (orphan in orphans) {
-            runCatching { apiClient.deleteFilePermanently(token, orphan.id) }
-            if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_PAGE) pageMap?.remove(orphan.name)
-            if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_IMAGE) imageMap?.remove(orphan.name)
-            if (orphan.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF) sources.remove(manifest.id to orphan.name)
+            val deleted = runCatching { apiClient.deleteFilePermanently(token, orphan.id) }.isSuccess
+            if (deleted) {
+                if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_PAGE) pageMap?.remove(orphan.name)
+                if (orphan.itemKind == DriveSyncPlanner.KIND_NOTEBOOK_IMAGE) imageMap?.remove(orphan.name)
+                if (orphan.itemKind == DriveSyncPlanner.KIND_SOURCE_PDF) sources.remove(manifest.id to orphan.name)
+            }
         }
     }
 
@@ -1581,10 +1662,14 @@ internal class NotebookSync(
                 val isGzip = read == 2 && magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
                 if (isGzip) {
                     GZIPInputStream(pbis).use { gz ->
-                        json.decodeFromStream<NotebookManifestV2>(gz)
+                        BoundedInputStream(gz, 32L * 1024L * 1024L).use { bounded ->
+                            json.decodeFromStream<NotebookManifestV2>(bounded)
+                        }
                     }
                 } else {
-                    json.decodeFromStream<NotebookManifestV2>(pbis)
+                    BoundedInputStream(pbis, 32L * 1024L * 1024L).use { bounded ->
+                        json.decodeFromStream<NotebookManifestV2>(bounded)
+                    }
                 }
             }
         } finally {
@@ -1594,18 +1679,18 @@ internal class NotebookSync(
         check(
             manifest.schemaVersion == 2 &&
                 manifest.pages.isNotEmpty() &&
-                manifest.id.isNotBlank() && File(manifest.id).name == manifest.id &&
+                PageContentStorage.isSafeFileName(manifest.id) &&
                 manifest.pages.all {
-                    it.id.isNotBlank() && File(it.id).name == it.id &&
+                    PageContentStorage.isSafeFileName(it.id) &&
                         if (it.pageBlobName == null) {
-                            it.pageHash == NotebookFingerprint.emptyPageHash(it)
+                            NotebookFingerprint.matchesEmptyPageHash(it)
                         } else {
-                            it.pageBlobName.isNotBlank() && File(it.pageBlobName).name == it.pageBlobName
+                            PageContentStorage.isSafeFileName(it.pageBlobName)
                         }
                 } &&
                 manifest.pages.map { it.id }.distinct().size == manifest.pages.size &&
                 manifest.pages.map { it.pageIndex }.sorted() == manifest.pages.indices.toList() &&
-                manifest.images.all { it.isNotBlank() && File(it).name == it }
+                manifest.images.all { PageContentStorage.isSafeFileName(it) }
         ) {
             "Invalid or incompatible notebook manifest. Both versions have been kept."
         }
@@ -1623,8 +1708,8 @@ internal class NotebookSync(
         check(item.noteItId == null || item.noteItId == bundle.id)
         check(
             bundle.schemaVersion == 1 && bundle.pages.isNotEmpty() &&
-                bundle.id.isNotBlank() && File(bundle.id).name == bundle.id &&
-                bundle.pages.all { it.id.isNotBlank() && File(it.id).name == it.id } &&
+                PageContentStorage.isSafeFileName(bundle.id) &&
+                bundle.pages.all { PageContentStorage.isSafeFileName(it.id) } &&
                 bundle.pages.map { it.id }.distinct().size == bundle.pages.size &&
                 bundle.pages.map { it.pageIndex }.sorted() == bundle.pages.indices.toList()
         ) {
@@ -1668,10 +1753,14 @@ internal class NotebookSync(
                     val isGzip = read == 2 && magic[0] == 0x1f.toByte() && magic[1] == 0x8b.toByte()
                     if (isGzip) {
                         GZIPInputStream(pbis).use { gz ->
-                            json.decodeFromStream<NotebookExportBundle>(gz)
+                            BoundedInputStream(gz, 128L * 1024L * 1024L).use { bounded ->
+                                json.decodeFromStream<NotebookExportBundle>(bounded)
+                            }
                         }
                     } else {
-                        json.decodeFromStream<NotebookExportBundle>(pbis)
+                        BoundedInputStream(pbis, 128L * 1024L * 1024L).use { bounded ->
+                            json.decodeFromStream<NotebookExportBundle>(bounded)
+                        }
                     }
                 }
             }.getOrNull()
@@ -1686,7 +1775,7 @@ internal class NotebookSync(
     ) {
         for (name in bundle.pages.flatMap { it.content.images }.map { it.fileName }.distinct()) {
             checkpoint()
-            require(name.isNotBlank() && File(name).name == name)
+            require(PageContentStorage.isSafeFileName(name)) { "Unsafe image name" }
             val out = repository.imageFile(name)
             if (out.length() == 0L) {
                 val data = bundle.embeddedImagesBase64[name] ?: error("Missing image in ${bundle.title}")
@@ -1697,7 +1786,7 @@ internal class NotebookSync(
         }
         for (name in pdfNames(bundle)) {
             checkpoint()
-            require(name.isNotBlank() && File(name).name == name)
+            require(PageContentStorage.isSafeFileName(name)) { "Unsafe PDF name" }
             val file = repository.pdfFile(name)
             if (file.length() > 0L) continue
             val pdf = assets[bundle.id to drivePdfName(bundle.id, bundle.pdfFileName, name)]

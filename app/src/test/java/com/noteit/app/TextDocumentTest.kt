@@ -76,19 +76,6 @@ class TextDocumentTest {
         assertTrue(TextEditing.commands.keys.containsAll(listOf("h1", "h2", "h3", "bullet", "number", "toggle", "quote", "code", "callout", "divider", "image", "audio", "pdf", "toc")))
         assertFalse("table" in TextEditing.commands.keys)
     }
-    @Test fun inlineFormattingPreservesValidCursorOffsets() {
-        val source = "A **bold** and *italic* word"
-        val display = MarkdownDisplay.parse(source)
-        assertEquals("A bold and italic word", display.text)
-        assertEquals(2, display.spans.size)
-        assertEquals("bold", display.text.substring(display.spans[0].start, display.spans[0].end))
-        assertTrue(display.spans[0].bold)
-        assertFalse(display.spans[1].bold)
-        assertTrue(display.toDisplay.zipWithNextCompat().all { it.first <= it.second })
-        for (i in display.toSource.indices) assertEquals(i, display.toDisplay[display.toSource[i]])
-        assertEquals("2 * 3", MarkdownDisplay.parse("2 * 3").text)
-        assertEquals("**incomplete", MarkdownDisplay.parse("**incomplete").text)
-    }
     @Test fun slashCommandFilteringSupportsPrefixesAndAliases() {
         assertEquals(TextEditing.slashCommands.size, TextEditing.filterCommands("/").size)
         assertEquals(TextBlockKind.H1, TextEditing.matchCommand("/heading1"))
@@ -122,23 +109,6 @@ class TextDocumentTest {
 
         val legacyJson = """{"id":"doc-1","title":"Legacy","blocks":[],"revision":"r1","updatedAt":1}"""
         assertNull(lenientJson.decodeFromString<TextDocument>(legacyJson).folderId)
-    }
-    @Test fun italicBoldItalicAndUnderscoreKeepValidOffsets() {
-        val source = "A *star* and _under_ and ***both*** keep snake_case_name and 2 * 3"
-        val display = MarkdownDisplay.parse(source)
-        assertEquals("A star and under and both keep snake_case_name and 2 * 3", display.text)
-        assertEquals(3, display.spans.size)
-        assertEquals("star", display.text.substring(display.spans[0].start, display.spans[0].end))
-        assertFalse(display.spans[0].bold)
-        assertTrue(display.spans[0].italic)
-        assertEquals("under", display.text.substring(display.spans[1].start, display.spans[1].end))
-        assertFalse(display.spans[1].bold)
-        assertTrue(display.spans[1].italic)
-        assertEquals("both", display.text.substring(display.spans[2].start, display.spans[2].end))
-        assertTrue(display.spans[2].bold)
-        assertTrue(display.spans[2].italic)
-        assertTrue(display.toDisplay.zipWithNextCompat().all { it.first <= it.second })
-        for (i in display.toSource.indices) assertEquals(i, display.toDisplay[display.toSource[i]])
     }
     @Test fun inlineFormatToggleTrimsWhitespaceWhenWrapping() {
         assertEquals("*hello* " to 1..6, TextEditing.toggleInlineFormat("hello ", 0, 6, "*"))

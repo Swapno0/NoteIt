@@ -34,6 +34,8 @@ object PageBinaryCache {
     private const val POINT_BYTES = 28 // 5 floats (20 B) + 1 long (8 B)
     private const val MAX_REASONABLE_STROKES = 250_000
     private const val MAX_REASONABLE_POINTS_PER_STROKE = 250_000
+    private const val MAX_TOTAL_POINTS_PER_PAGE = 4_000_000L
+    private const val MAX_TOTAL_UTF_BYTES_PER_PAGE = 32L * 1024L * 1024L
     private const val IO_BUFFER_BYTES = 64 * 1024
 
     private val extrasJson = Json {
@@ -98,15 +100,18 @@ object PageBinaryCache {
 
             val strokeCount = dis.readInt()
             if (strokeCount < 0 || strokeCount > MAX_REASONABLE_STROKES) return null
-            val tools = ToolType.entries
             val strokes = ArrayList<InkStroke>(strokeCount)
             val slabBuilder = NativePointSlabBuilder()
             var pointScratch = ByteArray(0)
+            var totalPoints = 0L
+            var totalUtfBytes = 0L
 
             for (i in 0 until strokeCount) {
                 val id = dis.readUTF()
-                val toolOrd = dis.readByte().toInt() and 0xFF
-                val toolType = tools.getOrNull(toolOrd) ?: ToolType.FOUNTAIN
+                totalUtfBytes += id.toByteArray(Charsets.UTF_8).size
+                if (totalUtfBytes > MAX_TOTAL_UTF_BYTES_PER_PAGE) return null
+                val toolId = dis.readByte().toInt() and 0xFF
+                val toolType = ToolType.fromBinaryId(toolId)
                 val colorArgb = dis.readLong()
                 val strokeWidth = dis.readFloat()
                 val opacity = dis.readFloat()
@@ -114,9 +119,19 @@ object PageBinaryCache {
                 val smoothing = dis.readFloat()
                 val flags = dis.readByte().toInt()
                 val inputBatch = if ((flags and 1) != 0) readLongUtf(dis) else null
+                if (inputBatch != null) {
+                    totalUtfBytes += inputBatch.toByteArray(Charsets.UTF_8).size
+                    if (totalUtfBytes > MAX_TOTAL_UTF_BYTES_PER_PAGE) return null
+                }
                 val mesh = if ((flags and 2) != 0) readLongUtf(dis) else null
+                if (mesh != null) {
+                    totalUtfBytes += mesh.toByteArray(Charsets.UTF_8).size
+                    if (totalUtfBytes > MAX_TOTAL_UTF_BYTES_PER_PAGE) return null
+                }
                 val pointCount = dis.readInt()
                 if (pointCount < 0 || pointCount > MAX_REASONABLE_POINTS_PER_STROKE) return null
+                totalPoints += pointCount
+                if (totalPoints > MAX_TOTAL_POINTS_PER_PAGE) return null
 
                 val points: List<StrokePoint> = if (pointCount == 0) {
                     emptyList()
@@ -181,7 +196,7 @@ object PageBinaryCache {
         var pointScratch = ByteArray(0)
         for (stroke in content.strokes) {
             dos.writeUTF(stroke.id)
-            dos.writeByte(stroke.toolType.ordinal)
+            dos.writeByte(stroke.toolType.binaryId)
             dos.writeLong(stroke.colorArgb)
             dos.writeFloat(stroke.strokeWidth)
             dos.writeFloat(stroke.opacity)

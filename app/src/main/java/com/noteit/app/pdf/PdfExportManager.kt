@@ -21,9 +21,11 @@ import com.noteit.app.model.PaperTemplate
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import com.tom_roush.pdfbox.io.MemoryUsageSetting
 import com.tom_roush.pdfbox.multipdf.LayerUtility
+import com.tom_roush.pdfbox.multipdf.PDFMergerUtility
 import com.tom_roush.pdfbox.pdmodel.PDDocument
 import com.tom_roush.pdfbox.pdmodel.PDPageContentStream
 import com.tom_roush.pdfbox.util.Matrix
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -31,6 +33,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.ceil
 
@@ -66,6 +69,10 @@ class PdfExportManager(
         val saveStarted = AtomicBoolean(false)
         try {
             return@withContext exportVectorPreserving(notebook, sortedPages, outputStream, canContinue, saveStarted)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: OutOfMemoryError) {
+            return@withContext false
         } catch (_: Throwable) {
             if (saveStarted.get() || !canContinue()) {
                 return@withContext false
@@ -85,12 +92,77 @@ class PdfExportManager(
         ensurePdfBoxInitialized()
         val tempDir = File(context.cacheDir, "pdfbox_tmp").apply { mkdirs() }
         val memSetting = MemoryUsageSetting.setupTempFileOnly().setTempDir(tempDir)
-        val sourceDocs = LinkedHashMap<File, PDDocument>()
+        val sourceDocs = object : LinkedHashMap<File, PDDocument>(8, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<File, PDDocument>?): Boolean {
+                if (size > MAX_OPEN_SOURCE_PDFS) {
+                    eldest?.value?.let { doc -> runCatching { doc.close() } }
+                    return true
+                }
+                return false
+            }
+        }
+        val chunkFiles = ArrayList<File>()
+        try {
+            if (sortedPages.size <= VECTOR_EXPORT_CHUNK_PAGES) {
+                return buildVectorChunk(
+                    notebook = notebook,
+                    chunkPages = sortedPages,
+                    memSetting = memSetting,
+                    sourceDocs = sourceDocs,
+                    canContinue = canContinue,
+                    saveStarted = saveStarted,
+                    outputStream = outputStream,
+                    targetFile = null
+                )
+            }
+            val chunks = sortedPages.chunked(VECTOR_EXPORT_CHUNK_PAGES)
+            for (chunk in chunks) {
+                if (!canContinue()) return false
+                val chunkFile = File(tempDir, "chunk_${UUID.randomUUID()}.pdf")
+                chunkFiles.add(chunkFile)
+                val ok = buildVectorChunk(
+                    notebook = notebook,
+                    chunkPages = chunk,
+                    memSetting = memSetting,
+                    sourceDocs = sourceDocs,
+                    canContinue = canContinue,
+                    saveStarted = null,
+                    outputStream = null,
+                    targetFile = chunkFile
+                )
+                if (!ok) return false
+            }
+            if (!canContinue()) return false
+            sourceDocs.values.forEach { doc -> runCatching { doc.close() } }
+            sourceDocs.clear()
+            saveStarted.set(true)
+            val merger = PDFMergerUtility()
+            chunkFiles.forEach { merger.addSource(it) }
+            merger.destinationStream = outputStream
+            merger.mergeDocuments(memSetting)
+            return true
+        } finally {
+            sourceDocs.values.forEach { doc -> runCatching { doc.close() } }
+            sourceDocs.clear()
+            chunkFiles.forEach { file -> runCatching { file.delete() } }
+        }
+    }
+
+    private fun buildVectorChunk(
+        notebook: NotebookEntity,
+        chunkPages: List<PageEntity>,
+        memSetting: MemoryUsageSetting,
+        sourceDocs: LinkedHashMap<File, PDDocument>,
+        canContinue: () -> Boolean,
+        saveStarted: AtomicBoolean?,
+        outputStream: OutputStream?,
+        targetFile: File?
+    ): Boolean {
         val overlayDocs = ArrayList<PDDocument>()
         val outDoc = PDDocument(memSetting)
         try {
             val layerUtility = LayerUtility(outDoc)
-            for (page in sortedPages) {
+            for (page in chunkPages) {
                 if (!canContinue()) return false
                 val content = PageContentSerializer.decodeOrNull(page.contentJson) ?: return false
                 val pagePdfName = page.effectivePdfFileName(notebook.pdfFileName)
@@ -151,13 +223,16 @@ class PdfExportManager(
                 }
             }
             if (!canContinue()) return false
-            saveStarted.set(true)
-            outDoc.save(outputStream)
+            saveStarted?.set(true)
+            when {
+                outputStream != null -> outDoc.save(outputStream)
+                targetFile != null -> outDoc.save(targetFile)
+                else -> return false
+            }
             return true
         } finally {
             runCatching { outDoc.close() }
             overlayDocs.forEach { doc -> runCatching { doc.close() } }
-            sourceDocs.values.forEach { doc -> runCatching { doc.close() } }
         }
     }
 
@@ -241,13 +316,15 @@ class PdfExportManager(
                 if (!canContinue()) return@withContext false
                 val content = PageContentSerializer.decodeOrNull(page.contentJson) ?: return@withContext false
                 // Standard PDF points at 72dpi scaled down from logical 1200w canvas for clean print size
-                val pdfW = (page.widthPt * 0.5f).toInt().coerceAtLeast(300)
-                val pdfH = (page.heightPt * 0.5f).toInt().coerceAtLeast(300)
+                val safeW = page.widthPt.coerceAtLeast(1f)
+                val safeH = page.heightPt.coerceAtLeast(1f)
+                val pdfW = (safeW * 0.5f).toInt().coerceAtLeast(300)
+                val pdfH = (safeH * 0.5f).toInt().coerceAtLeast(300)
                 val pageInfo = PdfDocument.PageInfo.Builder(pdfW, pdfH, idx + 1).create()
                 val pdfPage = doc.startPage(pageInfo)
                 val canvas = pdfPage.canvas
                 canvas.save()
-                canvas.scale(pdfW / page.widthPt, pdfH / page.heightPt)
+                canvas.scale(pdfW / safeW, pdfH / safeH)
 
                 val pagePdfName = page.effectivePdfFileName(notebook.pdfFileName)
                 val pdfFile = pagePdfName?.let { repository.pdfFile(it) }?.takeIf { it.exists() }
@@ -256,30 +333,36 @@ class PdfExportManager(
                     pdfPageCache.renderPageUncached(pdfFile, pdfIdx, targetWidthPx = targetWidthPx)
                 } else null
 
-                if (bgBitmap != null && !bgBitmap.isRecycled) {
-                    canvas.drawColor(Color.WHITE)
-                    canvas.drawBitmap(bgBitmap, null, RectF(0f, 0f, page.widthPt, page.heightPt), null)
-                } else {
-                    val template = runCatching { PaperTemplate.valueOf(page.template) }
-                        .getOrDefault(PaperTemplate.RULED)
-                    PageTemplateRenderer.drawTemplate(
-                        canvas = canvas,
-                        width = page.widthPt,
-                        height = page.heightPt,
-                        template = template,
-                        paperColorHex = page.paperColorHex
-                    )
+                try {
+                    if (bgBitmap != null && !bgBitmap.isRecycled) {
+                        canvas.drawColor(Color.WHITE)
+                        canvas.drawBitmap(bgBitmap, null, RectF(0f, 0f, safeW, safeH), null)
+                    } else {
+                        val template = runCatching { PaperTemplate.valueOf(page.template) }
+                            .getOrDefault(PaperTemplate.RULED)
+                        PageTemplateRenderer.drawTemplate(
+                            canvas = canvas,
+                            width = safeW,
+                            height = safeH,
+                            template = template,
+                            paperColorHex = page.paperColorHex
+                        )
+                    }
+
+                    val isDark = bgBitmap == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
+                    // Always use vector Path rendering for PdfDocument canvases to avoid API 34+ drawMesh OOM blowups.
+                    StrokeCanvasRenderer.renderPageContent(canvas, content, repository.imageDir, isDark, useInkRenderer = false)
+
+                    canvas.restore()
+                    doc.finishPage(pdfPage)
+                } finally {
+                    bgBitmap?.recycle()
                 }
-
-                val isDark = bgBitmap == null && PaperColorPalette.isDarkPaper(page.paperColorHex)
-                // Always use vector Path rendering for PdfDocument canvases to avoid API 34+ drawMesh OOM blowups.
-                StrokeCanvasRenderer.renderPageContent(canvas, content, repository.imageDir, isDark, useInkRenderer = false)
-
-                canvas.restore()
-                doc.finishPage(pdfPage)
             }
             doc.writeTo(outputStream)
             true
+        } catch (ce: CancellationException) {
+            throw ce
         } catch (_: Throwable) {
             false
         } finally {
@@ -304,6 +387,9 @@ class PdfExportManager(
             val outFile = File(exportDir, "sync_${notebook.id}_${System.currentTimeMillis()}.pdf")
             val ok = try {
                 BufferedOutputStream(outFile.outputStream()).use { exportToStream(notebook, pages, it, canContinue) }
+            } catch (ce: CancellationException) {
+                outFile.delete()
+                throw ce
             } catch (_: Throwable) {
                 false
             }
@@ -316,6 +402,9 @@ class PdfExportManager(
         }
 
     companion object {
+        private const val VECTOR_EXPORT_CHUNK_PAGES = 24
+        private const val MAX_OPEN_SOURCE_PDFS = 8
+
         internal fun exportTargetWidthPx(pageCount: Int): Int = when {
             pageCount <= 25 -> 1200
             pageCount <= 60 -> 960
@@ -345,13 +434,32 @@ class PdfExportManager(
         ): Boolean = withContext(Dispatchers.IO) {
             val rawStream = runCatching { context.contentResolver.openOutputStream(uri, "w") }.getOrNull()
                 ?: runCatching { context.contentResolver.openOutputStream(uri) }.getOrNull()
-                ?: return@withContext false
+            if (rawStream == null) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                return@withContext false
+            }
+            var bytesWritten = 0L
+            val countingStream = object : OutputStream() {
+                override fun write(b: Int) {
+                    rawStream.write(b)
+                    bytesWritten++
+                }
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    rawStream.write(b, off, len)
+                    bytesWritten += len
+                }
+                override fun flush() = rawStream.flush()
+                override fun close() = rawStream.close()
+            }
             val ok = try {
-                BufferedOutputStream(rawStream).use { out ->
+                BufferedOutputStream(countingStream).use { out ->
                     val written = writer(out)
                     if (written) out.flush()
-                    written
+                    written && bytesWritten > 0L
                 }
+            } catch (ce: CancellationException) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }
+                throw ce
             } catch (_: Throwable) {
                 false
             }

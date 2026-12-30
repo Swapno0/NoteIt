@@ -32,6 +32,8 @@ import com.noteit.app.model.PaperTemplate
 import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.SyncStatus
 import com.noteit.app.model.ToolType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +47,7 @@ import kotlinx.serialization.encodeToString
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 // Reuse a live editor's immutable snapshot only when Room reports that exact write.
 // Keep one entry, without pinning either the ink or the serialized page in memory.
@@ -74,8 +77,14 @@ class NoteRepository(
     private val pageDao = db.pageDao()
     private val penPresetDao = db.penPresetDao()
     private val syncedBlockDao = db.syncedBlockDao()
-    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, t ->
+            android.util.Log.e("NoteRepository", "Detached persist error", t)
+        }
+    )
     private val externalizeMutex = Mutex()
+    private val pageSaveMutexes = ConcurrentHashMap<String, Mutex>()
+    private fun pageMutex(pageId: String): Mutex = pageSaveMutexes.computeIfAbsent(pageId) { Mutex() }
 
     var onLocalDataChanged: (() -> Unit)? = null
 
@@ -117,15 +126,19 @@ class NoteRepository(
             createdAt = now,
             updatedAt = now
         )
-        folderDao.upsert(folder)
-        syncMeta?.markFoldersDirty()
+        db.withTransaction {
+            folderDao.upsert(folder)
+            syncMeta?.markFoldersDirty()
+        }
         notifyChanged()
         return folder
     }
 
     suspend fun updateFolderAppearance(id: String, name: String, color: String) {
-        folderDao.setAppearance(id, name, color, SyncStatus.DIRTY.name, System.currentTimeMillis())
-        syncMeta?.markFoldersDirty()
+        db.withTransaction {
+            folderDao.setAppearance(id, name, color, SyncStatus.DIRTY.name, System.currentTimeMillis())
+            syncMeta?.markFoldersDirty()
+        }
         notifyChanged()
     }
 
@@ -146,19 +159,22 @@ class NoteRepository(
     }
 
     suspend fun moveFolderToFolder(folderId: String, targetParentId: String?): Boolean {
-        val allFolders = folderDao.getAllActive()
-        val folder = allFolders.firstOrNull { it.id == folderId } ?: return false
-        if (!canMoveFolder(folderId, targetParentId, allFolders)) return false
-        if (folder.parentFolderId == targetParentId) return true
-        folderDao.update(
-            folder.copy(
-                parentFolderId = targetParentId,
-                syncStatus = SyncStatus.DIRTY.name,
-                updatedAt = System.currentTimeMillis()
+        val result = db.withTransaction {
+            val allFolders = folderDao.getAllActive()
+            val folder = allFolders.firstOrNull { it.id == folderId } ?: return@withTransaction null
+            if (!canMoveFolder(folderId, targetParentId, allFolders)) return@withTransaction null
+            if (folder.parentFolderId == targetParentId) return@withTransaction false
+            folderDao.update(
+                folder.copy(
+                    parentFolderId = targetParentId,
+                    syncStatus = SyncStatus.DIRTY.name,
+                    updatedAt = System.currentTimeMillis()
+                )
             )
-        )
-        syncMeta?.markFoldersDirty()
-        notifyChanged()
+            syncMeta?.markFoldersDirty()
+            true
+        } ?: return false
+        if (result) notifyChanged()
         return true
     }
 
@@ -182,19 +198,15 @@ class NoteRepository(
             val childDatabases = db.userDatabaseDao().getAllActive().filter { it.folderId == id }
             db.userDatabaseDao().moveChildrenToRoot(id, SyncStatus.DIRTY.name, now)
             childDatabases.forEach { childDb ->
-                val prevMeta = syncMeta?.getDatabaseMetaUpdatedAt(childDb.id)
-                syncMeta?.setDatabaseMetaUpdatedAt(
-                    childDb.id,
-                    SyncMetadataStore.nextMonotonicTimestamp(now, prevMeta)
-                )
+                syncMeta?.bumpDatabaseMetaUpdatedAt(childDb.id, now)
             }
             folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
+            syncMeta?.markFoldersDirty()
         }
-        syncMeta?.markFoldersDirty()
         notifyChanged()
     }
 
-    suspend fun createNotebook(
+    internal suspend fun createNotebookInTransaction(
         title: String,
         folderId: String? = null,
         coverColorHex: String = "#4F46E5",
@@ -245,6 +257,37 @@ class NoteRepository(
             )
         }
         pageDao.upsertAll(pages)
+        return notebook
+    }
+
+    suspend fun createNotebook(
+        title: String,
+        folderId: String? = null,
+        coverColorHex: String = "#4F46E5",
+        coverStyle: CoverStyle = CoverStyle.MINIMAL,
+        template: PaperTemplate = PaperTemplate.RULED,
+        paperColorHex: String = "#FFFFFF",
+        widthPt: Float = PageSizes.A4_WIDTH,
+        heightPt: Float = PageSizes.A4_HEIGHT,
+        initialPageCount: Int = 1,
+        notionStarter: NotionPageTemplate? = null,
+        isDatabaseNotebook: Boolean = false
+    ): NotebookEntity {
+        val notebook = db.withTransaction {
+            createNotebookInTransaction(
+                title = title,
+                folderId = folderId,
+                coverColorHex = coverColorHex,
+                coverStyle = coverStyle,
+                template = template,
+                paperColorHex = paperColorHex,
+                widthPt = widthPt,
+                heightPt = heightPt,
+                initialPageCount = initialPageCount,
+                notionStarter = notionStarter,
+                isDatabaseNotebook = isDatabaseNotebook
+            )
+        }
         if (!isDatabaseNotebook) {
             notifyChanged()
         }
@@ -260,67 +303,83 @@ class NoteRepository(
         val srcPages = pageDao.getPages(notebookId)
         val now = System.currentTimeMillis()
         val newId = UUID.randomUUID().toString()
-        val newPdfName = if (src.pdfFileName != null) {
-            val srcFile = File(pdfDir, src.pdfFileName)
-            if (srcFile.exists()) {
-                val targetName = "$newId.pdf"
-                srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
-                targetName
-            } else null
-        } else null
-
-        val pagePdfMap = mutableMapOf<String, String>()
-        srcPages.mapNotNull { it.pdfFileName }.distinct().forEach { origName ->
-            if (origName == src.pdfFileName && newPdfName != null) {
-                pagePdfMap[origName] = newPdfName
-            } else {
-                val srcFile = File(pdfDir, origName)
+        val copiedPdfFiles = mutableListOf<File>()
+        val copiedPageRefs = mutableListOf<String>()
+        try {
+            val newPdfName = if (src.pdfFileName != null) {
+                val srcFile = File(pdfDir, src.pdfFileName)
                 if (srcFile.exists()) {
-                    val targetName = "${newId}_pdf_${UUID.randomUUID()}.pdf"
-                    srcFile.copyTo(File(pdfDir, targetName), overwrite = true)
-                    pagePdfMap[origName] = targetName
+                    val targetName = "$newId.pdf"
+                    val targetFile = File(pdfDir, targetName)
+                    srcFile.copyTo(targetFile, overwrite = true)
+                    copiedPdfFiles.add(targetFile)
+                    targetName
+                } else null
+            } else null
+
+            val pagePdfMap = mutableMapOf<String, String>()
+            srcPages.mapNotNull { it.pdfFileName }.distinct().forEach { origName ->
+                if (origName == src.pdfFileName && newPdfName != null) {
+                    pagePdfMap[origName] = newPdfName
+                } else {
+                    val srcFile = File(pdfDir, origName)
+                    if (srcFile.exists()) {
+                        val targetName = "${newId}_pdf_${UUID.randomUUID()}.pdf"
+                        val targetFile = File(pdfDir, targetName)
+                        srcFile.copyTo(targetFile, overwrite = true)
+                        copiedPdfFiles.add(targetFile)
+                        pagePdfMap[origName] = targetName
+                    }
                 }
             }
-        }
 
-        if (title != null) {
-            check(src.pdfFileName == null || newPdfName != null) { "Missing source PDF. Original kept." }
-            check(srcPages.all { it.pdfFileName == null || it.pdfFileName in pagePdfMap }) { "Missing inserted PDF. Original kept." }
-        }
-        val copy = src.copy(
-            id = newId,
-            title = title ?: "${src.title} (Copy)",
-            isDeleted = recovery,
-            isDatabaseNotebook = if (title != null) false else src.isDatabaseNotebook,
-            thumbnailPath = null,
-            localRevision = 0,
-            remoteRevision = null,
-            pdfFileName = newPdfName,
-            driveFileId = null,
-            drivePdfFileId = null,
-            driveSourcePdfFileId = null,
-            syncStatus = if (recovery) RECOVERY else SyncStatus.DIRTY.name,
-            createdAt = now,
-            updatedAt = now,
-            lastOpenedAt = now,
-            lastSyncedAt = 0L
-        )
-        notebookDao.upsert(copy)
-        pageDao.upsertAll(
-            srcPages.map { p ->
-                val newPageId = UUID.randomUUID().toString()
-                p.copy(
-                    id = newPageId,
-                    notebookId = newId,
-                    pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
-                    contentJson = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId).also {
-                        check(it.isNotEmpty() || p.contentJson.isEmpty()) { "Could not copy page. Original kept." }
-                    },
-                    updatedAt = now
-                )
+            if (title != null) {
+                check(src.pdfFileName == null || newPdfName != null) { "Missing source PDF. Original kept." }
+                check(srcPages.all { it.pdfFileName == null || it.pdfFileName in pagePdfMap }) { "Missing inserted PDF. Original kept." }
             }
-        )
-        return copy
+            val copy = src.copy(
+                id = newId,
+                title = title ?: "${src.title} (Copy)",
+                isDeleted = recovery,
+                isDatabaseNotebook = if (title != null) false else src.isDatabaseNotebook,
+                thumbnailPath = null,
+                localRevision = 0,
+                remoteRevision = null,
+                pdfFileName = newPdfName,
+                driveFileId = null,
+                drivePdfFileId = null,
+                driveSourcePdfFileId = null,
+                syncStatus = if (recovery) RECOVERY else SyncStatus.DIRTY.name,
+                createdAt = now,
+                updatedAt = now,
+                lastOpenedAt = now,
+                lastSyncedAt = 0L
+            )
+            notebookDao.upsert(copy)
+            pageDao.upsertAll(
+                srcPages.map { p ->
+                    val newPageId = UUID.randomUUID().toString()
+                    val clonedRef = PageContentStorage.cloneExternalIfNeeded(p.contentJson, newPageId).also {
+                        check(it.isNotEmpty() || p.contentJson.isEmpty()) { "Could not copy page. Original kept." }
+                    }
+                    if (PageContentStorage.isExternalRef(clonedRef)) {
+                        copiedPageRefs.add(clonedRef)
+                    }
+                    p.copy(
+                        id = newPageId,
+                        notebookId = newId,
+                        pdfFileName = p.pdfFileName?.let { pagePdfMap[it] },
+                        contentJson = clonedRef,
+                        updatedAt = now
+                    )
+                }
+            )
+            return copy
+        } catch (t: Throwable) {
+            copiedPdfFiles.forEach { runCatching { it.delete() } }
+            copiedPageRefs.forEach { PageContentStorage.deleteExternalFile(it) }
+            throw t
+        }
     }
 
     suspend fun moveNotebookToFolder(id: String, folderId: String?) {
@@ -335,14 +394,17 @@ class NoteRepository(
 
     var onHistoryChanged: (() -> Unit)? = null
 
+    internal suspend fun moveToTrashInTransaction(id: String): Boolean {
+        val nb = notebookDao.getById(id) ?: return false
+        if (nb.isDeleted) return false
+        notebookDao.appendEvents(listOf(NotebookHistory.trash(id)))
+        notebookDao.setTrashed(id, true)
+        return true
+    }
+
     suspend fun moveToTrash(id: String) {
-        db.withTransaction {
-            val nb = notebookDao.getById(id) ?: return@withTransaction
-            if (nb.isDeleted) return@withTransaction
-            notebookDao.appendEvents(listOf(NotebookHistory.trash(id)))
-            notebookDao.setTrashed(id, true)
-        }
-        onHistoryChanged?.invoke()
+        val moved = db.withTransaction { moveToTrashInTransaction(id) }
+        if (moved) onHistoryChanged?.invoke()
     }
 
     suspend fun restoreFromTrash(id: String) {
@@ -420,7 +482,16 @@ class NoteRepository(
         return recovered
     }
 
-    suspend fun deletePermanently(id: String, keepCloudTombstone: Boolean = false) = withContext(Dispatchers.IO) {
+    suspend fun deletePermanently(
+        id: String,
+        keepCloudTombstone: Boolean = false
+    ) = deletePermanentlyBatch(id, keepCloudTombstone, collectedImageCandidates = null)
+
+    private suspend fun deletePermanentlyBatch(
+        id: String,
+        keepCloudTombstone: Boolean,
+        collectedImageCandidates: MutableSet<String>?
+    ) = withContext(Dispatchers.IO) {
         val (nb, pages) = db.withTransaction {
             val existing = notebookDao.getById(id) ?: return@withTransaction null
             val pages = pageDao.getPages(id)
@@ -431,25 +502,54 @@ class NoteRepository(
             notebookDao.hardDelete(id)
             existing to pages
         } ?: return@withContext
-        if (keepCloudTombstone) onHistoryChanged?.invoke()
-        val candidates = mutableSetOf<String>()
+        if (keepCloudTombstone && collectedImageCandidates == null) onHistoryChanged?.invoke()
+        val candidates = collectedImageCandidates ?: mutableSetOf()
         pages.forEach { p ->
             PageContentSerializer.decodeOrNull(p.contentJson)?.images?.forEach { candidates.add(it.fileName) }
             PageContentStorage.deleteExternalFile(p.contentJson)
         }
-        (pages.mapNotNull { it.pdfFileName } + listOfNotNull(nb.pdfFileName)).distinct().forEach {
-            File(pdfDir, it).delete()
-            File(pdfDir, "$it.part").delete()
-            File(pdfDir, "$it.part.meta").delete()
+        (pages.mapNotNull { it.pdfFileName } + listOfNotNull(nb.pdfFileName)).distinct().forEach { pdfName ->
+            if (!isPdfReferencedAnywhere(pdfName)) {
+                File(pdfDir, pdfName).delete()
+                File(pdfDir, "$pdfName.part").delete()
+                File(pdfDir, "$pdfName.part.meta").delete()
+            }
         }
         com.noteit.app.sync.RestoreStagingCache(context.filesDir).clearNotebook(id)
         nb.thumbnailPath?.let { File(it).delete() }
-        if (candidates.isNotEmpty()) deleteUnreferencedImages(candidates)
+        if (collectedImageCandidates == null && candidates.isNotEmpty()) {
+            deleteUnreferencedImages(candidates)
+        }
     }
 
-    suspend fun emptyTrash() {
-        notebookDao.getAllIncludingDeleted().filter { it.isDeleted && it.syncStatus != SyncStatus.PENDING_DELETE.name }
-            .forEach { deletePermanently(it.id, keepCloudTombstone = true) }
+    private fun isPdfReferencedAnywhere(fileName: String): Boolean {
+        return runCatching {
+            val sqlDb = db.openHelper.readableDatabase
+            val nbCount = sqlDb.query(
+                "SELECT COUNT(*) FROM notebooks WHERE pdfFileName = ?",
+                arrayOf(fileName)
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            if (nbCount > 0) return@runCatching true
+            val pageCount = sqlDb.query(
+                "SELECT COUNT(*) FROM pages WHERE pdfFileName = ?",
+                arrayOf(fileName)
+            ).use { c -> if (c.moveToFirst()) c.getInt(0) else 0 }
+            pageCount > 0
+        }.getOrDefault(true) // Fail safe: assume referenced on query error.
+    }
+
+    suspend fun emptyTrash() = withContext(Dispatchers.IO) {
+        val trashed = notebookDao.getAllIncludingDeleted()
+            .filter { it.isDeleted && it.syncStatus != SyncStatus.PENDING_DELETE.name }
+        if (trashed.isEmpty()) return@withContext
+        val allImageCandidates = mutableSetOf<String>()
+        trashed.forEach { nb ->
+            deletePermanentlyBatch(nb.id, keepCloudTombstone = true, collectedImageCandidates = allImageCandidates)
+        }
+        onHistoryChanged?.invoke()
+        if (allImageCandidates.isNotEmpty()) {
+            deleteUnreferencedImages(allImageCandidates)
+        }
     }
 
     private suspend fun deleteUnreferencedImages(candidates: Set<String>) = withContext(Dispatchers.IO) {
@@ -482,7 +582,11 @@ class NoteRepository(
      * Run only on app startup (before any Editor Undo/Clipboard stack exists) and skips files
      * modified in the last 5 minutes as an extra safety guard.
      */
-    suspend fun cleanupOrphanedImages(): Int = withContext(Dispatchers.IO) {
+    suspend fun cleanupOrphanedImages(
+        protectedFileNames: Set<String> = emptySet(),
+        isSafeToRun: () -> Boolean = { true }
+    ): Int = withContext(Dispatchers.IO) {
+        if (!isSafeToRun()) return@withContext 0
         val files = imageDir.listFiles() ?: return@withContext 0
         if (files.isEmpty()) return@withContext 0
         val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
@@ -490,7 +594,9 @@ class NoteRepository(
         val partCutoffMs = System.currentTimeMillis() - com.noteit.app.sync.RestoreStagingCache.DEFAULT_MAX_AGE_MS
         var deleted = 0
         for (file in files) {
+            if (!isSafeToRun()) break
             if (!file.isFile) continue
+            if (file.name in protectedFileNames) continue
             if ((file.name.endsWith(".part") || file.name.endsWith(".part.meta")) && file.lastModified() >= partCutoffMs) {
                 continue
             }
@@ -505,7 +611,10 @@ class NoteRepository(
      * Deletes PDF files in [pdfDir] no longer referenced by any notebook or page row.
      * Skips `.part`/`.part.meta` partial downloads (managed separately by TTL pruning).
      */
-    suspend fun cleanupOrphanedPdfs(): Int = withContext(Dispatchers.IO) {
+    suspend fun cleanupOrphanedPdfs(
+        isSafeToRun: () -> Boolean = { true }
+    ): Int = withContext(Dispatchers.IO) {
+        if (!isSafeToRun()) return@withContext 0
         val files = pdfDir.listFiles() ?: return@withContext 0
         if (files.isEmpty()) return@withContext 0
         val cutoffMs = System.currentTimeMillis() - 5 * 60 * 1000L
@@ -525,6 +634,7 @@ class NoteRepository(
         }.getOrElse { return@withContext 0 }
         var deleted = 0
         for (file in files) {
+            if (!isSafeToRun()) break
             if (!file.isFile) continue
             if (file.name.endsWith(".part") || file.name.endsWith(".part.meta")) continue
             if (file.lastModified() < cutoffMs && file.name !in referenced) {
@@ -557,17 +667,17 @@ class NoteRepository(
             var migrated = 0
             runCatching {
                 val sqlDb = db.openHelper.writableDatabase
-                val targets = mutableListOf<Pair<String, Int>>()
+                val targets = mutableListOf<Triple<String, Int, Long>>()
                 sqlDb.query(
-                    "SELECT id, LENGTH(contentJson) FROM pages WHERE LENGTH(contentJson) >= ?",
+                    "SELECT id, LENGTH(contentJson), updatedAt FROM pages WHERE LENGTH(contentJson) >= ?",
                     arrayOf(PageContentStorage.EXTERNALIZE_THRESHOLD_CHARS)
                 ).use { cursor ->
                     while (cursor.moveToNext()) {
-                        targets.add(cursor.getString(0) to cursor.getInt(1))
+                        targets.add(Triple(cursor.getString(0), cursor.getInt(1), cursor.getLong(2)))
                     }
                 }
                 val chunkSize = 400_000
-                for ((pageId, totalLen) in targets) {
+                for ((pageId, totalLen, expectedUpdatedAt) in targets) {
                     val sb = StringBuilder(totalLen)
                     var offset = 1 // SQLite SUBSTR is 1-based
                     while (offset <= totalLen) {
@@ -583,13 +693,21 @@ class NoteRepository(
                     }
                     val fullJson = sb.toString()
                     if (fullJson.isNotEmpty() && !PageContentStorage.isExternalRef(fullJson)) {
-                        val ref = PageContentStorage.writeIfLarge(pageId, fullJson)
+                        val ref = PageContentStorage.writeIfLargeVersioned(pageId, fullJson, expectedUpdatedAt)
                         if (PageContentStorage.isExternalRef(ref)) {
-                            sqlDb.execSQL(
-                                "UPDATE pages SET contentJson = ? WHERE id = ?",
-                                arrayOf(ref, pageId)
+                            val cv = android.content.ContentValues().apply { put("contentJson", ref) }
+                            val updated = sqlDb.update(
+                                "pages",
+                                android.database.sqlite.SQLiteDatabase.CONFLICT_NONE,
+                                cv,
+                                "id = ? AND updatedAt = ?",
+                                arrayOf(pageId, expectedUpdatedAt.toString())
                             )
-                            migrated++
+                            if (updated > 0) {
+                                migrated++
+                            } else {
+                                PageContentStorage.deleteExternalFile(ref)
+                            }
                         }
                     }
                 }
@@ -599,8 +717,10 @@ class NoteRepository(
     }
 
     suspend fun backfillStrokeCountsIfNeeded(): Int = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences("noteit_maintenance", Context.MODE_PRIVATE)
+        if (prefs.getBoolean("stroke_count_backfill_done_v1", false)) return@withContext 0
         var updated = 0
-        runCatching {
+        val succeeded = runCatching {
             val sqlDb = db.openHelper.readableDatabase
             val targets = mutableListOf<Pair<String, String>>()
             sqlDb.query(
@@ -617,6 +737,9 @@ class NoteRepository(
                     updated++
                 }
             }
+        }.isSuccess
+        if (succeeded) {
+            prefs.edit().putBoolean("stroke_count_backfill_done_v1", true).apply()
         }
         updated
     }
@@ -629,18 +752,35 @@ class NoteRepository(
 
     internal fun recentlyWrittenContent(page: PageEntity): PageContent? = recentWrite?.matchingContent(page)
 
+    suspend fun getPageContentRef(pageId: String): String? = pageDao.getById(pageId)?.contentJson
+
     suspend fun savePageContent(notebookId: String, pageId: String, content: PageContent): String {
         return withContext(Dispatchers.IO) {
-            val now = System.currentTimeMillis()
-            val stored = PageContentStorage.writeBinary(pageId, content, now)
-            PageBinaryCache.delete(pageId)
-            db.withTransaction {
-                pageDao.updateContent(pageId, stored, content.strokes.size, now)
-                notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
-                // Publish before Room dispatches the invalidation to the other pane.
-                recentWrite = RecentPageWrite(notebookId, pageId, now, stored, content)
+            pageMutex(pageId).withLock {
+                val now = System.currentTimeMillis()
+                val stored = PageContentStorage.writeBinaryVersioned(pageId, content, now)
+                var previousStored: String? = null
+                try {
+                    db.withTransaction {
+                        previousStored = pageDao.getById(pageId)?.contentJson
+                        pageDao.updateContent(pageId, stored, content.strokes.size, now)
+                        notebookDao.markDirty(notebookId, SyncStatus.DIRTY.name, now)
+                        // Publish before Room dispatches the invalidation to the other pane.
+                        recentWrite = RecentPageWrite(notebookId, pageId, now, stored, content)
+                    }
+                } catch (t: Throwable) {
+                    if (PageContentStorage.isExternalRef(stored)) {
+                        PageContentStorage.deleteExternalFile(stored)
+                    }
+                    throw t
+                }
+                PageBinaryCache.delete(pageId)
+                val prev = previousStored
+                if (prev != null && prev != stored && PageContentStorage.isExternalRef(prev)) {
+                    PageContentStorage.deleteExternalFile(prev)
+                }
+                stored
             }
-            stored
         }
     }
 
@@ -653,12 +793,21 @@ class NoteRepository(
         pageId: String,
         content: PageContent,
         onStored: ((String) -> Unit)? = null,
+        onError: ((Throwable) -> Unit)? = null,
         onComplete: (() -> Unit)? = null
     ) {
         persistScope.launch {
-            val stored = savePageContent(notebookId, pageId, content)
-            onStored?.invoke(stored)
-            onComplete?.invoke()
+            try {
+                val stored = savePageContent(notebookId, pageId, content)
+                onStored?.invoke(stored)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (t: Throwable) {
+                android.util.Log.e("NoteRepository", "savePageContentDetached failed for $pageId", t)
+                onError?.invoke(t)
+            } finally {
+                onComplete?.invoke()
+            }
         }
     }
 
@@ -716,10 +865,12 @@ class NoteRepository(
             pageDao.shiftPageIndicesUp(notebookId, insertAt)
         }
         val newPageId = UUID.randomUUID().toString()
+        val clonedJson = PageContentStorage.cloneExternalIfNeeded(src.contentJson, newPageId)
+        check(clonedJson.isNotEmpty() || src.contentJson.isEmpty()) { "Could not copy page file." }
         val copy = src.copy(
             id = newPageId,
             pageIndex = insertAt,
-            contentJson = PageContentStorage.cloneExternalIfNeeded(src.contentJson, newPageId),
+            contentJson = clonedJson,
             strokeCount = src.strokeCount,
             updatedAt = now
         )
@@ -752,7 +903,11 @@ class NoteRepository(
         if (deleted) {
             deletedJson?.let { PageContentStorage.deleteExternalFile(it) }
             PageBinaryCache.delete(pageId)
-            orphanPdfToDelete?.let { runCatching { File(pdfDir, it).delete() } }
+            orphanPdfToDelete?.let { pdfName ->
+                if (!isPdfReferencedAnywhere(pdfName)) {
+                    runCatching { File(pdfDir, pdfName).delete() }
+                }
+            }
         }
         return deleted
     }
@@ -832,8 +987,10 @@ class NoteRepository(
 
     suspend fun replacePenPresetsFromCloud(presets: List<PenPresetEntity>) {
         if (presets.isEmpty()) return
-        penPresetDao.clearAll()
-        penPresetDao.upsertAll(presets)
+        db.withTransaction {
+            penPresetDao.clearAll()
+            penPresetDao.upsertAll(presets)
+        }
     }
 
     // Live Synced Blocks across multiple notebooks
@@ -855,9 +1012,33 @@ class NoteRepository(
         updatedAt: Long = System.currentTimeMillis()
     ) {
         val json = PageContentSerializer.json.encodeToString(payload)
-        syncedBlockDao.upsert(SyncedBlockEntity(syncGroupId, json, updatedAt))
-        syncMeta?.markSyncedBlocksDirty()
+        db.withTransaction {
+            syncedBlockDao.upsert(SyncedBlockEntity(syncGroupId, json, updatedAt))
+            syncMeta?.markSyncedBlocksDirty()
+        }
         notifyChanged()
+    }
+
+    suspend fun attachSyncGroupToBlock(
+        notebookId: String,
+        pageIndex: Int,
+        blockId: String,
+        syncGroupId: String
+    ): Pair<String, PageContent>? {
+        val pages = pageDao.getPages(notebookId)
+        val target = pages.getOrNull(pageIndex.coerceIn(0, pages.lastIndex)) ?: return null
+        val current = withContext(Dispatchers.Default) { PageContentSerializer.decodeOrNull(target.contentJson) } ?: return null
+        var changed = false
+        val updatedBlocks = current.blocks.map { b ->
+            if (b.id == blockId && b.syncGroupId != syncGroupId) {
+                changed = true
+                b.copy(syncGroupId = syncGroupId)
+            } else b
+        }
+        if (!changed) return null
+        val updated = current.copy(blocks = updatedBlocks)
+        savePageContent(notebookId, target.id, updated)
+        return target.id to updated
     }
 
     suspend fun upsertSyncedBlockEntities(items: List<SyncedBlockEntity>) {
@@ -1013,7 +1194,13 @@ class NoteRepository(
     suspend fun updateNotebookDrivePdfFileId(id: String, drivePdfFileId: String?) {
         notebookDao.updateDrivePdfFileId(id, drivePdfFileId)
     }
-    suspend fun updateThumbnail(notebookId: String, path: String?) = notebookDao.updateThumbnail(notebookId, path)
+
+    suspend fun clearSyncBindings() = db.withTransaction {
+        folderDao.clearSyncBindings()
+        notebookDao.clearSyncBindings()
+        notebookDao.clearAllBases()
+        notebookDao.clearAllEvents()
+    }
 
     companion object {
         const val RECOVERY = "LOCAL_RECOVERY"

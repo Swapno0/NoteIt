@@ -31,6 +31,7 @@ class SharedEditorResources(
     private val revisionGen = AtomicLong(0L)
     private val dirtyPages = ConcurrentHashMap<String, DirtyPageEntry>()
     private val inFlightDetachedSaves = ConcurrentHashMap<String, AtomicInteger>()
+    private val lastSavedRevisions = ConcurrentHashMap<String, Long>()
     private val contentStamps = ConcurrentHashMap<String, String>()
     private val supersededStamps = ConcurrentHashMap<String, MutableSet<String>>()
     private val lastSavedFingerprints = ConcurrentHashMap<String, String>()
@@ -53,9 +54,11 @@ class SharedEditorResources(
         onEvicted = { pageId, _ ->
             val dirty = dirtyPages.remove(pageId)
             if (dirty != null) {
+                beginDetachedSave(pageId)
                 onEvictDirtyPage(dirty.notebookId, pageId, dirty.content)
             }
-        }
+        },
+        isProtectedOnPut = ::isDirtyOrSaving
     )
 
     fun getCached(pageId: String): PageContent? =
@@ -131,16 +134,17 @@ class SharedEditorResources(
     }
 
     /**
-     * Stores an already-committed external mutation (e.g. cross-page move) and notifies sibling panes.
+     * Stores an already-committed external mutation (e.g. cross-page move), marks it dirty with
+     * a monotonic revision, and notifies sibling panes. Returns the allocated revision.
      */
     fun putExternalContent(
         notebookId: String,
         pageId: String,
         content: PageContent,
         sourcePaneId: String
-    ) {
+    ): Long {
         val revision = revisionGen.incrementAndGet()
-        dirtyPages.remove(pageId)
+        dirtyPages[pageId] = DirtyPageEntry(notebookId, pageId, content, revision)
         contentCache.put(pageId, content)
         _liveUpdates.tryEmit(
             LivePageUpdate(
@@ -151,11 +155,13 @@ class SharedEditorResources(
                 revision = revision
             )
         )
+        return revision
     }
 
     /**
      * Records a completed persistence write. Uses [ConcurrentHashMap.compute] so a newer edit
-     * made on any pane while the save was in flight is NEVER erroneously cleared.
+     * made on any pane while the save was in flight is NEVER erroneously cleared, and ignores
+     * older out-of-order writes whose [savedRevision] is not newer than the last saved revision.
      */
     fun markSaved(
         pageId: String,
@@ -164,6 +170,18 @@ class SharedEditorResources(
         savedRevision: Long?,
         fingerprint: String
     ) {
+        if (savedRevision != null) {
+            var isStale = false
+            lastSavedRevisions.compute(pageId) { _, prev ->
+                if (prev != null && prev >= savedRevision) {
+                    isStale = true
+                    prev
+                } else {
+                    savedRevision
+                }
+            }
+            if (isStale) return
+        }
         val newStamp = PageBinaryCache.computeContentStamp(storedJson)
         val previousStamp = contentStamps.put(pageId, newStamp)
         supersededStamps.compute(pageId) { _, existing ->
@@ -226,6 +244,7 @@ class SharedEditorResources(
 
     fun removePage(pageId: String) {
         dirtyPages.remove(pageId)
+        lastSavedRevisions.remove(pageId)
         contentStamps.remove(pageId)
         supersededStamps.remove(pageId)
         lastSavedFingerprints.remove(pageId)

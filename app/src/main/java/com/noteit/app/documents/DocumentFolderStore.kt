@@ -3,6 +3,7 @@ package com.noteit.app.documents
 import android.content.Context
 import android.util.AtomicFile
 import com.noteit.app.model.FolderOrder
+import com.noteit.app.model.FolderTreeSanitizer
 import com.noteit.app.model.mergeFolderOrders
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -43,10 +44,10 @@ object DocumentFolderLogic {
         val active = payload.folders
             .filterNot { it.isDeleted }
             .sortedBy { it.name.lowercase() }
-        val activeIds = active.mapTo(HashSet()) { it.id }
+        val safeParents = FolderTreeSanitizer.sanitizeFolderParents(active, { it.id }, { it.parentFolderId })
         val ordersByParent = payload.orders.associateBy { it.parentId }
         return active
-            .groupBy { effectiveFolderId(it.parentFolderId, activeIds) }
+            .groupBy { safeParents[it.id] }
             .flatMap { (parentId, siblings) ->
                 val order = ordersByParent[parentId] ?: return@flatMap siblings
                 val ranks = order.ids.withIndex().associate { it.value to it.index }
@@ -123,6 +124,14 @@ object DocumentFolderLogic {
                     merged[incoming.id] = incoming
             }
         }
+        val activeFolders = merged.values.filterNot { it.isDeleted }
+        val safeParents = FolderTreeSanitizer.sanitizeFolderParents(activeFolders, { it.id }, { it.parentFolderId })
+        activeFolders.forEach { folder ->
+            val safeParent = safeParents[folder.id]
+            if (safeParent != folder.parentFolderId) {
+                merged[folder.id] = folder.copy(parentFolderId = safeParent)
+            }
+        }
         val mergedOrders = mergeFolderOrders(local.orders, remote.orders)
         val mergedUpdatedAt = maxOf(
             local.updatedAt,
@@ -161,6 +170,8 @@ class DocumentFolderStore(context: Context) {
     private val _folders = MutableStateFlow<List<DocumentFolder>>(emptyList())
     val folders: StateFlow<List<DocumentFolder>> = _folders.asStateFlow()
 
+    val error = MutableStateFlow<String?>(null)
+
     var onChanged: () -> Unit = {}
 
     private fun writeLocked(next: DocumentFoldersPayload) {
@@ -175,27 +186,47 @@ class DocumentFolderStore(context: Context) {
         }
         _payload.value = next
         _folders.value = DocumentFolderLogic.activeFolders(next)
+        error.value = null
     }
 
-    private fun readLocked(): DocumentFoldersPayload {
+    private fun readLockedStrict(): DocumentFoldersPayload {
         if (!indexFile.exists()) return DocumentFoldersPayload()
-        return runCatching {
+        return try {
             val raw = AtomicFile(indexFile).openRead().bufferedReader().use { it.readText() }
             json.decodeFromString<DocumentFoldersPayload>(raw)
-        }.getOrDefault(DocumentFoldersPayload())
+        } catch (e: Exception) {
+            runCatching {
+                val hasBackup = root.listFiles { f ->
+                    f.isFile && f.name.startsWith("folders.corrupt.") && f.name.endsWith(".json")
+                }.orEmpty().isNotEmpty()
+                if (!hasBackup) {
+                    indexFile.copyTo(
+                        File(root, "folders.corrupt.${System.currentTimeMillis()}.json"),
+                        overwrite = false
+                    )
+                }
+            }
+            error.value = "Could not read document folders; original file kept safely."
+            throw IllegalStateException("Corrupt document folders index", e)
+        }
     }
 
     suspend fun refresh() = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val loaded = readLocked()
-            _payload.value = loaded
-            _folders.value = DocumentFolderLogic.activeFolders(loaded)
+            try {
+                val loaded = readLockedStrict()
+                _payload.value = loaded
+                _folders.value = DocumentFolderLogic.activeFolders(loaded)
+                error.value = null
+            } catch (_: IllegalStateException) {
+                // Keep existing in-memory state and preserve error banner; never wipe.
+            }
         }
     }
 
     suspend fun getSnapshot(): DocumentFoldersPayload = withContext(Dispatchers.IO) {
         mutex.withLock {
-            val loaded = readLocked()
+            val loaded = readLockedStrict()
             _payload.value = loaded
             _folders.value = DocumentFolderLogic.activeFolders(loaded)
             loaded
@@ -215,7 +246,7 @@ class DocumentFolderStore(context: Context) {
     ): DocumentFolder = withContext(Dispatchers.IO) {
         val cleanName = name.trim().ifEmpty { "New Folder" }
         val created = mutex.withLock {
-            val current = readLocked()
+            val current = readLockedStrict()
             val activeIds = current.folders.filterNot { it.isDeleted }.mapTo(HashSet()) { it.id }
             val safeParent = DocumentFolderLogic.effectiveFolderId(parentFolderId, activeIds)
             val now = maxOf(System.currentTimeMillis(), current.updatedAt + 1L)
@@ -238,7 +269,7 @@ class DocumentFolderStore(context: Context) {
         if (cleanName.isEmpty()) return@withContext
         var changed = false
         mutex.withLock {
-            val current = readLocked()
+            val current = readLockedStrict()
             val now = maxOf(System.currentTimeMillis(), current.updatedAt + 1L)
             val updated = current.folders.map { folder ->
                 if (folder.id == id && !folder.isDeleted) {
@@ -253,7 +284,7 @@ class DocumentFolderStore(context: Context) {
 
     suspend fun moveFolder(id: String, newParentId: String?): Boolean = withContext(Dispatchers.IO) {
         val moved = mutex.withLock {
-            val current = readLocked()
+            val current = readLockedStrict()
             val activeMap = current.folders.filterNot { it.isDeleted }.associateBy { it.id }
             val target = activeMap[id] ?: return@withLock false
             val safeParent = DocumentFolderLogic.effectiveFolderId(newParentId, activeMap.keys)
@@ -273,7 +304,7 @@ class DocumentFolderStore(context: Context) {
     suspend fun reorderSibling(parentId: String?, fromId: String, toId: String) = withContext(Dispatchers.IO) {
         var changed = false
         mutex.withLock {
-            val current = readLocked()
+            val current = readLockedStrict()
             val active = DocumentFolderLogic.activeFolders(current)
             val activeIds = active.mapTo(HashSet()) { it.id }
             val normalizedParent = DocumentFolderLogic.effectiveFolderId(parentId, activeIds)
@@ -298,7 +329,7 @@ class DocumentFolderStore(context: Context) {
         var replacementParent: String? = null
         var deleted = false
         mutex.withLock {
-            val current = readLocked()
+            val current = readLockedStrict()
             val activeIds = current.folders.filterNot { it.isDeleted }.mapTo(HashSet()) { it.id }
             val target = current.folders.firstOrNull { it.id == id && !it.isDeleted } ?: return@withLock
             replacementParent = DocumentFolderLogic.effectiveFolderId(target.parentFolderId, activeIds - id)

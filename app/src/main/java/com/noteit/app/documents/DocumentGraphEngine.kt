@@ -354,6 +354,17 @@ class ForceGraphSimulation(
     private var fx: FloatArray = FloatArray(graph.nodes.size)
     private var fy: FloatArray = FloatArray(graph.nodes.size)
     private var pinned: BooleanArray = BooleanArray(graph.nodes.size)
+    private val springEdges: List<GraphEdge> = run {
+        val seen = HashSet<Long>(graph.edges.size)
+        ArrayList<GraphEdge>(graph.edges.size).also { out ->
+            for (e in graph.edges) {
+                val a = minOf(e.sourceIndex, e.targetIndex)
+                val b = maxOf(e.sourceIndex, e.targetIndex)
+                val key = (a.toLong() shl 32) or (b.toLong() and 0xFFFFFFFFL)
+                if (seen.add(key)) out.add(e)
+            }
+        }
+    }
 
     var alpha: Float = 1.0f
         private set
@@ -465,7 +476,6 @@ class ForceGraphSimulation(
         fy.fill(0f)
 
         val nodes = graph.nodes
-        val edges = graph.edges
 
         // 1. Repulsion (pairwise for small graphs, flat Barnes-Hut quadtree for large graphs).
         val chargeStrength = settings.repelForce * 2600f
@@ -491,10 +501,10 @@ class ForceGraphSimulation(
             applyBarnesHutRepulsion(n, chargeStrength)
         }
 
-        // 2. Link springs.
+        // 2. Link springs (deduplicated undirected pairs so bidirectional links apply 1x force).
         val baseLinkDist = settings.linkDistance
         val linkStrength = settings.linkForce * 0.095f
-        for (e in edges) {
+        for (e in springEdges) {
             val s = e.sourceIndex
             val t = e.targetIndex
             val dx = x[t] - x[s]

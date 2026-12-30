@@ -47,6 +47,32 @@ object DocumentFindReplace {
         return matches
     }
 
+    fun countMatches(source: String, query: String, ignoreCase: Boolean = true): Int {
+        var count = 0
+        scanText(source, query, ignoreCase) { _, _ -> count++ }
+        return count
+    }
+
+    fun expandAncestorsForBlock(blocks: List<TextBlock>, blockId: String): List<TextBlock> {
+        val targetIdx = blocks.indexOfFirst { it.id == blockId }
+        if (targetIdx <= 0) return blocks
+        var minDepthSeen = blocks[targetIdx].depth
+        val toExpand = HashSet<String>()
+        for (i in targetIdx - 1 downTo 0) {
+            val b = blocks[i]
+            if (b.kind == TextBlockKind.TABLE) continue
+            if (b.depth < minDepthSeen) {
+                minDepthSeen = b.depth
+                if (b.kind == TextBlockKind.TOGGLE && b.collapsed) {
+                    toExpand.add(b.id)
+                }
+                if (minDepthSeen == 0) break
+            }
+        }
+        if (toExpand.isEmpty()) return blocks
+        return blocks.map { if (it.id in toExpand) it.copy(collapsed = false) else it }
+    }
+
     private fun scanText(source: String, query: String, ignoreCase: Boolean, onMatch: (Int, Int) -> Unit) {
         if (source.isEmpty() || query.isEmpty()) return
         var from = 0
@@ -77,7 +103,8 @@ object DocumentFindReplace {
                         oldText,
                         colSpans[colIdx],
                         newText,
-                        if (e > s) RichText.styleAt(colSpans[colIdx], s + 1) else RichText.styleAt(colSpans[colIdx], s)
+                        if (e > s) RichText.styleAt(colSpans[colIdx], s + 1) else RichText.styleAt(colSpans[colIdx], s),
+                        newCursor = s + replacement.length
                     )
                     block.copy(columns = cols, columnSpans = colSpans)
                 }
@@ -90,7 +117,8 @@ object DocumentFindReplace {
                         oldText,
                         block.spans,
                         newText,
-                        if (e > s) RichText.styleAt(block.spans, s + 1) else RichText.styleAt(block.spans, s)
+                        if (e > s) RichText.styleAt(block.spans, s + 1) else RichText.styleAt(block.spans, s),
+                        newCursor = s + replacement.length
                     )
                     block.copy(text = newText, spans = newSpans)
                 }
@@ -122,17 +150,22 @@ data class DocumentWordStats(
 )
 
 object DocumentStats {
-    private val WORD_SPLIT = Regex("\\s+")
-
     fun compute(doc: TextDocument): DocumentWordStats {
         var words = 0
         var chars = 0
         fun tally(text: String) {
-            if (text.isEmpty()) return
-            chars += text.length
-            val trimmed = text.trim()
-            if (trimmed.isNotEmpty()) {
-                words += trimmed.split(WORD_SPLIT).count { it.isNotEmpty() }
+            val len = text.length
+            if (len == 0) return
+            chars += len
+            var inWord = false
+            for (i in 0 until len) {
+                val ws = text[i].isWhitespace()
+                if (!ws && !inWord) {
+                    words++
+                    inWord = true
+                } else if (ws) {
+                    inWord = false
+                }
             }
         }
         tally(doc.title)

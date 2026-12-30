@@ -57,7 +57,9 @@ internal fun ManageFoldersDialog(
 ) {
     var expanded by remember { mutableStateOf(emptySet<String>()) }
     var draggingFolderId by remember { mutableStateOf<String?>(null) }
-    val children = remember(folders) { folders.groupBy { it.parentFolderId } }
+    val children = remember(folders) {
+        com.noteit.app.model.FolderTreeSanitizer.buildSafeChildrenMap(folders, { it.id }, { it.parentFolderId })
+    }
     val effectiveExpanded = remember(expanded, draggingFolderId) {
         draggingFolderId?.let { expanded - it } ?: expanded
     }

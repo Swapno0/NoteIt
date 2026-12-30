@@ -14,6 +14,7 @@ import com.noteit.app.pdf.BatchExportNaming
 import com.noteit.app.pdf.BatchExportProgress
 import com.noteit.app.pdf.BatchFileExporter
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
@@ -53,8 +54,12 @@ class DocumentsWorkspaceViewModel(
     val store: DocumentStore = container.documentStore
     val folderStore: DocumentFolderStore = container.documentFolderStore
     val tabsManager: DocumentTabsManager = container.documentTabsManager
-    val documentVm: DocumentViewModel = DocumentViewModel(appContext, store)
-    val secondaryDocumentVm: DocumentViewModel = DocumentViewModel(appContext, store)
+    private val vmSlotA: DocumentViewModel = DocumentViewModel(appContext, store)
+    private val vmSlotB: DocumentViewModel = DocumentViewModel(appContext, store)
+    var documentVm by mutableStateOf(vmSlotA)
+        private set
+    var secondaryDocumentVm by mutableStateOf(vmSlotB)
+        private set
 
     val documentAutoCorrectEnabled: StateFlow<Boolean> =
         container.preferencesRepository.preferencesFlow
@@ -173,25 +178,33 @@ class DocumentsWorkspaceViewModel(
 
     init {
         // Enforce single active audio recording/playback across both split panes.
-        documentVm.onAudioWillStart = {
-            secondaryDocumentVm.stopRecording()
-            secondaryDocumentVm.stopPlayback()
+        vmSlotA.onAudioWillStart = {
+            vmSlotB.stopRecording()
+            vmSlotB.stopPlayback()
         }
-        secondaryDocumentVm.onAudioWillStart = {
-            documentVm.stopRecording()
-            documentVm.stopPlayback()
+        vmSlotB.onAudioWillStart = {
+            vmSlotA.stopRecording()
+            vmSlotA.stopPlayback()
         }
         // Mark pending sync immediately on local edit/undo/redo (same protocol as Notebooks).
-        documentVm.onLocalEdit = {
+        vmSlotA.onLocalEdit = {
             container.driveSyncManager.markEditedInEditor()
         }
-        secondaryDocumentVm.onLocalEdit = {
+        vmSlotB.onLocalEdit = {
             container.driveSyncManager.markEditedInEditor()
         }
 
         viewModelScope.launch {
             store.refresh()
             folderStore.refresh()
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                val dir = store.attachment("cleanup.tmp").parentFile ?: return@runCatching
+                val cutoff = System.currentTimeMillis() - 10L * 60L * 1000L
+                dir.listFiles { f -> f.isFile && f.name.endsWith(".recording") && f.lastModified() < cutoff }
+                    ?.forEach { runCatching { it.delete() } }
+            }
         }
     }
 
@@ -339,7 +352,7 @@ class DocumentsWorkspaceViewModel(
 
     fun toggleSplitPane() {
         if (isSplitOpen) {
-            closeSplitPane(if (activePane == DocumentPaneSlot.SECONDARY) DocumentPaneSlot.SECONDARY else DocumentPaneSlot.SECONDARY)
+            closeSplitPane(DocumentPaneSlot.SECONDARY)
             return
         }
         val currentId = activeDocId ?: return
@@ -366,19 +379,19 @@ class DocumentsWorkspaceViewModel(
             panesSwapped = false
             activeDocId?.let { tabsManager.selectTab(it) }
         } else {
-            // Closing primary promotes secondary seamlessly into primary.
+            // Closing primary promotes secondary seamlessly into primary, preserving its undo/redo stack and state.
             val promotedId = secondaryDocId
-            documentVm.leave()
-            documentVm.showLibrary()
-            secondaryDocumentVm.leave()
-            secondaryDocumentVm.showLibrary()
+            val oldPrimary = documentVm
+            oldPrimary.leave()
+            oldPrimary.showLibrary()
+            documentVm = secondaryDocumentVm
+            secondaryDocumentVm = oldPrimary
             secondaryDocId = null
             activeDocId = promotedId
             activePane = DocumentPaneSlot.PRIMARY
             panesSwapped = false
             if (promotedId != null) {
                 tabsManager.selectTab(promotedId)
-                documentVm.open(promotedId)
             }
         }
         updateEditorSyncGate()
@@ -512,13 +525,21 @@ class DocumentsWorkspaceViewModel(
 
     fun moveDocument(docId: String, folderId: String?) {
         viewModelScope.launch {
-            if (documentVm.document?.id == docId) {
-                documentVm.change { it.copy(folderId = folderId) }
+            val handledOpen = runCatching {
+                var savedOpen = false
+                if (documentVm.document?.id == docId) {
+                    if (documentVm.applyExternalFolderChange(folderId)) savedOpen = true
+                }
+                if (secondaryDocumentVm.document?.id == docId) {
+                    if (secondaryDocumentVm.applyExternalFolderChange(folderId)) savedOpen = true
+                }
+                if (!savedOpen && documentVm.document?.id != docId && secondaryDocumentVm.document?.id != docId) {
+                    store.moveDocument(docId, folderId)
+                } else if (savedOpen) {
+                    store.onChanged()
+                }
             }
-            if (secondaryDocumentVm.document?.id == docId) {
-                secondaryDocumentVm.change { it.copy(folderId = folderId) }
-            }
-            runCatching { store.moveDocument(docId, folderId) }
+            handledOpen
                 .onSuccess {
                     if (folderId != null) expandedFolderIds = expandedFolderIds + folderId
                     showToast("Moved document")
@@ -568,10 +589,10 @@ class DocumentsWorkspaceViewModel(
         viewModelScope.launch {
             if (documentVm.document?.id == docId) {
                 documentVm.leave()
-                store.scope.async { }.await()
+                store.flushPendingSaves()
             } else if (secondaryDocumentVm.document?.id == docId) {
                 secondaryDocumentVm.leave()
-                store.scope.async { }.await()
+                store.flushPendingSaves()
             }
             runCatching { store.duplicateDocument(docId) }
                 .onSuccess { copy ->
@@ -708,8 +729,22 @@ class DocumentsWorkspaceViewModel(
 
     fun deleteFolder(folder: DocumentFolder) {
         viewModelScope.launch {
-            val replacementParent = runCatching { folderStore.deleteFolder(folder.id) }.getOrNull()
+            val replacementParent = runCatching { folderStore.deleteFolder(folder.id) }
+                .getOrElse {
+                    showToast("Could not delete folder")
+                    return@launch
+                }
+            var updatedOpen = false
+            runCatching {
+                if (documentVm.applyExternalFolderChange(replacementParent, expectedOldFolderId = folder.id)) {
+                    updatedOpen = true
+                }
+                if (secondaryDocumentVm.applyExternalFolderChange(replacementParent, expectedOldFolderId = folder.id)) {
+                    updatedOpen = true
+                }
+            }
             store.reparentDocumentsFromFolder(folder.id, replacementParent)
+            if (updatedOpen) store.onChanged()
             expandedFolderIds = expandedFolderIds - folder.id
             showToast("Deleted folder \"${folder.name}\"")
         }
@@ -720,7 +755,14 @@ class DocumentsWorkspaceViewModel(
             val titleToId = store.summaries.value
                 .filterNot { it.deleted }
                 .associate { it.title.trim().lowercase() to it.id }
-            val imported = container.documentMarkdownImporter.importFromUri(uri, targetFolderId, titleToId)
+            val imported = container.documentMarkdownImporter.importFromUri(
+                uri = uri,
+                folderId = targetFolderId,
+                titleToDocId = titleToId,
+                attachmentExists = { name ->
+                    runCatching { store.attachment(name).let { it.isFile && it.length() > 0L } }.getOrDefault(false)
+                }
+            )
             if (imported == null) {
                 showToast("Could not import Markdown file")
                 return@launch
@@ -847,11 +889,14 @@ class DocumentsWorkspaceViewModel(
     suspend fun loadDocumentForExport(docId: String): TextDocument? =
         documentVm.document?.takeIf { it.id == docId }
             ?: secondaryDocumentVm.document?.takeIf { it.id == docId }
-            ?: runCatching { store.scope.async { store.load(docId) }.await() }.getOrNull()
+            ?: runCatching {
+                store.flushPendingSaves()
+                store.load(docId)
+            }.getOrNull()
 
     override fun onCleared() {
-        documentVm.leave()
-        secondaryDocumentVm.leave()
+        vmSlotA.dispose()
+        vmSlotB.dispose()
         if (editorGateHeld) {
             editorGateHeld = false
             container.driveSyncManager.requestSyncAfterEditorExit()

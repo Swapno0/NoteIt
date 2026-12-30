@@ -33,6 +33,8 @@ import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.VerticalSplit
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -99,9 +101,16 @@ private data class ColumnFormatCommand(
     val seq: Int = 0
 )
 
+private val PairStringSaver = listSaver<Pair<String, String>?, String>(
+    save = { pair -> if (pair == null) emptyList() else listOf(pair.first, pair.second) },
+    restore = { list -> if (list.size == 2) list[0] to list[1] else null }
+)
+
 private fun spansVisualTransformation(
     spans: List<InlineSpan>,
-    fontFamily: FontFamily
+    fontFamily: FontFamily,
+    linkColor: Color,
+    codeBg: Color
 ): VisualTransformation = VisualTransformation { original ->
     if (spans.isEmpty()) return@VisualTransformation TransformedText(original, OffsetMapping.Identity)
     val len = original.text.length
@@ -111,16 +120,23 @@ private fun spansVisualTransformation(
             val s = span.start.coerceIn(0, len)
             val e = span.end.coerceIn(s, len)
             if (s < e) {
+                val isWikilink = !span.linkedDocId.isNullOrBlank()
+                val hasLink = !span.linkUrl.isNullOrBlank() || isWikilink
                 val decors = buildList {
-                    if (span.underline || !span.linkUrl.isNullOrBlank()) add(TextDecoration.Underline)
+                    if (span.underline || hasLink) add(TextDecoration.Underline)
                     if (span.strikethrough) add(TextDecoration.LineThrough)
                 }
+                val fg = span.color?.let { documentColors[it] } ?: if (hasLink) linkColor else Color.Unspecified
+                val bg = span.highlight?.let { documentColors[it]?.copy(alpha = 0.34f) }
+                    ?: if (span.code) codeBg.copy(alpha = 0.75f)
+                    else if (isWikilink) linkColor.copy(alpha = 0.12f)
+                    else Color.Unspecified
                 addStyle(
                     SpanStyle(
                         fontWeight = if (span.bold) FontWeight.Bold else null,
                         fontStyle = if (span.italic) FontStyle.Italic else null,
-                        color = span.color?.let { documentColors[it] } ?: Color.Unspecified,
-                        background = span.highlight?.let { documentColors[it]?.copy(alpha = 0.34f) } ?: Color.Unspecified,
+                        color = fg,
+                        background = bg,
                         textDecoration = if (decors.isEmpty()) null else TextDecoration.combine(decors),
                         fontFamily = if (span.code) FontFamily.Monospace else fontFamily,
                         fontSynthesis = FontSynthesis.All
@@ -171,39 +187,39 @@ fun DocumentEditorBody(
     val saveError by vm.store.error.collectAsState()
     val doc = vm.document
 
-    var imageTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var audioRecordTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var audioImportTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var pdfTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var imageTarget by rememberSaveable(stateSaver = PairStringSaver) { mutableStateOf(null) }
+    var audioRecordTarget by rememberSaveable(stateSaver = PairStringSaver) { mutableStateOf(null) }
+    var audioImportTarget by rememberSaveable(stateSaver = PairStringSaver) { mutableStateOf(null) }
+    var pdfTarget by rememberSaveable(stateSaver = PairStringSaver) { mutableStateOf(null) }
 
-    var activeColumnKey by remember { mutableStateOf<String?>(null) }
-    var activeRunSelection by remember { mutableStateOf<RunSelectionState?>(null) }
-    var activeColumnSelection by remember { mutableStateOf(TextRange.Zero) }
-    var activeColumnStyle by remember { mutableStateOf(InlineStyle()) }
-    var slashState by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var activeColumnKey by remember(doc?.id) { mutableStateOf<String?>(null) }
+    var activeRunSelection by remember(doc?.id) { mutableStateOf<RunSelectionState?>(null) }
+    var activeColumnSelection by remember(doc?.id) { mutableStateOf(TextRange.Zero) }
+    var activeColumnStyle by remember(doc?.id) { mutableStateOf(InlineStyle()) }
+    var slashState by remember(doc?.id) { mutableStateOf<Pair<String, String>?>(null) }
     var wikilinkTriggerState by remember(doc?.id) { mutableStateOf<Pair<String, WikilinkTrigger>?>(null) }
     var wikilinkInsertReq by remember(doc?.id) { mutableStateOf(WikilinkInsertRequest("", 0, 0, "", "", seq = 0)) }
     var pendingDeleteBlock by remember(doc?.id) { mutableStateOf<TextBlock?>(null) }
 
-    var runFormatReq by remember { mutableStateOf(ContinuousFormatRequest("", RunFormatOp.BOLD, seq = 0)) }
-    var colFormatReq by remember { mutableStateOf(ColumnFormatCommand("", RunFormatOp.BOLD, seq = 0)) }
-    var colorSelectionSnapshot by remember { mutableStateOf<Triple<Boolean, String, IntRange>?>(null) }
-    var highlightSelectionSnapshot by remember { mutableStateOf<Triple<Boolean, String, IntRange>?>(null) }
-    var linkDialogSnapshot by remember { mutableStateOf<Triple<String, IntRange, String>?>(null) }
-    var showLinkDialog by remember { mutableStateOf(false) }
+    var runFormatReq by remember(doc?.id) { mutableStateOf(ContinuousFormatRequest("", RunFormatOp.BOLD, seq = 0)) }
+    var colFormatReq by remember(doc?.id) { mutableStateOf(ColumnFormatCommand("", RunFormatOp.BOLD, seq = 0)) }
+    var colorSelectionSnapshot by remember(doc?.id) { mutableStateOf<Triple<Boolean, String, IntRange>?>(null) }
+    var highlightSelectionSnapshot by remember(doc?.id) { mutableStateOf<Triple<Boolean, String, IntRange>?>(null) }
+    var linkDialogSnapshot by remember(doc?.id) { mutableStateOf<Triple<String, IntRange, String>?>(null) }
+    var showLinkDialog by remember(doc?.id) { mutableStateOf(false) }
 
     var propertiesExpanded by remember(doc?.id) { mutableStateOf(doc?.properties?.isNotEmpty() == true) }
-    var openPdfReader by remember { mutableStateOf<Pair<File, String>?>(null) }
+    var openPdfReader by remember(doc?.id) { mutableStateOf<Pair<File, String>?>(null) }
 
     var findQuery by remember(doc?.id) { mutableStateOf("") }
     var replaceText by remember(doc?.id) { mutableStateOf("") }
     var findMatchIndex by remember(doc?.id, findQuery) { mutableIntStateOf(0) }
 
-    var scrollRequest by remember { mutableIntStateOf(0) }
-    var focusRequestBlockId by remember { mutableStateOf<String?>(null) }
-    var palette by remember { mutableStateOf<String?>(null) }
-    var addMenu by remember { mutableStateOf(false) }
-    var showHelp by remember { mutableStateOf(false) }
+    var scrollRequest by remember(doc?.id) { mutableIntStateOf(0) }
+    var focusRequestBlockId by remember(doc?.id) { mutableStateOf<String?>(null) }
+    var palette by remember(doc?.id) { mutableStateOf<String?>(null) }
+    var addMenu by remember(doc?.id) { mutableStateOf(false) }
+    var showHelp by remember(doc?.id) { mutableStateOf(false) }
 
     LaunchedEffect(paletteRequest) {
         if (paletteRequest != null) {
@@ -232,8 +248,15 @@ fun DocumentEditorBody(
             focusRequestBlockId = target
         }
     }
-    LaunchedEffect(jumpToHeadingBlockId) {
+    LaunchedEffect(jumpToHeadingBlockId, isReaderMode) {
+        if (isReaderMode) return@LaunchedEffect
         val target = jumpToHeadingBlockId ?: return@LaunchedEffect
+        if (doc != null) {
+            val expanded = DocumentFindReplace.expandAncestorsForBlock(doc.blocks, target)
+            if (expanded !== doc.blocks) {
+                vm.change { it.copy(blocks = expanded) }
+            }
+        }
         vm.focusId = target
         focusRequestBlockId = target
         onJumpToHeadingHandled()
@@ -361,7 +384,17 @@ fun DocumentEditorBody(
     val safeMatchIndex = if (findMatches.isEmpty()) 0 else findMatchIndex.coerceIn(0, findMatches.lastIndex)
     val activeFindMatch = findMatches.getOrNull(safeMatchIndex)
 
-    val wordStats = remember(doc) { doc?.let { DocumentStats.compute(it) } }
+    var wordStats by remember(doc?.id) { mutableStateOf<DocumentWordStats?>(null) }
+    LaunchedEffect(doc) {
+        val current = doc ?: run {
+            wordStats = null
+            return@LaunchedEffect
+        }
+        if (wordStats != null) kotlinx.coroutines.delay(300)
+        wordStats = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            DocumentStats.compute(current)
+        }
+    }
     val pageBackground = if (doc == null || doc.background == "default") docTheme.editorCanvas
     else blockBackgroundTint(doc.background)
 
@@ -417,7 +450,12 @@ fun DocumentEditorBody(
                 },
                 onReplaceOne = {
                     val m = activeFindMatch ?: return@DocumentFindReplaceBar
-                    vm.replaceBlocks(DocumentFindReplace.replaceOne(doc.blocks, m, replaceText))
+                    val updated = DocumentFindReplace.replaceOne(doc.blocks, m, replaceText)
+                    vm.replaceBlocks(updated)
+                    val nextMatches = DocumentFindReplace.findMatches(updated, findQuery)
+                    val inserted = DocumentFindReplace.countMatches(replaceText, findQuery)
+                    findMatchIndex = if (nextMatches.isEmpty()) 0 else (safeMatchIndex + inserted) % nextMatches.size
+                    scrollRequest++
                 },
                 onReplaceAll = {
                     val (updated, _) = DocumentFindReplace.replaceAll(doc.blocks, findQuery, replaceText)
@@ -443,6 +481,8 @@ fun DocumentEditorBody(
                 outgoingLinks = outgoingLinks,
                 onOpenLinkedDoc = onOpenLinkedDoc,
                 onOpenLinkedDocInSplit = onOpenLinkedDocInSplit,
+                jumpToHeadingBlockId = jumpToHeadingBlockId,
+                onJumpToHeadingHandled = onJumpToHeadingHandled,
                 modifier = Modifier.weight(1f).fillMaxWidth()
             )
         } else key(doc.id) {
@@ -454,8 +494,15 @@ fun DocumentEditorBody(
             }
 
             LaunchedEffect(list.firstVisibleItemIndex) { vm.scrollIndex = list.firstVisibleItemIndex }
-            LaunchedEffect(scrollRequest, activeFindMatch) {
+            LaunchedEffect(scrollRequest, activeFindMatch, visible) {
                 val targetBlockId = activeFindMatch?.blockId ?: return@LaunchedEffect
+                if (visible.none { it.id == targetBlockId }) {
+                    val expanded = DocumentFindReplace.expandAncestorsForBlock(doc.blocks, targetBlockId)
+                    if (expanded !== doc.blocks) {
+                        vm.change { it.copy(blocks = expanded) }
+                    }
+                    return@LaunchedEffect
+                }
                 val segIdx = segments.indexOfFirst { seg ->
                     when (seg) {
                         is EditorSegment.TextRun -> seg.blocks.any { it.id == targetBlockId }
@@ -463,7 +510,8 @@ fun DocumentEditorBody(
                     }
                 }
                 if (segIdx >= 0) {
-                    val itemIdx = segIdx + 1 // +1 for title header
+                    val headerCount = 1 + if (doc.properties.isNotEmpty() || propertiesExpanded) 1 else 0
+                    val itemIdx = segIdx + headerCount
                     if (list.layoutInfo.visibleItemsInfo.none { it.index == itemIdx }) {
                         list.animateScrollToItem(itemIdx)
                     }
@@ -725,7 +773,6 @@ fun DocumentEditorBody(
                                                     model = ImageRequest.Builder(LocalContext.current)
                                                         .data(vm.store.attachment(block.attachment))
                                                         .size(960, 720)
-                                                        .memoryCachePolicy(CachePolicy.DISABLED)
                                                         .bitmapConfig(Bitmap.Config.RGB_565)
                                                         .build(),
                                                     contentDescription = block.text.ifBlank { "Note image" },
@@ -1429,6 +1476,8 @@ fun DocumentEditorBody(
                                                 "highlight" -> {
                                                     if (hlSnap != null) {
                                                         dispatchFormat(RunFormatOp.HIGHLIGHT, name, hlSnap.third, hlSnap.second, forceColumn = hlSnap.first)
+                                                    } else {
+                                                        dispatchFormat(RunFormatOp.HIGHLIGHT, name)
                                                     }
                                                 }
                                                 "text" -> {
@@ -1504,7 +1553,7 @@ fun DocumentEditorBody(
                 TextButton(onClick = {
                     pendingDeleteBlock = null
                     activeColumnKey = null
-                    if (activeRunSelection?.focusedBlockId != target.id) {
+                    if (activeRunSelection?.let { it.focusedBlockId == target.id || target.id in it.selectedBlockIds } == true) {
                         activeRunSelection = null
                     }
                     vm.remove(target.id)
@@ -1771,6 +1820,7 @@ private fun ColumnsBlockRow(
     var liveWeights by remember(block.id, block.columnWeights) {
         mutableStateOf(TextEditing.normalizeColumnWeights(block.columnWeights, count))
     }
+    val latestColumnWeights by rememberUpdatedState(block.columnWeights)
     val density = LocalDensity.current
     val dividerWidth = 14.dp
     Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
@@ -1844,7 +1894,7 @@ private fun ColumnsBlockRow(
                             .pointerInput(block.id, dividerIdx, availableWidthPx) {
                                 detectHorizontalDragGestures(
                                     onDragEnd = { vm.updateColumnWeights(block.id, liveWeights) },
-                                    onDragCancel = { liveWeights = TextEditing.normalizeColumnWeights(block.columnWeights, count) },
+                                    onDragCancel = { liveWeights = TextEditing.normalizeColumnWeights(latestColumnWeights, count) },
                                     onHorizontalDrag = { change, dragAmount ->
                                         change.consume()
                                         liveWeights = TextEditing.adjustColumnWeights(
@@ -1892,80 +1942,108 @@ private fun ColumnCellField(
     var pinned by remember(cellKey) { mutableStateOf(false) }
     var lastCursor by remember(cellKey) { mutableIntStateOf(-1) }
     var focused by remember { mutableStateOf(false) }
-    val visual = remember(spans, docTheme.editorFontFamily) {
-        spansVisualTransformation(spans, docTheme.editorFontFamily)
+    val visual = remember(spans, docTheme.editorFontFamily, docTheme.linkColor, docTheme.elevatedSurface) {
+        spansVisualTransformation(spans, docTheme.editorFontFamily, docTheme.linkColor, docTheme.elevatedSurface)
     }
-    LaunchedEffect(text) {
+    LaunchedEffect(text, spans) {
         if (value.text != text) {
-            val sel = TextRange(text.length)
+            val sel = if (focused) {
+                TextRange(
+                    value.selection.start.coerceIn(0, text.length),
+                    value.selection.end.coerceIn(0, text.length)
+                )
+            } else {
+                TextRange(text.length)
+            }
             value = TextFieldValue(text, sel)
             if (!pinned) {
-                localStyle = RichText.typingStyleAtCursor(spans, sel.start)
+                localStyle = if (sel.collapsed) {
+                    RichText.typingStyleAtCursor(spans, sel.start)
+                } else {
+                    RichText.styleForRange(spans, sel.min, sel.max)
+                }
             }
             lastCursor = sel.start
             if (focused) onSelectionAndStyle(sel, localStyle)
+        } else if (!pinned) {
+            localStyle = if (value.selection.collapsed) {
+                RichText.typingStyleAtCursor(spans, value.selection.start)
+            } else {
+                RichText.styleForRange(spans, value.selection.min, value.selection.max)
+            }
+            if (focused) onSelectionAndStyle(value.selection, localStyle)
         }
     }
     fun applyFormat(op: RunFormatOp, arg: String? = null, range: TextRange? = null) {
         val target = range ?: value.selection
+        val min = target.min
+        val max = target.max
         when (op) {
             RunFormatOp.BOLD -> {
                 if (target.collapsed) { localStyle = localStyle.copy(bold = !localStyle.bold); pinned = true }
                 else {
-                    val updated = RichText.toggleBold(spans, target.start, target.end, value.text.length)
+                    val updated = RichText.toggleBold(spans, min, max, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
                     pinned = false
                 }
             }
             RunFormatOp.ITALIC -> {
                 if (target.collapsed) { localStyle = localStyle.copy(italic = !localStyle.italic); pinned = true }
                 else {
-                    val updated = RichText.toggleItalic(spans, target.start, target.end, value.text.length)
+                    val updated = RichText.toggleItalic(spans, min, max, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
                     pinned = false
                 }
             }
             RunFormatOp.UNDERLINE -> {
                 if (target.collapsed) { localStyle = localStyle.copy(underline = !localStyle.underline); pinned = true }
                 else {
-                    val updated = RichText.toggleUnderline(spans, target.start, target.end, value.text.length)
+                    val updated = RichText.toggleUnderline(spans, min, max, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
                     pinned = false
                 }
             }
             RunFormatOp.STRIKETHROUGH -> {
                 if (target.collapsed) { localStyle = localStyle.copy(strikethrough = !localStyle.strikethrough); pinned = true }
                 else {
-                    val updated = RichText.toggleStrikethrough(spans, target.start, target.end, value.text.length)
+                    val updated = RichText.toggleStrikethrough(spans, min, max, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
                     pinned = false
                 }
             }
             RunFormatOp.CODE -> {
                 if (target.collapsed) { localStyle = localStyle.copy(code = !localStyle.code); pinned = true }
                 else {
-                    val updated = RichText.toggleCode(spans, target.start, target.end, value.text.length)
+                    val updated = RichText.toggleCode(spans, min, max, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
                     pinned = false
                 }
             }
             RunFormatOp.COLOR -> {
-                if (!target.collapsed) {
-                    val updated = RichText.applyColor(spans, target.start, target.end, arg, value.text.length)
+                if (target.collapsed) {
+                    localStyle = localStyle.copy(color = arg?.takeIf { it != "default" })
+                    pinned = true
+                } else {
+                    val updated = RichText.applyColor(spans, min, max, arg, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
+                    pinned = false
                 }
             }
             RunFormatOp.HIGHLIGHT -> {
-                if (!target.collapsed) {
-                    val updated = RichText.applyHighlight(spans, target.start, target.end, arg, value.text.length)
+                if (target.collapsed) {
+                    localStyle = localStyle.copy(highlight = arg?.takeIf { it != "default" })
+                    pinned = true
+                } else {
+                    val updated = RichText.applyHighlight(spans, min, max, arg, value.text.length)
                     vm.updateColumnSpans(blockId, columnIndex, updated)
-                    localStyle = RichText.styleForRange(updated, target.start, target.end)
+                    localStyle = RichText.styleForRange(updated, min, max)
+                    pinned = false
                 }
             }
             else -> Unit
@@ -1989,7 +2067,7 @@ private fun ColumnCellField(
                 value = next
                 if (!next.selection.collapsed) {
                     pinned = false
-                    localStyle = RichText.styleForRange(spans, next.selection.start, next.selection.end)
+                    localStyle = RichText.styleForRange(spans, next.selection.min, next.selection.max)
                 } else if (!pinned || (localStyle.isEmpty && lastCursor >= 0 && kotlin.math.abs(next.selection.start - lastCursor) > 1)) {
                     pinned = false
                     localStyle = RichText.typingStyleAtCursor(spans, next.selection.start)
@@ -1997,7 +2075,7 @@ private fun ColumnCellField(
                 lastCursor = next.selection.start
                 onSelectionAndStyle(next.selection, localStyle)
             } else {
-                val updatedSpans = RichText.applyEdit(value.text, spans, next.text, localStyle)
+                val updatedSpans = RichText.applyEdit(value.text, spans, next.text, localStyle, newCursor = next.selection.start)
                 value = next
                 lastCursor = next.selection.start
                 vm.updateColumnRichText(blockId, columnIndex, next.text, updatedSpans)
@@ -2015,7 +2093,7 @@ private fun ColumnCellField(
                         localStyle = if (value.selection.collapsed) {
                             RichText.typingStyleAtCursor(spans, value.selection.start)
                         } else {
-                            RichText.styleForRange(spans, value.selection.start, value.selection.end)
+                            RichText.styleForRange(spans, value.selection.min, value.selection.max)
                         }
                     }
                     lastCursor = value.selection.start

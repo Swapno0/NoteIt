@@ -1,7 +1,9 @@
 package com.noteit.app.pdf
 
 import android.content.Context
+import android.graphics.pdf.PdfRenderer
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import androidx.room.withTransaction
 import com.noteit.app.data.local.NoteItDatabase
@@ -24,25 +26,65 @@ class PdfImportManager(
     private val pdfPageCache: PdfPageCache,
     private val prefsRepo: UserPreferencesRepository
 ) {
+    @Volatile
+    var lastErrorMessage: String? = null
+        private set
+
+    private fun copyUriToFileAtomically(uri: Uri, destFile: File): Boolean {
+        val parent = destFile.parentFile?.apply { mkdirs() } ?: return false
+        val tempFile = File(parent, "${destFile.name}.${UUID.randomUUID()}.tmp")
+        return try {
+            val ok = runCatching {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    tempFile.outputStream().use { output -> input.copyTo(output) }
+                } ?: return@runCatching false
+                true
+            }.getOrDefault(false)
+            if (!ok || !tempFile.exists() || tempFile.length() == 0L) {
+                false
+            } else {
+                if (destFile.exists()) destFile.delete()
+                tempFile.renameTo(destFile)
+            }
+        } finally {
+            if (tempFile.exists()) tempFile.delete()
+        }
+    }
+
+    private fun inspectPdfOrSetError(destFile: File): Pair<Int, List<Pair<Float, Float>>>? {
+        try {
+            ParcelFileDescriptor.open(destFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                PdfRenderer(pfd).use { /* check openability / encryption */ }
+            }
+        } catch (_: SecurityException) {
+            lastErrorMessage = "This PDF is password-protected and cannot be imported"
+            return null
+        } catch (_: Throwable) {
+            lastErrorMessage = "Could not read PDF file"
+            return null
+        }
+        val info = pdfPageCache.getPdfInfo(destFile)
+        if (info == null || info.first <= 0) {
+            lastErrorMessage = "Could not read PDF file"
+            return null
+        }
+        return info
+    }
+
     suspend fun importPdf(uri: Uri, folderId: String?): NotebookEntity? = withContext(Dispatchers.IO) {
+        lastErrorMessage = null
         val notebookId = UUID.randomUUID().toString()
         val pdfFileName = "$notebookId.pdf"
         val destFile = File(repository.pdfDir, pdfFileName)
 
-        val copied = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: return@runCatching false
-            true
-        }.getOrDefault(false)
-
-        if (!copied || !destFile.exists() || destFile.length() == 0L) {
+        if (!copyUriToFileAtomically(uri, destFile)) {
             destFile.delete()
+            lastErrorMessage = "Could not copy PDF file"
             return@withContext null
         }
 
-        val info = pdfPageCache.getPdfInfo(destFile)
-        if (info == null || info.first <= 0) {
+        val info = inspectPdfOrSetError(destFile)
+        if (info == null) {
             destFile.delete()
             return@withContext null
         }
@@ -106,23 +148,18 @@ class PdfImportManager(
         uri: Uri,
         afterIndex: Int
     ): List<PageEntity> = withContext(Dispatchers.IO) {
+        lastErrorMessage = null
         val pdfFileName = "${notebookId}_pdf_${UUID.randomUUID()}.pdf"
         val destFile = File(repository.pdfDir, pdfFileName)
 
-        val copied = runCatching {
-            context.contentResolver.openInputStream(uri)?.use { input ->
-                destFile.outputStream().use { output -> input.copyTo(output) }
-            } ?: return@runCatching false
-            true
-        }.getOrDefault(false)
-
-        if (!copied || !destFile.exists() || destFile.length() == 0L) {
+        if (!copyUriToFileAtomically(uri, destFile)) {
             destFile.delete()
+            lastErrorMessage = "Could not copy PDF file"
             return@withContext emptyList()
         }
 
-        val info = pdfPageCache.getPdfInfo(destFile)
-        if (info == null || info.first <= 0) {
+        val info = inspectPdfOrSetError(destFile)
+        if (info == null) {
             destFile.delete()
             return@withContext emptyList()
         }
@@ -161,6 +198,7 @@ class PdfImportManager(
             destFile.delete()
             return@withContext emptyList()
         }
+        repository.notifyChanged()
         insertedPages
     }
 

@@ -309,6 +309,11 @@ fun LibraryScreen(
                     if (!isWideScreen) scope.launch { drawerState.close() }
                     onOpenDocuments()
                 },
+                onNewDatabase = {
+                    newDatabaseFolderId = null
+                    showNewDatabaseDialog = true
+                    if (!isWideScreen) scope.launch { drawerState.close() }
+                },
                 state = state,
                 activeDestination = activeDestination,
                 hidden = sidebar.hidden,

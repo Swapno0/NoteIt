@@ -91,10 +91,10 @@ class DocumentMarkdownExporter(private val context: Context) {
                             lines.add("$key: []")
                         } else {
                             lines.add("$key:")
-                            values.forEach { lines.add("  - $it") }
+                            values.forEach { lines.add("  - ${escapeYamlScalar(it)}") }
                         }
                     } else {
-                        lines.add("$key: ${prop.value.trim()}")
+                        lines.add("$key: ${escapeYamlScalar(prop.value.trim())}")
                     }
                 }
                 lines.add("---")
@@ -169,9 +169,11 @@ class DocumentMarkdownExporter(private val context: Context) {
                         lines.add("")
                     }
                     TextBlockKind.CODE -> {
-                        lines.add("```${block.language.trim()}")
+                        val longestRun = Regex("`+").findAll(block.text).maxOfOrNull { it.value.length } ?: 0
+                        val fence = "`".repeat(maxOf(3, longestRun + 1))
+                        lines.add("$fence${block.language.trim()}")
                         lines.add(block.text)
-                        lines.add("```")
+                        lines.add(fence)
                         lines.add("")
                     }
                     TextBlockKind.TABLE -> Unit
@@ -231,6 +233,26 @@ class DocumentMarkdownExporter(private val context: Context) {
                 }
             }
             return lines.joinToString("\n").trimEnd() + "\n"
+        }
+
+        private fun escapeYamlScalar(value: String): String {
+            if (value.isEmpty()) return ""
+            val needsQuote = value.contains(": ") ||
+                value.contains(" #") ||
+                value.contains('\n') ||
+                value.contains('\r') ||
+                value.first().isWhitespace() ||
+                value.last().isWhitespace() ||
+                value.startsWith("- ") ||
+                value.first() in charArrayOf('[', '{', '"', '\'', '*', '&', '!', '>', '|', '%', '@', '`')
+            if (!needsQuote) return value
+            val escaped = value
+                .replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r\n", "\\n")
+                .replace("\n", "\\n")
+                .replace("\r", "\\n")
+            return "\"$escaped\""
         }
 
         private fun renderRichText(text: String, spans: List<InlineSpan>): String {

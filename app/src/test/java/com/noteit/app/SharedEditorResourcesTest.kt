@@ -165,4 +165,52 @@ class SharedEditorResourcesTest {
         shared.removePage(p)
         assertFalse(shared.isSupersededStamp(p, oldRef))
     }
+
+    @Test
+    fun outOfOrderMarkSavedDoesNotOverwriteNewerSavedRevision() {
+        val shared = newShared()
+        val nb = "nb-1"
+        val p = "page-ooo"
+        val oneStroke = strokeContent("s1")
+        val twoStrokes = twoStrokeContent()
+
+        val rev1 = shared.putLiveEdit(nb, p, oneStroke, "pane-1", previousContentJson = "")
+        val rev2 = shared.putLiveEdit(nb, p, twoStrokes, "pane-1", previousContentJson = "")
+
+        shared.markSaved(p, "@file:p_v2.nbin.gz?v=2", twoStrokes, rev2, fingerprint = "fp-2")
+        assertFalse(shared.isDirty(p))
+        assertEquals(twoStrokes, shared.getCached(p))
+        assertEquals("fp-2", shared.lastSavedFingerprint(p))
+
+        // Older rev1 completes late — must be ignored completely.
+        shared.markSaved(p, "@file:p_v1.nbin.gz?v=1", oneStroke, rev1, fingerprint = "fp-1")
+        assertEquals(twoStrokes, shared.getCached(p))
+        assertEquals("fp-2", shared.lastSavedFingerprint(p))
+    }
+
+    @Test
+    fun putExternalContentTracksRevisionAndProtectsDirtyEntriesDuringEviction() {
+        val evicted = mutableListOf<String>()
+        val shared = SharedEditorResources(
+            maxContentBytes = 1024,
+            onEvictDirtyPage = { _, pageId, _ -> evicted.add(pageId) }
+        )
+        val nb = "nb-1"
+        val dirtyPage = "page-dirty"
+        val rev1 = shared.putExternalContent(nb, dirtyPage, strokeContent("s1"), "pane-1")
+        assertTrue(shared.isDirty(dirtyPage))
+
+        // Inserting another heavy page must NOT evict the dirty page.
+        shared.putClean("page-clean-1", "@file:c1.nbin.gz", twoStrokeContent())
+        shared.putClean("page-clean-2", "@file:c2.nbin.gz", twoStrokeContent())
+        assertTrue(evicted.isEmpty())
+        assertTrue(shared.isDirty(dirtyPage))
+
+        // A concurrent newer edit must survive rev1 finishing.
+        val rev2 = shared.putLiveEdit(nb, dirtyPage, twoStrokeContent(), "pane-1")
+        shared.markSaved(dirtyPage, "@file:d1.nbin.gz", strokeContent("s1"), rev1, fingerprint = "fp-1")
+        assertTrue(shared.isDirty(dirtyPage))
+        shared.markSaved(dirtyPage, "@file:d2.nbin.gz", twoStrokeContent(), rev2, fingerprint = "fp-2")
+        assertFalse(shared.isDirty(dirtyPage))
+    }
 }

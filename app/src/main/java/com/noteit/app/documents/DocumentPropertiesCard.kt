@@ -163,7 +163,7 @@ private fun PropertyRow(
     }
 
     LaunchedEffect(property.key) {
-        if (!keyFocused || property.key != lastCommittedKey) {
+        if (!keyFocused) {
             if (property.key != keyField.text) {
                 keyField = TextFieldValue(property.key, selection = androidx.compose.ui.text.TextRange(property.key.length))
             }
@@ -172,7 +172,7 @@ private fun PropertyRow(
     }
 
     LaunchedEffect(property.value) {
-        if (!valueFocused || property.value != lastCommittedValue) {
+        if (!valueFocused) {
             if (property.value != valueField.text) {
                 valueField = TextFieldValue(property.value, selection = androidx.compose.ui.text.TextRange(property.value.length))
             }

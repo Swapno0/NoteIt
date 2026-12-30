@@ -43,7 +43,9 @@ data class DeviceCalendarEvent(
     val endEpochDay: Long,
     val startTimeMinutes: Int?,
     val endTimeMinutes: Int?,
-    val isAllDay: Boolean
+    val isAllDay: Boolean,
+    val isRecurring: Boolean = false,
+    val instanceBeginMillis: Long = 0L
 )
 
 /**
@@ -136,7 +138,9 @@ class DeviceCalendarRepository(private val context: Context) {
             CalendarContract.Instances.DISPLAY_COLOR,
             CalendarContract.Instances.BEGIN,
             CalendarContract.Instances.END,
-            CalendarContract.Instances.ALL_DAY
+            CalendarContract.Instances.ALL_DAY,
+            CalendarContract.Instances.RRULE,
+            CalendarContract.Instances.RDATE
         )
 
         val selection = if (includedCalendarIds != null) {
@@ -165,6 +169,7 @@ class DeviceCalendarRepository(private val context: Context) {
                     val begin = cursor.getLong(7)
                     val end = cursor.getLong(8)
                     val isAllDay = cursor.getInt(9) == 1
+                    val isRecurring = !cursor.getString(10).isNullOrBlank() || !cursor.getString(11).isNullOrBlank()
 
                     val cal = calendarsById[calendarId]
                     val colorHex = if (colorInt != 0) {
@@ -187,9 +192,18 @@ class DeviceCalendarRepository(private val context: Context) {
                         val startDt = Instant.ofEpochMilli(begin).atZone(zone)
                         val endDt = Instant.ofEpochMilli(maxOf(end, begin)).atZone(zone)
                         startDay = startDt.toLocalDate().toEpochDay()
-                        endDay = endDt.toLocalDate().toEpochDay().coerceAtLeast(startDay)
-                        startMin = startDt.hour * 60 + startDt.minute
-                        endMin = endDt.hour * 60 + endDt.minute
+                        val endsAtMidnight = end > begin &&
+                            endDt.hour == 0 && endDt.minute == 0 && endDt.second == 0 && endDt.nano == 0 &&
+                            endDt.toLocalDate().toEpochDay() > startDay
+                        if (endsAtMidnight) {
+                            endDay = endDt.toLocalDate().minusDays(1).toEpochDay().coerceAtLeast(startDay)
+                            startMin = startDt.hour * 60 + startDt.minute
+                            endMin = 1439
+                        } else {
+                            endDay = endDt.toLocalDate().toEpochDay().coerceAtLeast(startDay)
+                            startMin = startDt.hour * 60 + startDt.minute
+                            endMin = endDt.hour * 60 + endDt.minute
+                        }
                     }
 
                     if (startDay > endEpochDay || endDay < startEpochDay) continue
@@ -208,7 +222,9 @@ class DeviceCalendarRepository(private val context: Context) {
                             endEpochDay = endDay,
                             startTimeMinutes = startMin,
                             endTimeMinutes = endMin,
-                            isAllDay = isAllDay
+                            isAllDay = isAllDay,
+                            isRecurring = isRecurring,
+                            instanceBeginMillis = begin
                         )
                     )
                 }
@@ -257,7 +273,7 @@ class DeviceCalendarRepository(private val context: Context) {
             durationIso = "PT${mins}M"
         }
 
-        val rrule = buildGoogleRrule(recurrenceRule, startEpochDay)
+        val rrule = buildGoogleRrule(recurrenceRule, startEpochDay, isAllDay = isAllDay)
 
         val values = ContentValues().apply {
             put(CalendarContract.Events.CALENDAR_ID, calendarId)
@@ -280,18 +296,21 @@ class DeviceCalendarRepository(private val context: Context) {
         }.getOrNull()
     }
 
-    private fun buildGoogleRrule(rule: RecurrenceRule, startEpochDay: Long): String? {
-        val untilSuffix = RecurrenceSpec.defaultUntilEpochDay(rule, startEpochDay)?.let { untilDay ->
-            val formatted = LocalDate.ofEpochDay(untilDay).format(DateTimeFormatter.BASIC_ISO_DATE)
-            ";UNTIL=${formatted}T235959Z"
-        }.orEmpty()
-        return when (rule) {
-            RecurrenceRule.NONE -> null
-            RecurrenceRule.DAILY -> "FREQ=DAILY$untilSuffix"
-            RecurrenceRule.WEEKDAYS -> "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR"
-            RecurrenceRule.WEEKLY -> "FREQ=WEEKLY$untilSuffix"
-            RecurrenceRule.MONTHLY -> "FREQ=MONTHLY"
-        }
+    suspend fun deleteSingleOccurrence(
+        eventId: Long,
+        originalInstanceTimeMillis: Long,
+        isAllDay: Boolean
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!hasWritePermission()) return@withContext false
+        runCatching {
+            val exceptionUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_EXCEPTION_URI, eventId)
+            val values = ContentValues().apply {
+                put(CalendarContract.Events.ORIGINAL_INSTANCE_TIME, originalInstanceTimeMillis)
+                put(CalendarContract.Events.ORIGINAL_ALL_DAY, if (isAllDay) 1 else 0)
+                put(CalendarContract.Events.STATUS, CalendarContract.Events.STATUS_CANCELED)
+            }
+            context.contentResolver.insert(exceptionUri, values) != null
+        }.getOrDefault(false)
     }
 
     suspend fun deleteEvent(eventId: Long): Boolean = withContext(Dispatchers.IO) {
@@ -300,5 +319,36 @@ class DeviceCalendarRepository(private val context: Context) {
             val uri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, eventId)
             context.contentResolver.delete(uri, null, null) > 0
         }.getOrDefault(false)
+    }
+
+    companion object {
+        internal fun buildGoogleRrule(
+            rule: RecurrenceRule,
+            startEpochDay: Long,
+            isAllDay: Boolean = false,
+            zone: ZoneId = ZoneId.systemDefault()
+        ): String? {
+            if (rule == RecurrenceRule.NONE) return null
+            val untilSuffix = RecurrenceSpec.defaultUntilEpochDay(rule, startEpochDay)?.let { untilDay ->
+                if (isAllDay) {
+                    val formatted = LocalDate.ofEpochDay(untilDay).format(DateTimeFormatter.BASIC_ISO_DATE)
+                    ";UNTIL=$formatted"
+                } else {
+                    val utcEnd = LocalDate.ofEpochDay(untilDay)
+                        .atTime(23, 59, 59)
+                        .atZone(zone)
+                        .withZoneSameInstant(ZoneOffset.UTC)
+                    val formatted = utcEnd.format(DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss'Z'"))
+                    ";UNTIL=$formatted"
+                }
+            }.orEmpty()
+            return when (rule) {
+                RecurrenceRule.NONE -> null
+                RecurrenceRule.DAILY -> "FREQ=DAILY$untilSuffix"
+                RecurrenceRule.WEEKDAYS -> "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR$untilSuffix"
+                RecurrenceRule.WEEKLY -> "FREQ=WEEKLY$untilSuffix"
+                RecurrenceRule.MONTHLY -> "FREQ=MONTHLY$untilSuffix"
+            }
+        }
     }
 }

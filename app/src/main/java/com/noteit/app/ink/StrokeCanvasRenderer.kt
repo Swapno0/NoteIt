@@ -67,6 +67,8 @@ object StrokeCanvasRenderer {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val imageDecodeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO.limitedParallelism(2))
     private val inFlightImages = ConcurrentHashMap.newKeySet<String>()
+    private val missingImageKeys = ConcurrentHashMap.newKeySet<String>()
+    private val imageKeyByPath = ConcurrentHashMap<String, String>()
     private val imageLoadedListeners = CopyOnWriteArraySet<() -> Unit>()
 
     private var imageCache = createImageCache(DEFAULT_IMAGE_CACHE_KB)
@@ -805,41 +807,72 @@ object StrokeCanvasRenderer {
         if (images.isEmpty()) return
         for (image in images) {
             val file = File(imageDir, image.fileName)
-            if (!file.exists()) continue
-            val key = "${file.absolutePath}:${file.lastModified()}"
-            val cached = imageCache.get(key)
-            if (cached != null && !cached.isRecycled) continue
-            preloadImageAsync(file, key)
+            val path = file.absolutePath
+            if (missingImageKeys.contains(path)) continue
+            val existingKey = imageKeyByPath[path]
+            if (existingKey != null) {
+                val cached = imageCache.get(existingKey)
+                if (cached != null && !cached.isRecycled) continue
+            }
+            preloadImageAsync(file)
         }
     }
 
-    private fun preloadImageAsync(file: File, key: String) {
-        if (!inFlightImages.add(key)) return
+    private fun preloadImageAsync(file: File) {
+        val path = file.absolutePath
+        if (!inFlightImages.add(path)) return
         imageDecodeScope.launch {
             try {
+                if (!file.exists()) {
+                    missingImageKeys.add(path)
+                    return@launch
+                }
+                missingImageKeys.remove(path)
+                val key = "$path:${file.lastModified()}"
+                imageKeyByPath[path] = key
+                val existing = imageCache.get(key)
+                if (existing != null && !existing.isRecycled) {
+                    mainHandler.post { imageLoadedListeners.forEach { it() } }
+                    return@launch
+                }
                 val decoded = decodeSampledBitmap(file) ?: return@launch
                 imageCache.put(key, decoded)
                 mainHandler.post {
                     imageLoadedListeners.forEach { it() }
                 }
             } finally {
-                inFlightImages.remove(key)
+                inFlightImages.remove(path)
             }
+        }
+    }
+
+    fun clearMissingImageCache(fileName: String? = null) {
+        if (fileName == null) {
+            missingImageKeys.clear()
+        } else {
+            missingImageKeys.removeIf { it.endsWith("/$fileName") }
         }
     }
 
     fun drawImage(canvas: Canvas, image: CanvasImage, imageDir: File) {
         val file = File(imageDir, image.fileName)
-        if (!file.exists()) return
-        val key = "${file.absolutePath}:${file.lastModified()}"
+        val path = file.absolutePath
         val isMainThread = Looper.myLooper() == Looper.getMainLooper()
-        val cached = imageCache.get(key)?.takeIf { !it.isRecycled }
+        // Check in-memory cache first on the UI thread to avoid disk file.exists() syscalls in onDraw().
+        val cachedKey = imageKeyByPath[path]
+        val cached = cachedKey?.let { imageCache.get(it)?.takeIf { bmp -> !bmp.isRecycled } }
         val bitmap = if (cached != null) {
             cached
         } else if (!isMainThread) {
             // Keep background PDF export synchronous so exported pages never miss images.
-            decodeSampledBitmap(file)?.also { imageCache.put(key, it) } ?: return
+            if (!file.exists()) return
+            val key = "$path:${file.lastModified()}"
+            imageKeyByPath[path] = key
+            imageCache.get(key)?.takeIf { !it.isRecycled }
+                ?: decodeSampledBitmap(file)?.also { imageCache.put(key, it) }
+                ?: return
         } else {
+            if (missingImageKeys.contains(path)) return
             val dst = imageScratchRect.apply { set(image.x, image.y, image.x + image.width, image.y + image.height) }
             canvas.save()
             if (image.rotationDeg != 0f) {
@@ -847,7 +880,7 @@ object StrokeCanvasRenderer {
             }
             canvas.drawRoundRect(dst, 12f, 12f, imagePlaceholderPaint)
             canvas.restore()
-            preloadImageAsync(file, key)
+            preloadImageAsync(file)
             return
         }
 

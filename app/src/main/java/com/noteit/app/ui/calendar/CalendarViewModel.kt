@@ -124,7 +124,7 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
         notebooks.associate { nb ->
             nb.id to NotebookMeta(nb.id, nb.title, nb.pageCount)
         }
-    }.flowOn(Dispatchers.Default)
+    }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     private val windowFlow = combine(_viewMode, _anchorDate) { mode, anchor ->
         when (mode) {
@@ -596,6 +596,17 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
     fun deleteDeviceCalendarEvent(eventId: Long) {
         viewModelScope.launch {
             deviceCalendarRepo.deleteEvent(eventId)
+            _deviceRefreshTick.value += 1
+        }
+    }
+
+    fun deleteDeviceCalendarOccurrence(event: DeviceCalendarEvent) {
+        viewModelScope.launch {
+            deviceCalendarRepo.deleteSingleOccurrence(
+                eventId = event.eventId,
+                originalInstanceTimeMillis = event.instanceBeginMillis,
+                isAllDay = event.isAllDay
+            )
             _deviceRefreshTick.value += 1
         }
     }

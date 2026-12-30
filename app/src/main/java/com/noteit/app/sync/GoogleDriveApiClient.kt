@@ -1,19 +1,26 @@
 package com.noteit.app.sync
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.io.InputStreamReader
+import java.io.PushbackInputStream
 import java.io.RandomAccessFile
+import java.util.zip.GZIPInputStream
 import java.net.URLEncoder
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
@@ -62,6 +69,8 @@ internal data class ResumableUploadSession(
 
 class DriveApiException(val code: Int, override val message: String) : Exception(message)
 
+class DriveRevisionConflictException(message: String) : IllegalStateException(message)
+
 class GoogleDriveApiClient(
     private val httpClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -87,6 +96,48 @@ class GoogleDriveApiClient(
         const val RESUMABLE_CHUNK_SIZE = 8 * 1024 * 1024 // 8 MiB (multiple of 256 KiB)
         const val SMALL_MULTIPART_UPLOAD_THRESHOLD_BYTES = 2L * 1024L * 1024L
         const val MAX_UPLOAD_SESSION_AGE_MS = 6L * 24L * 60L * 60L * 1000L
+        const val DEFAULT_MAX_DOWNLOAD_BYTES = 32L * 1024L * 1024L
+
+        internal fun isRetryableHttpCode(code: Int): Boolean =
+            code == 429 || code == 500 || code == 502 || code == 503 || code == 504
+
+        internal fun computeRetryDelayMs(
+            attempt: Int,
+            retryAfterHeader: String?,
+            jitterMs: Long = (0L..250L).random()
+        ): Long {
+            val headerSeconds = retryAfterHeader?.trim()?.toLongOrNull()
+            if (headerSeconds != null && headerSeconds >= 0L) {
+                return (headerSeconds * 1000L).coerceAtMost(15_000L)
+            }
+            val base = when (attempt) {
+                0 -> 500L
+                1 -> 1_500L
+                else -> 3_500L
+            }
+            return (base + jitterMs.coerceAtLeast(0L)).coerceAtMost(15_000L)
+        }
+
+        internal fun formatApiError(action: String, code: Int, body: String): String {
+            val extracted = if (body.isNotBlank()) {
+                runCatching {
+                    val root = Json.parseToJsonElement(body).jsonObject
+                    root["error"]?.jsonObject?.get("message")?.jsonPrimitive?.content
+                }.getOrNull()
+            } else null
+            val detail = when {
+                !extracted.isNullOrBlank() -> extracted
+                code == 401 -> "Session expired. Please sign in again."
+                code == 403 -> "Google Drive permission or quota error."
+                code == 404 -> "File not found on Google Drive."
+                code == 412 -> "Drive file changed during sync."
+                code == 429 -> "Too many Drive requests — will retry shortly."
+                code >= 500 -> "Google Drive is temporarily unavailable."
+                else -> "Request failed."
+            }
+            val cleaned = detail.replace(Regex("\\s+"), " ").trim().take(140)
+            return "$action ($code): $cleaned"
+        }
 
         // Parses an HTTP Content-Range header such as "bytes 100-999/1000" or unknown-total range with "*".
         internal fun parseContentRange(header: String?): ContentRangeSpec? {
@@ -138,6 +189,10 @@ class GoogleDriveApiClient(
         }
     }
 
+    fun cancelAllCalls() {
+        httpClient.dispatcher.cancelAll()
+    }
+
     suspend fun findOrCreateRootFolder(token: String, name: String = "NoteIt"): RemoteDriveItem =
         withContext(Dispatchers.IO) {
             val q = "name = '${escapeQuery(name)}' and mimeType = '${DriveSyncPlanner.MIME_FOLDER}' and 'root' in parents and trashed = false"
@@ -166,14 +221,14 @@ class GoogleDriveApiClient(
             )
         )
         val req = Request.Builder()
-            .url("$BASE_URL/files?fields=$FIELDS")
+            .url("$baseUrl/files?fields=$FIELDS")
             .header("Authorization", "Bearer $token")
             .post(json.encodeToString(meta).toRequestBody(jsonMediaType))
             .build()
 
         httpClient.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw DriveApiException(res.code, "Create folder failed (${res.code}): $body")
+            if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Create folder failed", res.code, body))
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
         }
     }
@@ -211,14 +266,14 @@ class GoogleDriveApiClient(
         @Suppress("UNUSED_VARIABLE")
         val ignored = meta
         val req = Request.Builder()
-            .url("$BASE_URL/files/$fileId?${params.joinToString("&")}")
+            .url("$baseUrl/files/$fileId?${params.joinToString("&")}")
             .header("Authorization", "Bearer $token")
             .patch(bodyObj.toRequestBody(jsonMediaType))
             .build()
 
         httpClient.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw DriveApiException(res.code, "Update metadata failed (${res.code}): $body")
+            if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Update metadata failed", res.code, body))
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
         }
     }
@@ -251,7 +306,8 @@ class GoogleDriveApiClient(
         parentId: String?,
         mimeType: String,
         bytes: ByteArray,
-        appProperties: Map<String, String>
+        appProperties: Map<String, String>,
+        expectedRevision: String? = null
     ): RemoteDriveItem = withContext(Dispatchers.IO) {
         val meta = DriveMetadataPayload(
             name = name,
@@ -276,6 +332,24 @@ class GoogleDriveApiClient(
             .url(url)
             .header("Authorization", "Bearer $token")
 
+        if (existingFileId != null && expectedRevision != null) {
+            val checkReq = Request.Builder()
+                .url("$baseUrl/files/$existingFileId?fields=$FIELDS")
+                .header("Authorization", "Bearer $token")
+                .build()
+            httpClient.newCall(checkReq).execute().use { res ->
+                val checkBody = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    throw DriveApiException(res.code, formatApiError("Could not verify remote revision", res.code, checkBody))
+                }
+                val latest = json.decodeFromString<DriveFileDto>(checkBody).toRemoteItem()
+                if (latest.trashed || latest.revision != expectedRevision) {
+                    throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+                }
+                res.header("ETag")?.let { reqBuilder.header("If-Match", it) }
+            }
+        }
+
         val req = if (existingFileId == null) {
             reqBuilder.post(multipartBody).build()
         } else {
@@ -284,7 +358,10 @@ class GoogleDriveApiClient(
 
         httpClient.newCall(req).execute().use { res ->
             val body = res.body?.string().orEmpty()
-            if (!res.isSuccessful) throw DriveApiException(res.code, "Upload failed (${res.code}): $body")
+            if (res.code == 412) {
+                throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+            }
+            if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Upload failed", res.code, body))
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
         }
     }
@@ -388,13 +465,18 @@ class GoogleDriveApiClient(
                                 val body = res.body?.string().orEmpty()
                                 json.decodeFromString<DriveFileDto>(body).toRemoteItem()
                             }
+                            res.code == 401 || res.code == 403 -> {
+                                sessionFile.delete()
+                                val body = res.body?.string().orEmpty()
+                                throw DriveApiException(res.code, formatApiError("Resumable upload status check failed", res.code, body))
+                            }
                             res.code == 404 || res.code == 410 -> {
                                 sessionFile.delete()
                                 null
                             }
                             else -> {
                                 val body = res.body?.string().orEmpty()
-                                throw DriveApiException(res.code, "Resumable upload status check failed (${res.code}): $body")
+                                throw DriveApiException(res.code, formatApiError("Resumable upload status check failed", res.code, body))
                             }
                         }
                     }
@@ -424,18 +506,26 @@ class GoogleDriveApiClient(
                     val request = Request.Builder().url("$baseUrl/files/$existingFileId?fields=$FIELDS")
                         .header("Authorization", "Bearer $token").build()
                     httpClient.newCall(request).execute().use { res ->
-                        if (!res.isSuccessful) throw DriveApiException(res.code, "Could not verify remote revision")
-                        val latest = json.decodeFromString<DriveFileDto>(res.body?.string().orEmpty()).toRemoteItem()
-                        check(!latest.trashed && latest.revision == expectedRevision) { "Drive changed during sync. Retry to merge." }
+                        val checkBody = res.body?.string().orEmpty()
+                        if (!res.isSuccessful) {
+                            throw DriveApiException(res.code, formatApiError("Could not verify remote revision", res.code, checkBody))
+                        }
+                        val latest = json.decodeFromString<DriveFileDto>(checkBody).toRemoteItem()
+                        if (latest.trashed || latest.revision != expectedRevision) {
+                            throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+                        }
                         res.header("ETag")?.let { initReqBuilder.header("If-Match", it) }
                     }
                 }
                 val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
 
                 sessionUri = httpClient.newCall(initReq).execute().use { res ->
+                    if (res.code == 412) {
+                        throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+                    }
                     if (!res.isSuccessful) {
                         val body = res.body?.string().orEmpty()
-                        throw DriveApiException(res.code, "Resumable upload init failed (${res.code}): $body")
+                        throw DriveApiException(res.code, formatApiError("Resumable upload init failed", res.code, body))
                     }
                     res.header("Location")?.takeIf { it.isNotBlank() }
                         ?: throw DriveApiException(res.code, "Resumable upload missing Location header")
@@ -466,7 +556,10 @@ class GoogleDriveApiClient(
                     .build()
                 return@withContext httpClient.newCall(req).execute().use { res ->
                     val body = res.body?.string().orEmpty()
-                    if (!res.isSuccessful) throw DriveApiException(res.code, "Empty resumable upload failed (${res.code}): $body")
+                    if (res.code == 412) {
+                        throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+                    }
+                    if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Empty resumable upload failed", res.code, body))
                     sessionFile?.delete()
                     onProgressBytes?.invoke(0L)
                     json.decodeFromString<DriveFileDto>(body).toRemoteItem()
@@ -516,6 +609,15 @@ class GoogleDriveApiClient(
                                 val body = res.body?.string().orEmpty()
                                 json.decodeFromString<DriveFileDto>(body).toRemoteItem()
                             }
+                            res.code == 412 -> {
+                                sessionFile?.delete()
+                                throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
+                            }
+                            res.code == 401 || res.code == 403 -> {
+                                sessionFile?.delete()
+                                val body = res.body?.string().orEmpty()
+                                throw DriveApiException(res.code, formatApiError("Resumable chunk upload failed", res.code, body))
+                            }
                             res.code == 404 || res.code == 410 -> {
                                 sessionFile?.delete()
                                 if (resumedSession && sessionAttempt == 0) {
@@ -523,12 +625,12 @@ class GoogleDriveApiClient(
                                     null
                                 } else {
                                     val body = res.body?.string().orEmpty()
-                                    throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+                                    throw DriveApiException(res.code, formatApiError("Resumable chunk upload failed", res.code, body))
                                 }
                             }
                             else -> {
                                 val body = res.body?.string().orEmpty()
-                                throw DriveApiException(res.code, "Resumable chunk upload failed (${res.code}): $body")
+                                throw DriveApiException(res.code, formatApiError("Resumable chunk upload failed", res.code, body))
                             }
                         }
                     }
@@ -638,7 +740,10 @@ class GoogleDriveApiClient(
         var succeeded = false
         try {
             val reportStepBytes = 256L * 1024L
-            for (attempt in 0..1) {
+            var restartAttempts = 0
+            var rangeChunks = 0
+            val maxRangeChunks = 10_000
+            while (rangeChunks <= maxRangeChunks) {
                 check(canContinue()) { "Download paused" }
                 val reqBuilder = Request.Builder()
                     .url("$baseUrl/files/$fileId?alt=media")
@@ -649,6 +754,7 @@ class GoogleDriveApiClient(
                 }
 
                 var retryFromScratch = false
+                var fetchNextChunk = false
                 var completedVia416 = false
                 httpClient.newCall(reqBuilder.build()).execute().use { res ->
                     when {
@@ -660,10 +766,11 @@ class GoogleDriveApiClient(
                                 onProgressBytes?.invoke(serverTotal)
                                 succeeded = destFile.exists()
                                 completedVia416 = true
-                            } else if (attempt == 0) {
+                            } else if (restartAttempts == 0) {
                                 tempFile.delete()
                                 metaFile.delete()
                                 resumeOffset = 0L
+                                restartAttempts++
                                 retryFromScratch = true
                             } else {
                                 tempFile.delete()
@@ -678,7 +785,8 @@ class GoogleDriveApiClient(
                                 tempFile.delete()
                                 metaFile.delete()
                                 resumeOffset = 0L
-                                if (attempt == 0) {
+                                if (restartAttempts == 0) {
+                                    restartAttempts++
                                     retryFromScratch = true
                                 } else {
                                     throw DriveApiException(206, "Invalid partial content range")
@@ -713,10 +821,21 @@ class GoogleDriveApiClient(
                                     }
                                 }
                                 val expectedSessionBytes = bodyContentLen ?: (spec.end - spec.start + 1L)
-                                if (sessionBytes != expectedSessionBytes ||
-                                    (spec.totalLength != null && tempFile.length() != spec.totalLength)
-                                ) {
+                                if (sessionBytes != expectedSessionBytes) {
                                     throw IOException("Incomplete download (${tempFile.length()} bytes received)")
+                                }
+                                if (spec.totalLength != null && tempFile.length() < spec.totalLength) {
+                                    if (sessionBytes <= 0L) {
+                                        throw IOException("Stalled partial download")
+                                    }
+                                    rangeChunks++
+                                    if (rangeChunks > maxRangeChunks) {
+                                        throw IOException("Partial download exceeded maximum chunk count")
+                                    }
+                                    resumeOffset = tempFile.length()
+                                    fetchNextChunk = true
+                                } else if (spec.totalLength != null && tempFile.length() != spec.totalLength) {
+                                    throw IOException("Incomplete download (${tempFile.length()}/${spec.totalLength} bytes)")
                                 }
                             }
                         }
@@ -761,7 +880,7 @@ class GoogleDriveApiClient(
                                 tempFile.delete()
                                 metaFile.delete()
                             }
-                            throw DriveApiException(res.code, "Download failed (${res.code})")
+                            throw DriveApiException(res.code, formatApiError("Download failed", res.code, res.body?.string().orEmpty()))
                         }
                     }
                 }
@@ -769,7 +888,7 @@ class GoogleDriveApiClient(
                 if (completedVia416) {
                     return@withContext succeeded
                 }
-                if (retryFromScratch) {
+                if (retryFromScratch || fetchNextChunk) {
                     continue
                 }
 
@@ -778,7 +897,7 @@ class GoogleDriveApiClient(
                 succeeded = destFile.exists()
                 return@withContext succeeded
             }
-            false
+            throw IOException("Partial download exceeded maximum chunk count")
         } finally {
             if (!succeeded) {
                 if (!resume) {
@@ -792,18 +911,189 @@ class GoogleDriveApiClient(
         }
     }
 
-    suspend fun downloadFileBytes(token: String, fileId: String): ByteArray = withContext(Dispatchers.IO) {
+    private suspend fun executeWithRetry(request: Request, maxRetries: Int = 3): okhttp3.Response {
+        var attempt = 0
+        while (true) {
+            val res = httpClient.newCall(request).execute()
+            if (!isRetryableHttpCode(res.code) || attempt >= maxRetries) {
+                return res
+            }
+            val delayMs = computeRetryDelayMs(attempt, res.header("Retry-After"))
+            res.close()
+            attempt++
+            delay(delayMs)
+        }
+    }
+
+    data class AppDataChange(
+        val fileId: String,
+        val removed: Boolean,
+        val file: RemoteDriveItem?
+    )
+
+    data class AppDataChangesPage(
+        val changes: List<AppDataChange>,
+        val newStartPageToken: String?
+    )
+
+    @Serializable
+    private data class StartPageTokenResponse(val startPageToken: String = "")
+
+    @Serializable
+    private data class DriveChangeDto(
+        val fileId: String = "",
+        val removed: Boolean = false,
+        val file: DriveFileDto? = null
+    )
+
+    @Serializable
+    private data class DriveChangesListResponse(
+        val nextPageToken: String? = null,
+        val newStartPageToken: String? = null,
+        val changes: List<DriveChangeDto> = emptyList()
+    )
+
+    suspend fun getAppDataStartPageToken(token: String): String = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("$BASE_URL/files/$fileId?alt=media")
+            .url("$baseUrl/changes/startPageToken?spaces=appDataFolder")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        executeWithRetry(req).use { res ->
+            val body = res.body?.string().orEmpty()
+            if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Start page token failed", res.code, body))
+            json.decodeFromString<StartPageTokenResponse>(body).startPageToken
+        }
+    }
+
+    suspend fun listAppDataChanges(token: String, startPageToken: String): AppDataChangesPage = withContext(Dispatchers.IO) {
+        val changes = mutableListOf<AppDataChange>()
+        var pageToken: String? = startPageToken
+        var newStartToken: String? = null
+        do {
+            val encodedToken = URLEncoder.encode(pageToken, "UTF-8")
+            val url = "$baseUrl/changes?pageToken=$encodedToken&spaces=appDataFolder&includeRemoved=true&pageSize=1000&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file($FIELDS))"
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer $token")
+                .get()
+                .build()
+            executeWithRetry(req).use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Changes query failed", res.code, body))
+                val parsed = json.decodeFromString<DriveChangesListResponse>(body)
+                for (ch in parsed.changes) {
+                    val fileId = ch.fileId.ifBlank { ch.file?.id.orEmpty() }
+                    if (fileId.isNotBlank()) {
+                        changes.add(AppDataChange(fileId = fileId, removed = ch.removed, file = ch.file?.toRemoteItem()))
+                    }
+                }
+                pageToken = parsed.nextPageToken
+                if (!parsed.newStartPageToken.isNullOrBlank()) {
+                    newStartToken = parsed.newStartPageToken
+                }
+            }
+        } while (!pageToken.isNullOrBlank())
+        AppDataChangesPage(changes = changes, newStartPageToken = newStartToken)
+    }
+
+    /**
+     * Streams a Drive payload directly through optional GZIP decompression into a UTF-8 String,
+     * enforcing [maxBytes] on decompressed output without holding multiple full ByteArray copies in RAM.
+     */
+    suspend fun downloadAndDecompressToString(
+        token: String,
+        fileId: String,
+        maxBytes: Long = DEFAULT_MAX_DOWNLOAD_BYTES
+    ): String = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/files/$fileId?alt=media")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        executeWithRetry(req).use { res ->
+            if (!res.isSuccessful) {
+                throw DriveApiException(res.code, formatApiError("Download failed", res.code, res.body?.string().orEmpty()))
+            }
+            val body = res.body ?: return@withContext ""
+            PushbackInputStream(body.byteStream(), 2).use { pbis ->
+                val magic = ByteArray(2)
+                val read = pbis.read(magic)
+                if (read <= 0) return@withContext ""
+                pbis.unread(magic, 0, read)
+                val isGzip = read == 2 && magic[0] == 0x1F.toByte() && magic[1] == 0x8B.toByte()
+                val rawStream = if (isGzip) GZIPInputStream(pbis, 16 * 1024) else pbis
+                rawStream.use { input ->
+                    val bounded = object : java.io.InputStream() {
+                        private var total = 0L
+                        override fun read(): Int {
+                            val b = input.read()
+                            if (b >= 0 && ++total > maxBytes) {
+                                throw IOException("Remote file exceeds safe decompressed limit ($maxBytes bytes)")
+                            }
+                            return b
+                        }
+                        override fun read(b: ByteArray, off: Int, len: Int): Int {
+                            val n = input.read(b, off, len)
+                            if (n > 0) {
+                                total += n
+                                if (total > maxBytes) {
+                                    throw IOException("Remote file exceeds safe decompressed limit ($maxBytes bytes)")
+                                }
+                            }
+                            return n
+                        }
+                    }
+                    InputStreamReader(bounded, Charsets.UTF_8).buffered(16 * 1024).use { reader ->
+                        val sb = StringBuilder()
+                        val buf = CharArray(8192)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            sb.append(buf, 0, n)
+                        }
+                        sb.toString()
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun downloadFileBytes(
+        token: String,
+        fileId: String,
+        maxBytes: Long = DEFAULT_MAX_DOWNLOAD_BYTES
+    ): ByteArray = withContext(Dispatchers.IO) {
+        val req = Request.Builder()
+            .url("$baseUrl/files/$fileId?alt=media")
             .header("Authorization", "Bearer $token")
             .get()
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             if (!res.isSuccessful) {
-                throw DriveApiException(res.code, "Download failed (${res.code})")
+                throw DriveApiException(res.code, formatApiError("Download failed", res.code, res.body?.string().orEmpty()))
             }
-            res.body?.bytes() ?: ByteArray(0)
+            val body = res.body ?: return@withContext ByteArray(0)
+            val contentLen = body.contentLength()
+            if (contentLen > maxBytes) {
+                throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+            }
+            val baos = ByteArrayOutputStream(if (contentLen > 0) contentLen.toInt() else 8192)
+            body.byteStream().use { input ->
+                val buffer = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    total += read
+                    if (total > maxBytes) {
+                        throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                    }
+                    baos.write(buffer, 0, read)
+                }
+            }
+            baos.toByteArray()
         }
     }
 
@@ -812,16 +1102,16 @@ class GoogleDriveApiClient(
         var pageToken: String? = null
         do {
             val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
-            val url = "$BASE_URL/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files($FIELDS)$tokenParam"
+            val url = "$baseUrl/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files($FIELDS)$tokenParam"
             val req = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
                 .get()
                 .build()
 
-            httpClient.newCall(req).execute().use { res ->
+            executeWithRetry(req).use { res ->
                 val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw DriveApiException(res.code, "AppData query failed (${res.code}): $body")
+                if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("AppData query failed", res.code, body))
                 val parsed = json.decodeFromString<DriveFileListResponse>(body)
                 results.addAll(parsed.files.map { it.toRemoteItem() })
                 pageToken = parsed.nextPageToken
@@ -836,7 +1126,8 @@ class GoogleDriveApiClient(
         name: String,
         mimeType: String,
         bytes: ByteArray,
-        appProperties: Map<String, String>
+        appProperties: Map<String, String>,
+        expectedRevision: String? = null
     ): RemoteDriveItem = uploadFileMultipart(
         token = token,
         existingFileId = existingFileId,
@@ -844,18 +1135,19 @@ class GoogleDriveApiClient(
         parentId = if (existingFileId == null) "appDataFolder" else null,
         mimeType = mimeType,
         bytes = bytes,
-        appProperties = appProperties
+        appProperties = appProperties,
+        expectedRevision = expectedRevision
     )
 
     suspend fun deleteFilePermanently(token: String, fileId: String) = withContext(Dispatchers.IO) {
         val req = Request.Builder()
-            .url("$BASE_URL/files/$fileId")
+            .url("$baseUrl/files/$fileId")
             .header("Authorization", "Bearer $token")
             .delete()
             .build()
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             if (!res.isSuccessful && res.code != 404) {
-                throw DriveApiException(res.code, "Delete failed (${res.code})")
+                throw DriveApiException(res.code, formatApiError("Delete failed", res.code, res.body?.string().orEmpty()))
             }
         }
     }
@@ -863,14 +1155,14 @@ class GoogleDriveApiClient(
     suspend fun trashFile(token: String, fileId: String) = withContext(Dispatchers.IO) {
         val meta = DriveMetadataPayload(name = "", trashed = true)
         val req = Request.Builder()
-            .url("$BASE_URL/files/$fileId?fields=id,trashed")
+            .url("$baseUrl/files/$fileId?fields=id,trashed")
             .header("Authorization", "Bearer $token")
             .patch("""{"trashed":true}""".toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             if (!res.isSuccessful && res.code != 404) {
-                throw DriveApiException(res.code, "Trash failed (${res.code})")
+                throw DriveApiException(res.code, formatApiError("Trash failed", res.code, res.body?.string().orEmpty()))
             }
         }
         @Suppress("UNUSED_VARIABLE")
@@ -881,22 +1173,22 @@ class GoogleDriveApiClient(
         queryFiles(token, "trashed = false and appProperties has { key='noteit_kind' and value='pdf_backup' }")
     }
 
-    private fun queryFiles(token: String, query: String): List<RemoteDriveItem> {
+    private suspend fun queryFiles(token: String, query: String): List<RemoteDriveItem> {
         val results = mutableListOf<RemoteDriveItem>()
         var pageToken: String? = null
         do {
             val encodedQ = URLEncoder.encode(query, "UTF-8")
             val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
-            val url = "$BASE_URL/files?q=$encodedQ&pageSize=100&fields=nextPageToken,files($FIELDS)$tokenParam"
+            val url = "$baseUrl/files?q=$encodedQ&pageSize=100&fields=nextPageToken,files($FIELDS)$tokenParam"
             val req = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer $token")
                 .get()
                 .build()
 
-            httpClient.newCall(req).execute().use { res ->
+            executeWithRetry(req).use { res ->
                 val body = res.body?.string().orEmpty()
-                if (!res.isSuccessful) throw DriveApiException(res.code, "Drive query failed (${res.code}): $body")
+                if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Drive query failed", res.code, body))
                 val parsed = json.decodeFromString<DriveFileListResponse>(body)
                 results.addAll(parsed.files.map { it.toRemoteItem() })
                 pageToken = parsed.nextPageToken

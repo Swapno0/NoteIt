@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -110,6 +111,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.movableContentOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -350,6 +352,40 @@ fun DocumentsWorkspaceScreen(
         )
     }
 
+    val movableEditorArea = remember(ws) {
+        movableContentOf<ActiveEditorArgs> { args ->
+            DocumentActiveEditorArea(
+                ws = ws,
+                isWide = args.isWide,
+                tabsState = args.tabsState,
+                documentsById = args.documentsById,
+                foldersById = args.foldersById,
+                docIndex = args.docIndex,
+                onOpenSidebarDrawer = args.onOpenSidebarDrawer,
+                onOpenTabPicker = { showOpenTabPicker = true },
+                onOpenQuickSwitcher = { showQuickSwitcher = true },
+                onOpenOutline = { slot -> outlineTargetSlot = slot },
+                onOpenLocalGraph = { docId -> graphRequest = GraphScopeMode.LOCAL to docId },
+                onToggleFavorite = ws::toggleFavorite,
+                onMoveDocument = { moveDocTarget = it },
+                onDuplicateDocument = ws::duplicateDocument,
+                onShareMarkdown = ::shareMarkdown,
+                onSaveAsMarkdown = ::saveAsMarkdown,
+                onSharePdf = ::sharePdf,
+                onSaveAsPdf = ::saveAsPdf,
+                onTrashDocument = { trashDocTarget = it },
+                onOpenPalette = { slot, target -> pendingPaletteRequest = slot to target },
+                onOpenHelp = { showWritingGuide = true },
+                paletteRequest = args.paletteRequest,
+                onPaletteHandled = { pendingPaletteRequest = null },
+                helpRequest = args.helpRequest,
+                onHelpHandled = { showHelpRequest = false },
+                jumpToHeadingRequest = args.jumpToHeadingRequest,
+                onJumpToHeadingHandled = { jumpToHeadingRequest = null }
+            )
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
@@ -432,34 +468,18 @@ fun DocumentsWorkspaceScreen(
                             }
                         )
                     } else if (ws.activeDocId != null) {
-                        DocumentActiveEditorArea(
-                            ws = ws,
-                            isWide = true,
-                            tabsState = tabsState,
-                            documentsById = documentsById,
-                            foldersById = foldersById,
-                            docIndex = docIndex,
-                            onOpenSidebarDrawer = { ws.sidebarVisible = !ws.sidebarVisible },
-                            onOpenTabPicker = { showOpenTabPicker = true },
-                            onOpenQuickSwitcher = { showQuickSwitcher = true },
-                            onOpenOutline = { slot -> outlineTargetSlot = slot },
-                            onOpenLocalGraph = { docId -> graphRequest = GraphScopeMode.LOCAL to docId },
-                            onToggleFavorite = ws::toggleFavorite,
-                            onMoveDocument = { moveDocTarget = it },
-                            onDuplicateDocument = ws::duplicateDocument,
-                            onShareMarkdown = ::shareMarkdown,
-                            onSaveAsMarkdown = ::saveAsMarkdown,
-                            onSharePdf = ::sharePdf,
-                            onSaveAsPdf = ::saveAsPdf,
-                            onTrashDocument = { trashDocTarget = it },
-                            onOpenPalette = { slot, target -> pendingPaletteRequest = slot to target },
-                            onOpenHelp = { showWritingGuide = true },
-                            paletteRequest = pendingPaletteRequest,
-                            onPaletteHandled = { pendingPaletteRequest = null },
-                            helpRequest = showHelpRequest,
-                            onHelpHandled = { showHelpRequest = false },
-                            jumpToHeadingRequest = jumpToHeadingRequest,
-                            onJumpToHeadingHandled = { jumpToHeadingRequest = null }
+                        movableEditorArea(
+                            ActiveEditorArgs(
+                                isWide = true,
+                                tabsState = tabsState,
+                                documentsById = documentsById,
+                                foldersById = foldersById,
+                                docIndex = docIndex,
+                                onOpenSidebarDrawer = { ws.sidebarVisible = !ws.sidebarVisible },
+                                paletteRequest = pendingPaletteRequest,
+                                helpRequest = showHelpRequest,
+                                jumpToHeadingRequest = jumpToHeadingRequest
+                            )
                         )
                     } else {
                         DocumentsLaunchPane(
@@ -558,34 +578,18 @@ fun DocumentsWorkspaceScreen(
                         }
                     )
                 } else if (ws.activeDocId != null) {
-                    DocumentActiveEditorArea(
-                        ws = ws,
-                        isWide = false,
-                        tabsState = tabsState,
-                        documentsById = documentsById,
-                        foldersById = foldersById,
-                        docIndex = docIndex,
-                        onOpenSidebarDrawer = { scope.launch { drawerState.open() } },
-                        onOpenTabPicker = { showOpenTabPicker = true },
-                        onOpenQuickSwitcher = { showQuickSwitcher = true },
-                        onOpenOutline = { slot -> outlineTargetSlot = slot },
-                        onOpenLocalGraph = { docId -> graphRequest = GraphScopeMode.LOCAL to docId },
-                        onToggleFavorite = ws::toggleFavorite,
-                        onMoveDocument = { moveDocTarget = it },
-                        onDuplicateDocument = ws::duplicateDocument,
-                        onShareMarkdown = ::shareMarkdown,
-                        onSaveAsMarkdown = ::saveAsMarkdown,
-                        onSharePdf = ::sharePdf,
-                        onSaveAsPdf = ::saveAsPdf,
-                        onTrashDocument = { trashDocTarget = it },
-                        onOpenPalette = { slot, target -> pendingPaletteRequest = slot to target },
-                        onOpenHelp = { showWritingGuide = true },
-                        paletteRequest = pendingPaletteRequest,
-                        onPaletteHandled = { pendingPaletteRequest = null },
-                        helpRequest = showHelpRequest,
-                        onHelpHandled = { showHelpRequest = false },
-                        jumpToHeadingRequest = jumpToHeadingRequest,
-                        onJumpToHeadingHandled = { jumpToHeadingRequest = null }
+                    movableEditorArea(
+                        ActiveEditorArgs(
+                            isWide = false,
+                            tabsState = tabsState,
+                            documentsById = documentsById,
+                            foldersById = foldersById,
+                            docIndex = docIndex,
+                            onOpenSidebarDrawer = { scope.launch { drawerState.open() } },
+                            paletteRequest = pendingPaletteRequest,
+                            helpRequest = showHelpRequest,
+                            jumpToHeadingRequest = jumpToHeadingRequest
+                        )
                     )
                 } else {
                     Column(Modifier.fillMaxSize().background(docTheme.sidebarBackground)) {
@@ -1105,6 +1109,35 @@ private fun DocumentsSidebarPanel(
         activeDocs.groupBy { DocumentFolderLogic.effectiveFolderId(it.folderId, foldersById.keys) }
             .mapValues { sortDocs(it.value) }
     }
+    val folderRows = remember(childFoldersByParent, ws.expandedFolderIds) {
+        DocumentFolderLogic.treeRows(childFoldersByParent, ws.expandedFolderIds)
+    }
+    val filteredActiveMatches = remember(activeDocs, query, ws.sortOption) {
+        if (query.isEmpty()) emptyList()
+        else sortDocs(activeDocs.filter { it.title.lowercase().contains(query) })
+    }
+    val filteredFavoriteDocs = remember(favoriteDocs, query, ws.sortOption) {
+        sortDocs(if (query.isEmpty()) favoriteDocs else favoriteDocs.filter { it.title.lowercase().contains(query) })
+    }
+    val filteredTrashedDocs = remember(trashedDocs, query, ws.sortOption) {
+        sortDocs(if (query.isEmpty()) trashedDocs else trashedDocs.filter { it.title.lowercase().contains(query) })
+    }
+    val allTagCounts = remember(docIndex) { docIndex.tagCounts() }
+    val filteredTagCounts = remember(allTagCounts, query) {
+        if (query.isEmpty()) allTagCounts
+        else {
+            val tagQuery = query.removePrefix("#")
+            allTagCounts.filter { (tag, _) -> tag.contains(tagQuery) }
+        }
+    }
+    val tagFilteredDocs = remember(docIndex, ws.selectedSidebarTag, activeDocs, query, ws.sortOption) {
+        val tag = ws.selectedSidebarTag ?: return@remember emptyList()
+        val matchingIds = docIndex.docIdsForTagPrefix(tag)
+        sortDocs(
+            activeDocs.filter { it.id in matchingIds }
+                .filter { query.isEmpty() || it.title.lowercase().contains(query) }
+        )
+    }
     val selectableDocIds = remember(ws.sidebarMode, ws.selectedSidebarTag, query, activeDocs, favoriteDocs, docIndex) {
         val base = when (ws.sidebarMode) {
             DocumentSidebarMode.FILES -> activeDocs
@@ -1138,8 +1171,8 @@ private fun DocumentsSidebarPanel(
                     .background(docTheme.elevatedSurface)
                     .padding(start = 6.dp, end = 6.dp, top = 8.dp, bottom = 8.dp)
             ) {
-                IconButton(onClick = { ws.exitSelectionMode() }, modifier = Modifier.size(30.dp)) {
-                    Icon(Icons.Default.Close, "Cancel selection", tint = docTheme.bodyTextColor, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { ws.exitSelectionMode() }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
+                    Icon(Icons.Default.Close, androidx.compose.ui.res.stringResource(com.noteit.app.R.string.cd_cancel_selection), tint = docTheme.bodyTextColor, modifier = Modifier.size(18.dp))
                 }
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -1324,7 +1357,7 @@ private fun DocumentsSidebarPanel(
             when (ws.sidebarMode) {
                 DocumentSidebarMode.FILES -> {
                     if (query.isNotEmpty()) {
-                        val matches = sortDocs(activeDocs.filter { it.title.lowercase().contains(query) })
+                        val matches = filteredActiveMatches
                         if (matches.isEmpty()) {
                             item { SidebarEmptyText("No matching documents.") }
                         } else {
@@ -1358,7 +1391,6 @@ private fun DocumentsSidebarPanel(
                             }
                         }
                     } else {
-                        val folderRows = DocumentFolderLogic.treeRows(childFoldersByParent, ws.expandedFolderIds)
                         if (folderRows.isEmpty() && docsByFolder[null].isNullOrEmpty()) {
                             item { SidebarEmptyText("No documents yet.\nTap + below to create one.") }
                         } else {
@@ -1446,10 +1478,7 @@ private fun DocumentsSidebarPanel(
                 }
 
                 DocumentSidebarMode.FAVORITES -> {
-                    val list = sortDocs(
-                        if (query.isEmpty()) favoriteDocs
-                        else favoriteDocs.filter { it.title.lowercase().contains(query) }
-                    )
+                    val list = filteredFavoriteDocs
                     if (list.isEmpty()) {
                         item { SidebarEmptyText("No favorite documents yet.\nStar a document to keep it here.") }
                     } else {
@@ -1512,11 +1541,7 @@ private fun DocumentsSidebarPanel(
                                 )
                             }
                         }
-                        val matchingIds = docIndex.docIdsForTagPrefix(selectedTag)
-                        val matchingDocs = sortDocs(
-                            activeDocs.filter { it.id in matchingIds }
-                                .filter { query.isEmpty() || it.title.lowercase().contains(query) }
-                        )
+                        val matchingDocs = tagFilteredDocs
                         if (matchingDocs.isEmpty()) {
                             item { SidebarEmptyText("No documents with #$selectedTag.") }
                         } else {
@@ -1550,9 +1575,7 @@ private fun DocumentsSidebarPanel(
                             }
                         }
                     } else {
-                        val tagCounts = docIndex.tagCounts().filter { (tag, _) ->
-                            query.isEmpty() || tag.contains(query.removePrefix("#"))
-                        }
+                        val tagCounts = filteredTagCounts
                         if (tagCounts.isEmpty()) {
                             item { SidebarEmptyText("No tags yet.\nAdd #tags inline or inside Properties.") }
                         } else {
@@ -1587,10 +1610,7 @@ private fun DocumentsSidebarPanel(
                 }
 
                 DocumentSidebarMode.TRASH -> {
-                    val list = sortDocs(
-                        if (query.isEmpty()) trashedDocs
-                        else trashedDocs.filter { it.title.lowercase().contains(query) }
-                    )
+                    val list = filteredTrashedDocs
                     if (list.any { it.title.endsWith(" (Offline edits)") }) {
                         item(key = "offline-banner") {
                             Surface(
@@ -1752,7 +1772,7 @@ private fun DocumentsSidebarPanel(
                 IconButton(onClick = { onCreateDocument(null) }, modifier = Modifier.size(34.dp)) {
                     Icon(Icons.Default.NoteAdd, "New document", tint = docTheme.linkColor, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = { onCreateFolder(null) }, modifier = Modifier.size(34.dp)) {
+                IconButton(onClick = { onCreateFolder(null) }, modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)) {
                     Icon(Icons.Default.CreateNewFolder, "New folder", tint = docTheme.linkColor, modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = ws::toggleSort, modifier = Modifier.size(34.dp)) {
@@ -2065,6 +2085,33 @@ private fun SidebarTrashRow(
     }
 }
 
+private data class ActiveEditorArgs(
+    val isWide: Boolean,
+    val tabsState: DocumentTabsState,
+    val documentsById: Map<String, DocumentSummary>,
+    val foldersById: Map<String, DocumentFolder>,
+    val docIndex: DocumentIndexSnapshot,
+    val onOpenSidebarDrawer: () -> Unit,
+    val paletteRequest: Pair<DocumentPaneSlot, String>?,
+    val helpRequest: Boolean,
+    val jumpToHeadingRequest: Pair<DocumentPaneSlot, String>?
+)
+
+private data class PaneHostArgs(
+    val slot: DocumentPaneSlot,
+    val isWide: Boolean,
+    val isSplitOpen: Boolean,
+    val isFocusedPane: Boolean,
+    val documentsById: Map<String, DocumentSummary>,
+    val foldersById: Map<String, DocumentFolder>,
+    val docIndex: DocumentIndexSnapshot,
+    val autoCorrectEnabled: Boolean,
+    val onOpenSidebarDrawer: () -> Unit,
+    val paletteRequest: String?,
+    val helpRequest: Boolean,
+    val jumpToHeadingBlockId: String?
+)
+
 @Composable
 private fun DocumentActiveEditorArea(
     ws: DocumentsWorkspaceViewModel,
@@ -2099,6 +2146,46 @@ private fun DocumentActiveEditorArea(
     val autoCorrectEnabled by ws.documentAutoCorrectEnabled.collectAsState()
     val density = LocalDensity.current
 
+    val paneContents = remember(ws) { mutableMapOf<DocumentViewModel, @Composable (PaneHostArgs) -> Unit>() }
+    fun paneContentFor(vm: DocumentViewModel): @Composable (PaneHostArgs) -> Unit =
+        paneContents.getOrPut(vm) {
+            movableContentOf { args ->
+                DocumentPaneHost(
+                    ws = ws,
+                    vm = vm,
+                    slot = args.slot,
+                    isWide = args.isWide,
+                    isSplitOpen = args.isSplitOpen,
+                    isFocusedPane = args.isFocusedPane,
+                    documentsById = args.documentsById,
+                    foldersById = args.foldersById,
+                    docIndex = args.docIndex,
+                    autoCorrectEnabled = args.autoCorrectEnabled,
+                    onOpenSidebarDrawer = args.onOpenSidebarDrawer,
+                    onOpenQuickSwitcher = onOpenQuickSwitcher,
+                    onOpenOutline = { onOpenOutline(args.slot) },
+                    onOpenLocalGraph = onOpenLocalGraph,
+                    onToggleFavorite = onToggleFavorite,
+                    onMoveDocument = onMoveDocument,
+                    onDuplicateDocument = onDuplicateDocument,
+                    onShareMarkdown = onShareMarkdown,
+                    onSaveAsMarkdown = onSaveAsMarkdown,
+                    onSharePdf = onSharePdf,
+                    onSaveAsPdf = onSaveAsPdf,
+                    onTrashDocument = onTrashDocument,
+                    onOpenPalette = { onOpenPalette(args.slot, it) },
+                    onOpenHelp = onOpenHelp,
+                    paletteRequest = args.paletteRequest,
+                    onPaletteHandled = onPaletteHandled,
+                    helpRequest = args.helpRequest,
+                    onHelpHandled = onHelpHandled,
+                    jumpToHeadingBlockId = args.jumpToHeadingBlockId,
+                    onJumpToHeadingHandled = onJumpToHeadingHandled,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+        }
+
     Column(Modifier.fillMaxSize().background(docTheme.editorCanvas)) {
         if (tabsState.tabs.isNotEmpty()) {
             DocumentTabBar(
@@ -2114,79 +2201,67 @@ private fun DocumentActiveEditorArea(
         }
 
         if (!ws.isSplitOpen) {
-            DocumentPaneHost(
-                ws = ws,
-                slot = DocumentPaneSlot.PRIMARY,
+            val primaryVm = ws.vmFor(DocumentPaneSlot.PRIMARY)
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                paneContentFor(primaryVm)(
+                    PaneHostArgs(
+                        slot = DocumentPaneSlot.PRIMARY,
+                        isWide = isWide,
+                        isSplitOpen = false,
+                        isFocusedPane = true,
+                        documentsById = documentsById,
+                        foldersById = foldersById,
+                        docIndex = docIndex,
+                        autoCorrectEnabled = autoCorrectEnabled,
+                        onOpenSidebarDrawer = onOpenSidebarDrawer,
+                        paletteRequest = paletteRequest?.takeIf { it.first == DocumentPaneSlot.PRIMARY }?.second,
+                        helpRequest = helpRequest,
+                        jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == DocumentPaneSlot.PRIMARY }?.second
+                    )
+                )
+            }
+        } else {
+            val firstSlot = if (ws.panesSwapped) DocumentPaneSlot.SECONDARY else DocumentPaneSlot.PRIMARY
+            val secondSlot = if (ws.panesSwapped) DocumentPaneSlot.PRIMARY else DocumentPaneSlot.SECONDARY
+            val firstVm = ws.vmFor(firstSlot)
+            val secondVm = ws.vmFor(secondSlot)
+            val ratio = ws.splitRatio.coerceIn(0.28f, 0.72f)
+            val firstArgs = PaneHostArgs(
+                slot = firstSlot,
                 isWide = isWide,
-                isSplitOpen = false,
-                isFocusedPane = true,
+                isSplitOpen = true,
+                isFocusedPane = ws.activePane == firstSlot,
                 documentsById = documentsById,
                 foldersById = foldersById,
                 docIndex = docIndex,
                 autoCorrectEnabled = autoCorrectEnabled,
                 onOpenSidebarDrawer = onOpenSidebarDrawer,
-                onOpenQuickSwitcher = onOpenQuickSwitcher,
-                onOpenOutline = { onOpenOutline(DocumentPaneSlot.PRIMARY) },
-                onOpenLocalGraph = onOpenLocalGraph,
-                onToggleFavorite = onToggleFavorite,
-                onMoveDocument = onMoveDocument,
-                onDuplicateDocument = onDuplicateDocument,
-                onShareMarkdown = onShareMarkdown,
-                onSaveAsMarkdown = onSaveAsMarkdown,
-                onSharePdf = onSharePdf,
-                onSaveAsPdf = onSaveAsPdf,
-                onTrashDocument = onTrashDocument,
-                onOpenPalette = { onOpenPalette(DocumentPaneSlot.PRIMARY, it) },
-                onOpenHelp = onOpenHelp,
-                paletteRequest = paletteRequest?.takeIf { it.first == DocumentPaneSlot.PRIMARY }?.second,
-                onPaletteHandled = onPaletteHandled,
-                helpRequest = helpRequest,
-                onHelpHandled = onHelpHandled,
-                jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == DocumentPaneSlot.PRIMARY }?.second,
-                onJumpToHeadingHandled = onJumpToHeadingHandled,
-                modifier = Modifier.weight(1f).fillMaxWidth()
+                paletteRequest = paletteRequest?.takeIf { it.first == firstSlot }?.second,
+                helpRequest = helpRequest && ws.activePane == firstSlot,
+                jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == firstSlot }?.second
             )
-        } else {
-            val firstSlot = if (ws.panesSwapped) DocumentPaneSlot.SECONDARY else DocumentPaneSlot.PRIMARY
-            val secondSlot = if (ws.panesSwapped) DocumentPaneSlot.PRIMARY else DocumentPaneSlot.SECONDARY
-            val ratio = ws.splitRatio.coerceIn(0.28f, 0.72f)
+            val secondArgs = PaneHostArgs(
+                slot = secondSlot,
+                isWide = isWide,
+                isSplitOpen = true,
+                isFocusedPane = ws.activePane == secondSlot,
+                documentsById = documentsById,
+                foldersById = foldersById,
+                docIndex = docIndex,
+                autoCorrectEnabled = autoCorrectEnabled,
+                onOpenSidebarDrawer = onOpenSidebarDrawer,
+                paletteRequest = paletteRequest?.takeIf { it.first == secondSlot }?.second,
+                helpRequest = helpRequest && ws.activePane == secondSlot,
+                jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == secondSlot }?.second
+            )
 
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
                 if (isWide) {
                     val totalPx = with(density) { maxWidth.toPx() }.coerceAtLeast(1f)
                     Row(Modifier.fillMaxSize()) {
-                        DocumentPaneHost(
-                            ws = ws,
-                            slot = firstSlot,
-                            isWide = true,
-                            isSplitOpen = true,
-                            isFocusedPane = ws.activePane == firstSlot,
-                            documentsById = documentsById,
-                            foldersById = foldersById,
-                            docIndex = docIndex,
-                            autoCorrectEnabled = autoCorrectEnabled,
-                            onOpenSidebarDrawer = onOpenSidebarDrawer,
-                            onOpenQuickSwitcher = onOpenQuickSwitcher,
-                            onOpenOutline = { onOpenOutline(firstSlot) },
-                            onOpenLocalGraph = onOpenLocalGraph,
-                            onToggleFavorite = onToggleFavorite,
-                            onMoveDocument = onMoveDocument,
-                            onDuplicateDocument = onDuplicateDocument,
-                            onShareMarkdown = onShareMarkdown,
-                            onSaveAsMarkdown = onSaveAsMarkdown,
-                            onSharePdf = onSharePdf,
-                            onSaveAsPdf = onSaveAsPdf,
-                            onTrashDocument = onTrashDocument,
-                            onOpenPalette = { onOpenPalette(firstSlot, it) },
-                            onOpenHelp = onOpenHelp,
-                            paletteRequest = paletteRequest?.takeIf { it.first == firstSlot }?.second,
-                            onPaletteHandled = onPaletteHandled,
-                            helpRequest = helpRequest && ws.activePane == firstSlot,
-                            onHelpHandled = onHelpHandled,
-                            jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == firstSlot }?.second,
-                            onJumpToHeadingHandled = onJumpToHeadingHandled,
-                            modifier = Modifier.weight(ratio).fillMaxHeight()
-                        )
+                        Box(Modifier.weight(ratio).fillMaxHeight()) {
+                            paneContentFor(firstVm)(firstArgs)
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -2205,74 +2280,16 @@ private fun DocumentActiveEditorArea(
                         ) {
                             Box(Modifier.width(2.dp).height(44.dp).clip(CircleShape).background(docTheme.hairlineBorder))
                         }
-                        DocumentPaneHost(
-                            ws = ws,
-                            slot = secondSlot,
-                            isWide = true,
-                            isSplitOpen = true,
-                            isFocusedPane = ws.activePane == secondSlot,
-                            documentsById = documentsById,
-                            foldersById = foldersById,
-                            docIndex = docIndex,
-                            autoCorrectEnabled = autoCorrectEnabled,
-                            onOpenSidebarDrawer = onOpenSidebarDrawer,
-                            onOpenQuickSwitcher = onOpenQuickSwitcher,
-                            onOpenOutline = { onOpenOutline(secondSlot) },
-                            onOpenLocalGraph = onOpenLocalGraph,
-                            onToggleFavorite = onToggleFavorite,
-                            onMoveDocument = onMoveDocument,
-                            onDuplicateDocument = onDuplicateDocument,
-                            onShareMarkdown = onShareMarkdown,
-                            onSaveAsMarkdown = onSaveAsMarkdown,
-                            onSharePdf = onSharePdf,
-                            onSaveAsPdf = onSaveAsPdf,
-                            onTrashDocument = onTrashDocument,
-                            onOpenPalette = { onOpenPalette(secondSlot, it) },
-                            onOpenHelp = onOpenHelp,
-                            paletteRequest = paletteRequest?.takeIf { it.first == secondSlot }?.second,
-                            onPaletteHandled = onPaletteHandled,
-                            helpRequest = helpRequest && ws.activePane == secondSlot,
-                            onHelpHandled = onHelpHandled,
-                            jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == secondSlot }?.second,
-                            onJumpToHeadingHandled = onJumpToHeadingHandled,
-                            modifier = Modifier.weight(1f - ratio).fillMaxHeight()
-                        )
+                        Box(Modifier.weight(1f - ratio).fillMaxHeight()) {
+                            paneContentFor(secondVm)(secondArgs)
+                        }
                     }
                 } else {
                     val totalPx = with(density) { maxHeight.toPx() }.coerceAtLeast(1f)
                     Column(Modifier.fillMaxSize()) {
-                        DocumentPaneHost(
-                            ws = ws,
-                            slot = firstSlot,
-                            isWide = false,
-                            isSplitOpen = true,
-                            isFocusedPane = ws.activePane == firstSlot,
-                            documentsById = documentsById,
-                            foldersById = foldersById,
-                            docIndex = docIndex,
-                            autoCorrectEnabled = autoCorrectEnabled,
-                            onOpenSidebarDrawer = onOpenSidebarDrawer,
-                            onOpenQuickSwitcher = onOpenQuickSwitcher,
-                            onOpenOutline = { onOpenOutline(firstSlot) },
-                            onOpenLocalGraph = onOpenLocalGraph,
-                            onToggleFavorite = onToggleFavorite,
-                            onMoveDocument = onMoveDocument,
-                            onDuplicateDocument = onDuplicateDocument,
-                            onShareMarkdown = onShareMarkdown,
-                            onSaveAsMarkdown = onSaveAsMarkdown,
-                            onSharePdf = onSharePdf,
-                            onSaveAsPdf = onSaveAsPdf,
-                            onTrashDocument = onTrashDocument,
-                            onOpenPalette = { onOpenPalette(firstSlot, it) },
-                            onOpenHelp = onOpenHelp,
-                            paletteRequest = paletteRequest?.takeIf { it.first == firstSlot }?.second,
-                            onPaletteHandled = onPaletteHandled,
-                            helpRequest = helpRequest && ws.activePane == firstSlot,
-                            onHelpHandled = onHelpHandled,
-                            jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == firstSlot }?.second,
-                            onJumpToHeadingHandled = onJumpToHeadingHandled,
-                            modifier = Modifier.weight(ratio).fillMaxWidth()
-                        )
+                        Box(Modifier.weight(ratio).fillMaxWidth()) {
+                            paneContentFor(firstVm)(firstArgs)
+                        }
                         Box(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier
@@ -2291,38 +2308,9 @@ private fun DocumentActiveEditorArea(
                         ) {
                             Box(Modifier.height(2.dp).width(44.dp).clip(CircleShape).background(docTheme.hairlineBorder))
                         }
-                        DocumentPaneHost(
-                            ws = ws,
-                            slot = secondSlot,
-                            isWide = false,
-                            isSplitOpen = true,
-                            isFocusedPane = ws.activePane == secondSlot,
-                            documentsById = documentsById,
-                            foldersById = foldersById,
-                            docIndex = docIndex,
-                            autoCorrectEnabled = autoCorrectEnabled,
-                            onOpenSidebarDrawer = onOpenSidebarDrawer,
-                            onOpenQuickSwitcher = onOpenQuickSwitcher,
-                            onOpenOutline = { onOpenOutline(secondSlot) },
-                            onOpenLocalGraph = onOpenLocalGraph,
-                            onToggleFavorite = onToggleFavorite,
-                            onMoveDocument = onMoveDocument,
-                            onDuplicateDocument = onDuplicateDocument,
-                            onShareMarkdown = onShareMarkdown,
-                            onSaveAsMarkdown = onSaveAsMarkdown,
-                            onSharePdf = onSharePdf,
-                            onSaveAsPdf = onSaveAsPdf,
-                            onTrashDocument = onTrashDocument,
-                            onOpenPalette = { onOpenPalette(secondSlot, it) },
-                            onOpenHelp = onOpenHelp,
-                            paletteRequest = paletteRequest?.takeIf { it.first == secondSlot }?.second,
-                            onPaletteHandled = onPaletteHandled,
-                            helpRequest = helpRequest && ws.activePane == secondSlot,
-                            onHelpHandled = onHelpHandled,
-                            jumpToHeadingBlockId = jumpToHeadingRequest?.takeIf { it.first == secondSlot }?.second,
-                            onJumpToHeadingHandled = onJumpToHeadingHandled,
-                            modifier = Modifier.weight(1f - ratio).fillMaxWidth()
-                        )
+                        Box(Modifier.weight(1f - ratio).fillMaxWidth()) {
+                            paneContentFor(secondVm)(secondArgs)
+                        }
                     }
                 }
             }
@@ -2333,6 +2321,7 @@ private fun DocumentActiveEditorArea(
 @Composable
 private fun DocumentPaneHost(
     ws: DocumentsWorkspaceViewModel,
+    vm: DocumentViewModel,
     slot: DocumentPaneSlot,
     isWide: Boolean,
     isSplitOpen: Boolean,
@@ -2364,13 +2353,12 @@ private fun DocumentPaneHost(
     modifier: Modifier = Modifier
 ) {
     val docTheme = LocalDocumentTheme.current
-    val vm = ws.vmFor(slot)
     val doc = vm.document
     val docSummary = doc?.id?.let { documentsById[it] }
-    var moreMenuOpen by remember(slot) { mutableStateOf(false) }
-    var isReaderMode by remember(slot) { mutableStateOf(false) }
-    var findBarOpen by remember(slot, doc?.id) { mutableStateOf(false) }
-    var propertiesRequest by remember(slot) { mutableIntStateOf(0) }
+    var moreMenuOpen by remember(vm) { mutableStateOf(false) }
+    var isReaderMode by remember(vm) { mutableStateOf(false) }
+    var findBarOpen by remember(vm, doc?.id) { mutableStateOf(false) }
+    var propertiesRequest by remember(vm) { mutableIntStateOf(0) }
 
     val breadcrumb = remember(doc?.folderId, doc?.title, foldersById) {
         val folderPath = doc?.folderId

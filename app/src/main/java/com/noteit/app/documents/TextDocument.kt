@@ -378,4 +378,23 @@ object TextEditing {
         }
         return n
     }
+
+    /** Computes 1-based list numbers for every NUMBER block in a single O(N) pass. */
+    fun computeListNumbers(blocks: List<TextBlock>): Map<String, Int> {
+        if (blocks.isEmpty()) return emptyMap()
+        val counters = IntArray(8)
+        val result = HashMap<String, Int>()
+        for (b in blocks) {
+            val d = b.depth.coerceIn(0, counters.lastIndex)
+            for (k in d + 1..counters.lastIndex) counters[k] = 0
+            if (b.kind == TextBlockKind.NUMBER) {
+                val n = counters[d] + 1
+                counters[d] = n
+                result[b.id] = n
+            } else {
+                counters[d] = 0
+            }
+        }
+        return result
+    }
 }

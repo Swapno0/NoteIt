@@ -7,7 +7,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
-import android.webkit.MimeTypeMap
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.BufferedOutputStream
@@ -103,12 +103,7 @@ object BatchFileExporter {
     fun resolveSafeMimeType(fileName: String, preferredMime: String): String {
         return when {
             fileName.endsWith(".pdf", ignoreCase = true) -> "application/pdf"
-            fileName.endsWith(".md", ignoreCase = true) -> {
-                val detected = runCatching {
-                    MimeTypeMap.getSingleton().getMimeTypeFromExtension("md")
-                }.getOrNull()
-                if (!detected.isNullOrBlank()) detected else "application/octet-stream"
-            }
+            fileName.endsWith(".md", ignoreCase = true) -> "text/markdown"
             else -> preferredMime
         }
     }
@@ -136,12 +131,18 @@ object BatchFileExporter {
         val ok = try {
             val raw = resolver.openOutputStream(itemUri, "w")
                 ?: resolver.openOutputStream(itemUri)
-                ?: return@withContext false
-            BufferedOutputStream(raw).use { out ->
-                val written = writer(out)
-                if (written) out.flush()
-                written
+            if (raw == null) {
+                false
+            } else {
+                BufferedOutputStream(raw).use { out ->
+                    val written = writer(out)
+                    if (written) out.flush()
+                    written
+                }
             }
+        } catch (ce: CancellationException) {
+            runCatching { resolver.delete(itemUri, null, null) }
+            throw ce
         } catch (_: Throwable) {
             false
         }
@@ -150,8 +151,13 @@ object BatchFileExporter {
             val doneValues = ContentValues().apply {
                 put(MediaStore.Downloads.IS_PENDING, 0)
             }
-            runCatching { resolver.update(itemUri, doneValues, null, null) }
-            true
+            val updated = runCatching { resolver.update(itemUri, doneValues, null, null) }.getOrDefault(0)
+            if (updated <= 0) {
+                runCatching { resolver.delete(itemUri, null, null) }
+                false
+            } else {
+                true
+            }
         } else {
             runCatching { resolver.delete(itemUri, null, null) }
             false
