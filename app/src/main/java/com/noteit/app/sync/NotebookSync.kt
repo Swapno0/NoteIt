@@ -1267,7 +1267,7 @@ internal class NotebookSync(
         val label = shortTitle(manifest.title)
         check(manifest.id == (expected?.id ?: remoteItem.noteItId ?: manifest.id))
         val remoteFingerprint = NotebookFingerprint.of(manifest)
-        if (expected != null && !conflict && !expected.dirty) {
+        if (expected != null && !conflict && !expected.dirty && expected.remoteRevision != "recover") {
             val savedBase = repository.notebookBase(expected.id)
                 ?.let { runCatching { json.decodeFromString<NotebookFingerprint>(it) }.getOrNull() }
             if (savedBase != null &&
@@ -1657,6 +1657,7 @@ internal class NotebookSync(
         base: NotebookFingerprint,
         source: String?
     ) {
+        checkpoint()
         repository.acknowledgeUpload(
             expected = nb,
             driveFileId = item.id,

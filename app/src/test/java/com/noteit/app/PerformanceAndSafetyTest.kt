@@ -8,6 +8,7 @@ import com.noteit.app.model.PageContentSerializer
 import com.noteit.app.model.PageExportBundle
 import com.noteit.app.model.ThemeMode
 import com.noteit.app.pdf.PdfPageCache
+import com.noteit.app.ui.databases.parseDatabaseNumberInput
 import com.noteit.app.ui.editor.computeContentFingerprint
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
@@ -59,19 +60,15 @@ class PerformanceAndSafetyTest {
 
     @Test
     fun numberNormalization_handlesCommasSpacesAndBlanks() {
-        fun normalize(raw: String): Double? {
-            val cleaned = raw.trim().replace(',', '.')
-            if (cleaned.isEmpty()) return null
-            return cleaned.toDoubleOrNull()?.takeIf { it.isFinite() }
-        }
-
-        assertEquals(12.5, normalize("12,5")!!, 0.0001)
-        assertEquals(42.0, normalize("  42  ")!!, 0.0001)
-        assertEquals(-3.25, normalize("-3.25")!!, 0.0001)
-        assertEquals(null, normalize("   "))
-        assertEquals(null, normalize("12.3.4"))
-        assertEquals(null, normalize("NaN"))
-        assertEquals(null, normalize("Infinity"))
+        assertEquals(12.5, parseDatabaseNumberInput("12,5")!!, 0.0001)
+        assertEquals(42.0, parseDatabaseNumberInput("  42  ")!!, 0.0001)
+        assertEquals(-3.25, parseDatabaseNumberInput("-3.25")!!, 0.0001)
+        assertNull(parseDatabaseNumberInput(""))
+        assertNull(parseDatabaseNumberInput("   "))
+        assertNull(parseDatabaseNumberInput("12.3.4"))
+        assertNull(parseDatabaseNumberInput("NaN"))
+        assertNull(parseDatabaseNumberInput("Infinity"))
+        assertNull(parseDatabaseNumberInput("-Infinity"))
     }
 
     @Test

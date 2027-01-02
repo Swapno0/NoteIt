@@ -30,7 +30,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import java.time.LocalDate
 
-class AppContainer(context: Context) {
+class AppContainer(
+    context: Context,
+    private val databaseOverride: NoteItDatabase? = null
+) {
     val appContext: Context = context.applicationContext
     private val appCallbackScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -77,7 +80,7 @@ class AppContainer(context: Context) {
     val documentMarkdownImporter by lazy { com.noteit.app.documents.DocumentMarkdownImporter(appContext) }
     val syncMetadataStore by lazy { com.noteit.app.sync.SyncMetadataStore(appContext, database) }
 
-    val database: NoteItDatabase by lazy { NoteItDatabase.getInstance(appContext) }
+    val database: NoteItDatabase by lazy { databaseOverride ?: NoteItDatabase.getInstance(appContext) }
     val preferencesRepository: UserPreferencesRepository by lazy { UserPreferencesRepository(appContext) }
     val noteRepository: NoteRepository by lazy {
         NoteRepository(appContext, database, syncMetadataStore).also { repo ->

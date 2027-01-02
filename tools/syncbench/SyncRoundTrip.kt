@@ -88,7 +88,7 @@ internal suspend fun verifyRoundTrip(context: Context) = withContext(Dispatchers
     suspend fun sync(repo: NoteRepository): NotebookSync {
         val pass = NotebookSync(context, repo, api, cache, "dummy") { !editing }
         pass.reconcileHistory(api.listAppDataFiles("dummy"))
-        pass.reconcileContent { _, _ -> }
+        pass.reconcileContent { _ -> }
         return pass
     }
     try {
@@ -120,7 +120,8 @@ internal suspend fun verifyRoundTrip(context: Context) = withContext(Dispatchers
                 put("version", "raced")
             }
         }
-        check(runCatching { sync(phone) }.isFailure)
+        val raced = sync(phone)
+        check(id in raced.unresolvedIds && raced.failed.isNotEmpty() && phone.getNotebookById(id)!!.dirty)
         fake.beforeCheck = null
         fake.afterPut = { editing = true }
         check(runCatching { sync(phone) }.isFailure)
@@ -154,8 +155,12 @@ internal suspend fun verifyRoundTrip(context: Context) = withContext(Dispatchers
         sync(tablet)
         check(sync(phone).conflicts == 1)
         check(sync(phone).conflicts == 0)
-        val versions = phone.getAllNotebooksIncludingDeleted().map { phone.getPages(it.id).first().bookmarkLabel }
-        check(versions.sortedBy { it } == listOf("A", "B"))
+        val phonePages = phone.getPages(recovery.id)
+        check(phonePages.size == 3)
+        check(phonePages[0].bookmarkLabel == "A")
+        check(phonePages[1].bookmarkLabel == conflictCopyBookmarkLabel("B"))
+        sync(tablet)
+        check(phonePages.map { it.bookmarkLabel } == tablet.getPages(recovery.id).map { it.bookmarkLabel })
         Log.i("SyncBench", "PASS two Room replicas, offline recovery, merge, purge, racing upload and editor interruption")
     } finally {
         a.close()

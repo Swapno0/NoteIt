@@ -333,13 +333,12 @@ fun RowDetailDialog(
                                         value = numStr,
                                         onValueChange = { raw ->
                                             numStr = raw
-                                            val normalized = raw.trim().replace(',', '.')
-                                            if (normalized.isEmpty()) {
+                                            if (raw.isBlank()) {
                                                 numError = false
                                                 props = props - prop.id
                                             } else {
-                                                val parsed = normalized.toDoubleOrNull()
-                                                if (parsed != null && parsed.isFinite()) {
+                                                val parsed = parseDatabaseNumberInput(raw)
+                                                if (parsed != null) {
                                                     numError = false
                                                     props = props + (prop.id to CellValue(number = parsed))
                                                 } else {
@@ -1091,12 +1090,11 @@ fun FilterEditorDialog(
                                                     value = numStr,
                                                     onValueChange = { raw ->
                                                         numStr = raw
-                                                        val normalized = raw.trim().replace(',', '.')
-                                                        if (normalized.isEmpty()) {
+                                                        if (raw.isBlank()) {
                                                             numError = false
                                                             entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(numberValue = null)) }
                                                         } else {
-                                                            val parsed = normalized.toDoubleOrNull()?.takeIf { it.isFinite() }
+                                                            val parsed = parseDatabaseNumberInput(raw)
                                                             if (parsed != null) {
                                                                 numError = false
                                                                 entries = entries.toMutableList().also { it[idx] = entry.copy(rule = rule.copy(numberValue = parsed)) }
@@ -1322,4 +1320,10 @@ fun AddViewDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
     )
+}
+
+internal fun parseDatabaseNumberInput(raw: String): Double? {
+    val normalized = raw.trim().replace(',', '.')
+    if (normalized.isEmpty()) return null
+    return normalized.toDoubleOrNull()?.takeIf { it.isFinite() }
 }

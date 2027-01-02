@@ -499,6 +499,7 @@ class NoteRepository(
                     copyNotebook(id, "${nb.title} (Offline edits)", recovery = true)
                     // Fetch the shared version into Trash. The local edits have a separate identity.
                     notebookDao.update(nb.copy(syncStatus = SyncStatus.SYNCED.name, remoteRevision = "recover"))
+                    notebookDao.deleteBase(id)
                     recovered++
                 }
                 notebookDao.setTrashed(id, state != NotebookState.ACTIVE)

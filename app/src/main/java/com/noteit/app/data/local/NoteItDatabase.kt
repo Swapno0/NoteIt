@@ -37,7 +37,7 @@ import kotlin.math.sin
         SyncMetadataEntity::class
     ],
     version = 8,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class NoteItDatabase : RoomDatabase() {
     abstract fun folderDao(): FolderDao
