@@ -25,7 +25,7 @@ class PdfExportTest {
     }
 
     @Test
-    fun prepareBlocksForExportDropsOnlyTrailingBlankAndRespectsCollapsedToggles() {
+    fun prepareBlocksForExportDropsOnlyTrailingBlankAndPreservesCollapsedToggleChildren() {
         val singleBlank = listOf(TextBlock(id = "only"))
         assertEquals(1, DocumentPdfExporter.prepareBlocksForExport(singleBlank).size)
 
@@ -34,11 +34,12 @@ class PdfExportTest {
             TextBlock(id = "blank-mid", kind = TextBlockKind.TEXT, text = ""),
             TextBlock(id = "toggle", kind = TextBlockKind.TOGGLE, text = "Section", collapsed = true),
             TextBlock(id = "hidden", kind = TextBlockKind.TEXT, text = "Secret", depth = 1),
+            TextBlock(id = "legacy-table", kind = TextBlockKind.TABLE),
             TextBlock(id = "t2", kind = TextBlockKind.TEXT, text = "Outro"),
             TextBlock(id = "blank-end", kind = TextBlockKind.TEXT, text = "")
         )
         val exported = DocumentPdfExporter.prepareBlocksForExport(blocks)
-        assertEquals(listOf("t1", "blank-mid", "toggle", "t2"), exported.map { it.id })
+        assertEquals(listOf("t1", "blank-mid", "toggle", "hidden", "t2"), exported.map { it.id })
     }
 
     @Test

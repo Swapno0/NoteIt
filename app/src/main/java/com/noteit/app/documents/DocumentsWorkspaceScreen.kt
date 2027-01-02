@@ -154,6 +154,8 @@ fun DocumentsWorkspaceScreen(
     val summaries by ws.store.summaries.collectAsState()
     val docIndex by ws.store.index.collectAsState()
     val folders by ws.folderStore.folders.collectAsState()
+    val folderError by ws.folderStore.error.collectAsState()
+    val storeError by ws.store.error.collectAsState()
     val tabsState by ws.tabsManager.state.collectAsState()
 
     val activeDocs = remember(summaries) { summaries.filterNot { it.deleted } }
@@ -955,6 +957,32 @@ fun DocumentsWorkspaceScreen(
             },
             dismissButton = { TextButton(onClick = { showEmptyTrashConfirm = false }) { Text("Cancel") } }
         )
+    }
+
+    folderError?.let { message ->
+        AlertDialog(
+            onDismissRequest = { ws.folderStore.error.value = null },
+            containerColor = docTheme.editorCanvas,
+            title = { Text("Document folders") },
+            text = { Text(message) },
+            confirmButton = {
+                TextButton(onClick = { ws.folderStore.error.value = null }) { Text("OK") }
+            }
+        )
+    }
+
+    if (folderError == null && ws.activeDocId == null) {
+        storeError?.let { message ->
+            AlertDialog(
+                onDismissRequest = { ws.store.error.value = null },
+                containerColor = docTheme.editorCanvas,
+                title = { Text("Documents") },
+                text = { Text(message) },
+                confirmButton = {
+                    TextButton(onClick = { ws.store.error.value = null }) { Text("OK") }
+                }
+            )
+        }
     }
 }
 

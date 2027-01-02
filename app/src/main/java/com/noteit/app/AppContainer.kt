@@ -105,22 +105,23 @@ class AppContainer(context: Context) {
     val sharedEditorResources: SharedEditorResources by lazy {
         SharedEditorResources(
             maxContentBytes = DeviceMemoryBudgets.sharedPageContentBudgetBytes(memoryProfile)
-        ) { notebookId, pageId, content ->
+        ) { notebookId, pageId, content, revision ->
             noteRepository.savePageContentDetached(
                 notebookId = notebookId,
                 pageId = pageId,
                 content = content,
+                revision = revision,
                 onStored = { stored ->
                     sharedEditorResources.markSaved(
                         pageId = pageId,
                         storedJson = stored,
                         savedContent = content,
-                        savedRevision = null,
-                        fingerprint = "${stored.length}:${stored.hashCode()}"
+                        savedRevision = revision,
+                        fingerprint = SharedEditorResources.computeContentFingerprint(stored)
                     )
                 },
                 onComplete = {
-                    sharedEditorResources.endDetachedSave(pageId)
+                    sharedEditorResources.endSave(pageId, revision)
                 }
             )
         }

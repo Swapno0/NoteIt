@@ -4,11 +4,12 @@ import com.noteit.app.model.PageBinaryCache
 import com.noteit.app.model.PageContent
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import java.security.MessageDigest
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -17,8 +18,23 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class SharedEditorResources(
     maxContentBytes: Int,
-    private val onEvictDirtyPage: (notebookId: String, pageId: String, content: PageContent) -> Unit
+    private val onEvictDirtyPage: (notebookId: String, pageId: String, content: PageContent, revision: Long) -> Unit
 ) {
+    companion object {
+        fun computeContentFingerprint(raw: String): String {
+            if (raw.isEmpty()) return "0:"
+            val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
+            val sb = StringBuilder(digest.size * 2 + 12)
+            sb.append(raw.length).append(':')
+            for (b in digest) {
+                val v = b.toInt() and 0xFF
+                sb.append("0123456789abcdef"[v ushr 4])
+                sb.append("0123456789abcdef"[v and 0x0F])
+            }
+            return sb.toString()
+        }
+    }
+
     data class DirtyPageEntry(
         val notebookId: String,
         val pageId: String,
@@ -30,8 +46,9 @@ class SharedEditorResources(
 
     private val revisionGen = AtomicLong(0L)
     private val dirtyPages = ConcurrentHashMap<String, DirtyPageEntry>()
-    private val inFlightDetachedSaves = ConcurrentHashMap<String, AtomicInteger>()
+    private val inFlightSaveRevisions = ConcurrentHashMap<String, MutableSet<Long>>()
     private val lastSavedRevisions = ConcurrentHashMap<String, Long>()
+    private val latestStoredRefs = ConcurrentHashMap<String, String>()
     private val contentStamps = ConcurrentHashMap<String, String>()
     private val supersededStamps = ConcurrentHashMap<String, MutableSet<String>>()
     private val lastSavedFingerprints = ConcurrentHashMap<String, String>()
@@ -46,16 +63,18 @@ class SharedEditorResources(
     @OptIn(ExperimentalCoroutinesApi::class)
     val idleWarmupDispatcher = Dispatchers.Default.limitedParallelism(1)
 
-    private val _liveUpdates = MutableSharedFlow<LivePageUpdate>(extraBufferCapacity = 64)
+    private val _liveUpdates = MutableSharedFlow<LivePageUpdate>(
+        extraBufferCapacity = 256,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     val liveUpdates: SharedFlow<LivePageUpdate> = _liveUpdates.asSharedFlow()
 
     val contentCache = WeightedPageContentCache(
         maxBytes = maxContentBytes,
         onEvicted = { pageId, _ ->
-            val dirty = dirtyPages.remove(pageId)
-            if (dirty != null) {
-                beginDetachedSave(pageId)
-                onEvictDirtyPage(dirty.notebookId, pageId, dirty.content)
+            val dirty = dirtyPages[pageId]
+            if (dirty != null && beginSave(pageId, dirty.revision)) {
+                onEvictDirtyPage(dirty.notebookId, pageId, dirty.content, dirty.revision)
             }
         },
         isProtectedOnPut = ::isDirtyOrSaving
@@ -141,8 +160,12 @@ class SharedEditorResources(
         notebookId: String,
         pageId: String,
         content: PageContent,
-        sourcePaneId: String
+        sourcePaneId: String,
+        previousContentJson: String? = null
     ): Long {
+        if (previousContentJson != null) {
+            contentStamps.putIfAbsent(pageId, PageBinaryCache.computeContentStamp(previousContentJson))
+        }
         val revision = revisionGen.incrementAndGet()
         dirtyPages[pageId] = DirtyPageEntry(notebookId, pageId, content, revision)
         contentCache.put(pageId, content)
@@ -167,21 +190,20 @@ class SharedEditorResources(
         pageId: String,
         storedJson: String,
         savedContent: PageContent,
-        savedRevision: Long?,
+        savedRevision: Long,
         fingerprint: String
     ) {
-        if (savedRevision != null) {
-            var isStale = false
-            lastSavedRevisions.compute(pageId) { _, prev ->
-                if (prev != null && prev >= savedRevision) {
-                    isStale = true
-                    prev
-                } else {
-                    savedRevision
-                }
+        var isStale = false
+        lastSavedRevisions.compute(pageId) { _, prev ->
+            if (prev != null && prev >= savedRevision) {
+                isStale = true
+                prev
+            } else {
+                savedRevision
             }
-            if (isStale) return
         }
+        if (isStale) return
+        latestStoredRefs[pageId] = storedJson
         val newStamp = PageBinaryCache.computeContentStamp(storedJson)
         val previousStamp = contentStamps.put(pageId, newStamp)
         supersededStamps.compute(pageId) { _, existing ->
@@ -199,7 +221,7 @@ class SharedEditorResources(
         dirtyPages.compute(pageId) { _, existing ->
             when {
                 existing == null -> null
-                savedRevision == null || existing.revision == savedRevision -> null
+                existing.revision == savedRevision -> null
                 else -> {
                     superseded = true
                     existing
@@ -211,6 +233,12 @@ class SharedEditorResources(
         }
     }
 
+    fun latestPersistedContentJson(pageId: String): String? = latestStoredRefs[pageId]
+
+    fun clearSupersededStamps(pageId: String) {
+        supersededStamps.remove(pageId)
+    }
+
     fun snapshotDirtyForNotebook(notebookId: String): List<DirtyPageEntry> =
         dirtyPages.values.filter { it.notebookId == notebookId }
 
@@ -220,19 +248,36 @@ class SharedEditorResources(
         }
     }
 
-    fun beginDetachedSave(pageId: String) {
-        inFlightDetachedSaves.computeIfAbsent(pageId) { AtomicInteger(0) }.incrementAndGet()
+    fun beginSave(pageId: String, revision: Long): Boolean {
+        var claimed = false
+        inFlightSaveRevisions.compute(pageId) { _, existing ->
+            val lastSaved = lastSavedRevisions[pageId]
+            if (lastSaved != null && revision <= lastSaved) {
+                claimed = false
+                existing
+            } else if (existing != null && existing.any { it >= revision }) {
+                claimed = false
+                existing
+            } else {
+                val set = existing ?: ConcurrentHashMap.newKeySet()
+                set.add(revision)
+                claimed = true
+                set
+            }
+        }
+        return claimed
     }
 
-    fun endDetachedSave(pageId: String) {
-        inFlightDetachedSaves.computeIfPresent(pageId) { _, count ->
-            if (count.decrementAndGet() <= 0) null else count
+    fun endSave(pageId: String, revision: Long) {
+        inFlightSaveRevisions.computeIfPresent(pageId) { _, set ->
+            set.remove(revision)
+            set.takeIf { it.isNotEmpty() }
         }
     }
 
     fun isDirty(pageId: String): Boolean = dirtyPages.containsKey(pageId)
 
-    fun hasInFlightSave(pageId: String): Boolean = (inFlightDetachedSaves[pageId]?.get() ?: 0) > 0
+    fun hasInFlightSave(pageId: String): Boolean = inFlightSaveRevisions[pageId]?.isNotEmpty() == true
 
     fun isDirtyOrSaving(pageId: String): Boolean = isDirty(pageId) || hasInFlightSave(pageId)
 
@@ -244,7 +289,9 @@ class SharedEditorResources(
 
     fun removePage(pageId: String) {
         dirtyPages.remove(pageId)
+        inFlightSaveRevisions.remove(pageId)
         lastSavedRevisions.remove(pageId)
+        latestStoredRefs.remove(pageId)
         contentStamps.remove(pageId)
         supersededStamps.remove(pageId)
         lastSavedFingerprints.remove(pageId)

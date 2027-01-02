@@ -39,6 +39,15 @@ object DocumentSyncUndoLogic {
         return current.sameContentAs(disk) && current.revision != disk.revision
     }
 
+    fun shouldEnqueueSaveOnLeave(
+        hasDocument: Boolean,
+        hasPendingLocalEdits: Boolean,
+        dirtyGeneration: Long,
+        lastSavedGeneration: Long,
+        lastEnqueuedSaveGeneration: Long
+    ): Boolean = hasDocument && hasPendingLocalEdits &&
+        dirtyGeneration > maxOf(lastSavedGeneration, lastEnqueuedSaveGeneration)
+
     fun trimHistory(history: ArrayDeque<TextDocument>) {
         while (history.size > MAX_HISTORY_SNAPSHOTS || (history.size > 1 && history.sumOf { d ->
                 d.blocks.sumOf { it.text.length + it.columns.sumOf { c -> c.length } }
@@ -654,9 +663,16 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
                             revision = UUID.randomUUID().toString(),
                             updatedAt = System.currentTimeMillis()
                         )
-                        store.enqueueSave(updatedDoc)
                         if (stillOpenAndHasBlock) {
+                            dirtyGeneration++
+                            val gen = dirtyGeneration
+                            lastEnqueuedSaveGeneration = gen
                             document = updatedDoc
+                            store.enqueueSave(updatedDoc) {
+                                lastSavedGeneration = maxOf(lastSavedGeneration, gen)
+                            }
+                        } else {
+                            store.enqueueSave(updatedDoc)
                         }
                     }
                     stillOpenAndHasBlock -> {
@@ -736,20 +752,29 @@ class DocumentViewModel(private val context: Context, val store: DocumentStore) 
         }
     }
     fun leave() {
-        val snapshotBeforeLeave = if (recorder != null) document else null
-        stopRecording(forLeaveDocSnapshot = snapshotBeforeLeave)
-        stopPlayback()
+        val currentDoc = document
+        val snapshotBeforeLeave = if (recorder != null) currentDoc else null
         val needsSave = hasPendingLocalEdits()
-        saveJob?.cancel()
         val gen = dirtyGeneration
-        document?.let {
+        saveJob?.cancel()
+        currentDoc?.let {
             positions[it.id] = scrollIndex to focusId
             store.syncPrefs.edit().putInt("scroll-${it.id}", scrollIndex).putString("focus-${it.id}", focusId).apply()
-            if (snapshotBeforeLeave == null && needsSave && gen > maxOf(lastSavedGeneration, lastEnqueuedSaveGeneration)) {
+            if (
+                DocumentSyncUndoLogic.shouldEnqueueSaveOnLeave(
+                    hasDocument = true,
+                    hasPendingLocalEdits = needsSave,
+                    dirtyGeneration = gen,
+                    lastSavedGeneration = lastSavedGeneration,
+                    lastEnqueuedSaveGeneration = lastEnqueuedSaveGeneration
+                )
+            ) {
                 lastEnqueuedSaveGeneration = gen
                 store.enqueueSave(it) { lastSavedGeneration = maxOf(lastSavedGeneration, gen) }
             }
         }
+        stopRecording(forLeaveDocSnapshot = snapshotBeforeLeave)
+        stopPlayback()
     }
     fun dispose() {
         leave()

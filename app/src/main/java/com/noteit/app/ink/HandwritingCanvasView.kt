@@ -157,9 +157,14 @@ internal class PagePendingStrokeBuffer {
         pageKey: String,
         incoming: PageContent,
         current: PageContent,
-        versionChanged: Boolean
+        versionChanged: Boolean,
+        isAuthoritativeReset: Boolean = false
     ): PageContent {
         val bucket = byPage[pageKey] ?: return incoming
+        if (isAuthoritativeReset) {
+            byPage.remove(pageKey)
+            return incoming
+        }
         if (bucket.isNotEmpty() && incoming.strokes.isNotEmpty()) {
             val committedIds = incoming.strokes.mapTo(HashSet(incoming.strokes.size)) { it.id }
             bucket.keys.removeAll(committedIds)
@@ -214,6 +219,34 @@ internal fun partitionFinishedStrokesByPage(
         otherGrouped.values.map { (target, list) -> PageStrokeBatch(target, list) }
     }
     return currentStrokes to otherBatches
+}
+
+internal fun mergeEraseResultWithConcurrentStrokes(
+    snapshotStrokes: List<InkStroke>,
+    erasedStrokes: List<InkStroke>,
+    currentStrokes: List<InkStroke>
+): List<InkStroke> {
+    if (currentStrokes === snapshotStrokes) return erasedStrokes
+    val snapshotIds = snapshotStrokes.mapTo(HashSet(snapshotStrokes.size)) { it.id }
+    val concurrentAdditions = currentStrokes.filter { it.id !in snapshotIds }
+    if (concurrentAdditions.isEmpty()) return erasedStrokes
+    val erasedIds = erasedStrokes.mapTo(HashSet(erasedStrokes.size)) { it.id }
+    val toPreserve = concurrentAdditions.filter { it.id !in erasedIds }
+    return if (toPreserve.isEmpty()) erasedStrokes else erasedStrokes + toPreserve
+}
+
+internal fun mergeEraseResultWithConcurrentShapes(
+    snapshotShapes: List<CanvasShape>,
+    erasedShapes: List<CanvasShape>,
+    currentShapes: List<CanvasShape>
+): List<CanvasShape> {
+    if (currentShapes === snapshotShapes) return erasedShapes
+    val snapshotIds = snapshotShapes.mapTo(HashSet(snapshotShapes.size)) { it.id }
+    val concurrentAdditions = currentShapes.filter { it.id !in snapshotIds }
+    if (concurrentAdditions.isEmpty()) return erasedShapes
+    val erasedIds = erasedShapes.mapTo(HashSet(erasedShapes.size)) { it.id }
+    val toPreserve = concurrentAdditions.filter { it.id !in erasedIds }
+    return if (toPreserve.isEmpty()) erasedShapes else erasedShapes + toPreserve
 }
 
 private data class ActiveInkMeta(
@@ -307,6 +340,9 @@ class HandwritingCanvasView(context: Context) : View(context) {
                         pendingStrokeBuffer.addAll(currentTarget.key, freshCurrent)
                         val updated = previous.copy(strokes = previous.strokes + freshCurrent)
                         pageContent = updated
+                        pendingEraseSnapshot = pendingEraseSnapshot?.let { snap ->
+                            snap.copy(strokes = snap.strokes + freshCurrent)
+                        }
                         mutatedAny = true
                         onContentMutated?.invoke(previous, updated)
                     }
@@ -337,6 +373,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     private var eraserExecutor = newEraserExecutor()
     private val pendingEraseSegments = mutableListOf<EraserSegment>()
+    private var inFlightEraseSegments: List<EraserSegment> = emptyList()
     private var eraseGestureGeneration = 0L
     private var eraseJobInFlight = false
     private var eraseFinishPending = false
@@ -363,6 +400,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
     // Content & tool state
     private var pageContent = PageContent()
     private var contentVersion = -1L
+    private var lastDiscardPendingToken = 0L
     private var toolConfig = CanvasToolConfig()
     private var activeSelection = SelectionSet()
     private var selectedBlockId: String? = null
@@ -965,13 +1003,18 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
     }
 
-    fun setContent(content: PageContent, version: Long) {
+    fun setContent(content: PageContent, version: Long, discardPendingToken: Long = lastDiscardPendingToken) {
         if (!lastSetPagesAccepted) return
+        val isAuthoritativeReset = discardPendingToken != lastDiscardPendingToken
+        if (isAuthoritativeReset) {
+            lastDiscardPendingToken = discardPendingToken
+        }
         val resolvedContent = pendingStrokeBuffer.reconcileContent(
             pageKey = currentPageTarget().key,
             incoming = content,
             current = pageContent,
-            versionChanged = version != contentVersion
+            versionChanged = version != contentVersion,
+            isAuthoritativeReset = isAuthoritativeReset
         )
 
         // Avoid redundant rebuild when EditorViewModel echoes back the stroke we just rendered
@@ -979,7 +1022,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             contentVersion = version
             return
         }
-        if (version == contentVersion) return
+        if (version == contentVersion && !isAuthoritativeReset) return
         if (contentVersion != -1L) {
             lockActivePageForEditing(invalidateIfNewlyLocked = false)
         }
@@ -1063,18 +1106,177 @@ class HandwritingCanvasView(context: Context) : View(context) {
         invalidate()
     }
 
+    @OptIn(ExperimentalInkHandoffApi::class)
+    private fun flushActiveWetInkSynchronously() {
+        snapHandler.removeCallbacks(snapRunnable)
+        val snapped = snappedPreviewShape
+        if (snapped != null) {
+            snappedPreviewShape = null
+            activeWetStrokeId?.let { wetId ->
+                activeInkMeta.remove(wetId)
+                runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
+                activeWetStrokeId = null
+            }
+            activePoints.clear()
+            predictedPoints.clear()
+            clearLiveLayer()
+            val previous = pageContent
+            val updated = previous.copy(shapes = previous.shapes + snapped)
+            pageContent = updated
+            onContentMutated?.invoke(previous, updated)
+            return
+        }
+
+        val wetView = inProgressStrokesView
+        if (wetView != null && InkRuntime.isAvailable && (activeWetStrokeId != null || activeInkMeta.isNotEmpty())) {
+            val pendingActiveId = activeWetStrokeId
+            val pendingActiveMeta = pendingActiveId?.let { activeInkMeta[it] }
+            val fallbackPoints = activePoints.toList()
+            runCatching { wetView.flush(200L, TimeUnit.MILLISECONDS, cancelAllInProgress = false) }
+            val remainingFinished = runCatching { wetView.getFinishedStrokes() }.getOrDefault(emptyMap())
+            if (remainingFinished.isNotEmpty()) {
+                wetStrokesFinishedListener.onStrokesFinished(remainingFinished)
+            }
+            if (pendingActiveId != null && activeInkMeta.remove(pendingActiveId) != null) {
+                runCatching { wetView.cancelStroke(pendingActiveId, null) }
+                if (fallbackPoints.isNotEmpty() && pendingActiveMeta != null) {
+                    val stroke = InkStroke(
+                        id = UUID.randomUUID().toString(),
+                        toolType = pendingActiveMeta.toolType,
+                        colorArgb = pendingActiveMeta.colorArgb,
+                        strokeWidth = pendingActiveMeta.strokeWidth,
+                        opacity = pendingActiveMeta.opacity,
+                        pressureSensitivity = pendingActiveMeta.pressureSensitivity,
+                        smoothing = pendingActiveMeta.smoothing,
+                        points = fallbackPoints
+                    )
+                    val target = PageStrokeTarget(pendingActiveMeta.pageIndex, pendingActiveMeta.pageId)
+                    val currentTarget = currentPageTarget()
+                    if (target.key == currentTarget.key) {
+                        val previous = pageContent
+                        pendingStrokeBuffer.addAll(currentTarget.key, listOf(stroke))
+                        val updated = previous.copy(strokes = previous.strokes + stroke)
+                        pageContent = updated
+                        pendingEraseSnapshot = pendingEraseSnapshot?.let { snap ->
+                            snap.copy(strokes = snap.strokes + stroke)
+                        }
+                        onContentMutated?.invoke(previous, updated)
+                    } else {
+                        pendingStrokeBuffer.addAll(target.key, listOf(stroke))
+                        onStrokesCommittedToPage?.invoke(target.pageIndex, target.pageId, listOf(stroke))
+                    }
+                }
+            }
+            activeWetStrokeId = null
+            activePoints.clear()
+            predictedPoints.clear()
+            clearLiveLayer()
+            return
+        }
+
+        if (activePoints.isNotEmpty()) {
+            val effectiveTool = latchedGestureTool ?: toolConfig.toolType
+            if (effectiveTool.isInkPen) {
+                val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
+                val committed = InkStroke(
+                    id = UUID.randomUUID().toString(),
+                    toolType = effectiveTool,
+                    colorArgb = toolConfig.colorArgb,
+                    strokeWidth = toolConfig.strokeWidth,
+                    opacity = toolConfig.opacity,
+                    pressureSensitivity = toolConfig.pressureSensitivity,
+                    smoothing = toolConfig.smoothing,
+                    points = activePoints.toList()
+                )
+                StrokeCanvasRenderer.getOrBuildStrokeGeometry(committed, isDarkPaper)
+                val previous = pageContent
+                pendingStrokeBuffer.addAll(currentPageTarget().key, listOf(committed))
+                val updated = previous.copy(strokes = previous.strokes + committed)
+                pageContent = updated
+                onContentMutated?.invoke(previous, updated)
+            }
+            activePoints.clear()
+            predictedPoints.clear()
+            clearLiveLayer()
+        }
+    }
+
+    private fun flushPendingEraseSynchronously() {
+        if (!eraseJobInFlight && !eraseFinishPending && pendingEraseSegments.isEmpty() &&
+            inFlightEraseSegments.isEmpty() && pendingEraseSnapshot == null
+        ) {
+            return
+        }
+        eraseGestureGeneration++
+        val remainingSegments = ArrayList<EraserSegment>(inFlightEraseSegments.size + pendingEraseSegments.size).apply {
+            addAll(inFlightEraseSegments)
+            addAll(pendingEraseSegments)
+        }
+        inFlightEraseSegments = emptyList()
+        pendingEraseSegments.clear()
+        eraseFinishPending = false
+        eraseJobInFlight = false
+        lastEraserPoint = null
+        if (remainingSegments.isNotEmpty()) {
+            val strokesSnapshot = pageContent.strokes
+            val shapesSnapshot = pageContent.shapes
+            val radius = toolConfig.eraserRadius
+            val hlOnly = toolConfig.eraseHighlighterOnly
+            val isDarkPaper = if (pdfBackgroundBitmap != null || currentPdfFile != null) pdfDarkMode else PaperColorPalette.isDarkPaper(paperColorHex)
+            val spatialCandidateMask = if (strokesSnapshot.size >= 32) {
+                val idx = ensureSpatialIndex(strokesSnapshot)
+                var sMinX = remainingSegments[0].x0; var sMaxX = sMinX
+                var sMinY = remainingSegments[0].y0; var sMaxY = sMinY
+                for (seg in remainingSegments) {
+                    if (seg.x0 < sMinX) sMinX = seg.x0
+                    if (seg.x1 < sMinX) sMinX = seg.x1
+                    if (seg.x0 > sMaxX) sMaxX = seg.x0
+                    if (seg.x1 > sMaxX) sMaxX = seg.x1
+                    if (seg.y0 < sMinY) sMinY = seg.y0
+                    if (seg.y1 < sMinY) sMinY = seg.y1
+                    if (seg.y0 > sMaxY) sMaxY = seg.y0
+                    if (seg.y1 > sMaxY) sMaxY = seg.y1
+                }
+                val pad = radius + 8f
+                idx.queryBoundsMask(sMinX - pad, sMinY - pad, sMaxX + pad, sMaxY + pad)
+            } else {
+                null
+            }
+            val result = if (toolConfig.eraserMode == EraserMode.PARTIAL) {
+                InkGeometryEraser.erasePartialStrokes(
+                    strokes = strokesSnapshot,
+                    shapes = shapesSnapshot,
+                    segments = remainingSegments,
+                    radius = radius,
+                    highlighterOnly = hlOnly,
+                    isDarkPaper = isDarkPaper,
+                    candidateMask = spatialCandidateMask
+                )
+            } else {
+                InkGeometryEraser.eraseWholeStrokes(
+                    strokes = strokesSnapshot,
+                    shapes = shapesSnapshot,
+                    segments = remainingSegments,
+                    radius = radius,
+                    highlighterOnly = hlOnly,
+                    isDarkPaper = isDarkPaper,
+                    candidateMask = spatialCandidateMask
+                )
+            }
+            if (result.changed) {
+                pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
+            }
+        }
+        val startSnap = pendingEraseSnapshot
+        pendingEraseSnapshot = null
+        if (startSnap != null && startSnap != pageContent) {
+            onContentMutated?.invoke(startSnap, pageContent)
+        }
+    }
+
     private fun finalizeOrCancelPageTransientWorkBeforeSwitch() {
         finishStyleGesture(cancel = false)
-        snapHandler.removeCallbacks(snapRunnable)
-        snappedPreviewShape = null
-        activeWetStrokeId?.let { wetId ->
-            activeInkMeta.remove(wetId)
-            runCatching { inProgressStrokesView?.cancelStroke(wetId, null) }
-            activeWetStrokeId = null
-        }
-        activePoints.clear()
-        predictedPoints.clear()
-        clearLiveLayer()
+        flushActiveWetInkSynchronously()
 
         if (isDraggingSelection || isScalingSelection) {
             isDraggingSelection = false
@@ -1092,19 +1294,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         }
         cancelFloatingBlockAndImageDrags()
 
-        if (eraseJobInFlight || eraseFinishPending || pendingEraseSegments.isNotEmpty() || pendingEraseSnapshot != null) {
-            eraseGestureGeneration++
-            pendingEraseSegments.clear()
-            eraseFinishPending = false
-            eraseJobInFlight = false
-            lastEraserPoint = null
-            val startSnap = pendingEraseSnapshot
-            pendingEraseSnapshot = null
-            if (startSnap != null && startSnap != pageContent) {
-                // Commit partial erase to the outgoing page before replacing pageContent.
-                onContentMutated?.invoke(startSnap, pageContent)
-            }
-        }
+        flushPendingEraseSynchronously()
     }
 
     fun setPages(
@@ -4508,6 +4698,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
             null
         }
 
+        inFlightEraseSegments = segments
         eraseJobInFlight = true
         try {
             eraserExecutor.execute {
@@ -4534,9 +4725,20 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
                 post {
                     eraseJobInFlight = false
+                    inFlightEraseSegments = emptyList()
                     if (gen != eraseGestureGeneration || targetPageKey != currentPageTarget().key) return@post
                     if (result.changed) {
-                        pageContent = pageContent.copy(strokes = result.strokes, shapes = result.shapes)
+                        val mergedStrokes = mergeEraseResultWithConcurrentStrokes(
+                            snapshotStrokes = strokesSnapshot,
+                            erasedStrokes = result.strokes,
+                            currentStrokes = pageContent.strokes
+                        )
+                        val mergedShapes = mergeEraseResultWithConcurrentShapes(
+                            snapshotShapes = shapesSnapshot,
+                            erasedShapes = result.shapes,
+                            currentShapes = pageContent.shapes
+                        )
+                        pageContent = pageContent.copy(strokes = mergedStrokes, shapes = mergedShapes)
                         invalidate()
                     }
                     if (pendingEraseSegments.isNotEmpty()) {
@@ -4547,6 +4749,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
                 }
             }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
+            inFlightEraseSegments = emptyList()
             eraseJobInFlight = false
         }
     }
@@ -4563,6 +4766,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
 
     private fun rollbackPendingErase() {
         eraseGestureGeneration++
+        inFlightEraseSegments = emptyList()
         pendingEraseSegments.clear()
         eraseFinishPending = false
         eraseJobInFlight = false
@@ -5068,14 +5272,16 @@ class HandwritingCanvasView(context: Context) : View(context) {
     }
 
     override fun onDetachedFromWindow() {
+        flushActiveWetInkSynchronously()
+        finishStyleGesture(cancel = false)
+        flushPendingEraseSynchronously()
         flushPendingFocusSync()
+        stopPanFling()
         cancelPagePress()
         resetPdfTextGestureState()
         StrokeCanvasRenderer.removeImageLoadedListener(imageLoadedListener)
         clearStylusHover()
-        snapHandler.removeCallbacks(snapRunnable)
-        snapHandler.removeCallbacks(blockLongPressRunnable)
-        clearDragScrollVelocity()
+        snapHandler.removeCallbacksAndMessages(null)
         stopEdgeAutoScroll()
         cancelFloatingBlockAndImageDrags()
         inProgressStrokesView?.removeFinishedStrokesListener(wetStrokesFinishedListener)
@@ -5083,6 +5289,7 @@ class HandwritingCanvasView(context: Context) : View(context) {
         pendingStrokeBuffer.clearAll()
         activeWetStrokeId = null
         eraseGestureGeneration++
+        inFlightEraseSegments = emptyList()
         pendingEraseSegments.clear()
         eraseJobInFlight = false
         eraseFinishPending = false
@@ -5172,6 +5379,7 @@ fun HandwritingCanvas(
     imageDir: File?,
     content: PageContent,
     contentVersion: Long,
+    discardPendingStrokesToken: Long = 0L,
     toolConfig: CanvasToolConfig,
     selection: SelectionSet,
     selectedBlockId: String? = null,
@@ -5255,7 +5463,7 @@ fun HandwritingCanvas(
             view.onMemoryTrimmed(memoryTrimGeneration)
             view.setToolConfig(toolConfig)
             if (pageAccepted) {
-                view.setContent(content, contentVersion)
+                view.setContent(content, contentVersion, discardPendingStrokesToken)
             }
             view.setSelection(selection)
             view.setSelectedBlockId(selectedBlockId)

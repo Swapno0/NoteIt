@@ -78,7 +78,10 @@ class GoogleDriveApiClient(
         .writeTimeout(60, TimeUnit.SECONDS)
         .build(),
     private val baseUrl: String = BASE_URL,
-    private val uploadUrl: String = UPLOAD_URL
+    private val uploadUrl: String = UPLOAD_URL,
+    private val retryDelayFn: (attempt: Int, retryAfterHeader: String?) -> Long = { attempt, header ->
+        computeRetryDelayMs(attempt, header)
+    }
 ) {
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = false }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
@@ -97,6 +100,9 @@ class GoogleDriveApiClient(
         const val SMALL_MULTIPART_UPLOAD_THRESHOLD_BYTES = 2L * 1024L * 1024L
         const val MAX_UPLOAD_SESSION_AGE_MS = 6L * 24L * 60L * 60L * 1000L
         const val DEFAULT_MAX_DOWNLOAD_BYTES = 32L * 1024L * 1024L
+        const val DEFAULT_MAX_FILE_DOWNLOAD_BYTES = 512L * 1024L * 1024L
+        const val MAX_PAGINATION_PAGES = 500
+        const val MAX_RECURSIVE_FOLDERS = 10_000
 
         internal fun isRetryableHttpCode(code: Int): Boolean =
             code == 429 || code == 500 || code == 502 || code == 503 || code == 504
@@ -226,7 +232,7 @@ class GoogleDriveApiClient(
             .post(json.encodeToString(meta).toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Create folder failed", res.code, body))
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
@@ -271,7 +277,7 @@ class GoogleDriveApiClient(
             .patch(bodyObj.toRequestBody(jsonMediaType))
             .build()
 
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             val body = res.body?.string().orEmpty()
             if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Update metadata failed", res.code, body))
             json.decodeFromString<DriveFileDto>(body).toRemoteItem()
@@ -288,10 +294,14 @@ class GoogleDriveApiClient(
 
             while (queue.isNotEmpty()) {
                 val parentId = queue.removeFirst()
-                val children = queryFiles(token, "'$parentId' in parents and trashed = false")
+                val children = queryFiles(token, "'${escapeQuery(parentId)}' in parents and trashed = false")
                 for (item in children) {
                     collected.add(item)
-                    if (item.mimeType == DriveSyncPlanner.MIME_FOLDER && !item.trashed && visited.add(item.id)) {
+                    if (item.mimeType == DriveSyncPlanner.MIME_FOLDER &&
+                        !item.trashed &&
+                        visited.size < MAX_RECURSIVE_FOLDERS &&
+                        visited.add(item.id)
+                    ) {
                         queue.add(item.id)
                     }
                 }
@@ -337,7 +347,7 @@ class GoogleDriveApiClient(
                 .url("$baseUrl/files/$existingFileId?fields=$FIELDS")
                 .header("Authorization", "Bearer $token")
                 .build()
-            httpClient.newCall(checkReq).execute().use { res ->
+            executeWithRetry(checkReq).use { res ->
                 val checkBody = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
                     throw DriveApiException(res.code, formatApiError("Could not verify remote revision", res.code, checkBody))
@@ -356,7 +366,7 @@ class GoogleDriveApiClient(
             reqBuilder.patch(multipartBody).build()
         }
 
-        httpClient.newCall(req).execute().use { res ->
+        executeWithRetry(req).use { res ->
             val body = res.body?.string().orEmpty()
             if (res.code == 412) {
                 throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
@@ -439,7 +449,7 @@ class GoogleDriveApiClient(
                         .header("Content-Range", "bytes */$totalSize")
                         .put(ByteArray(0).toRequestBody(mediaType))
                         .build()
-                    val probeResult = httpClient.newCall(probeReq).execute().use { res ->
+                    val probeResult = executeWithRetry(probeReq, canContinue = canContinue).use { res ->
                         when {
                             res.code == 308 -> {
                                 val rangeHeader = res.header("Range")
@@ -505,7 +515,7 @@ class GoogleDriveApiClient(
                 if (existingFileId != null && expectedRevision != null) {
                     val request = Request.Builder().url("$baseUrl/files/$existingFileId?fields=$FIELDS")
                         .header("Authorization", "Bearer $token").build()
-                    httpClient.newCall(request).execute().use { res ->
+                    executeWithRetry(request, canContinue = canContinue).use { res ->
                         val checkBody = res.body?.string().orEmpty()
                         if (!res.isSuccessful) {
                             throw DriveApiException(res.code, formatApiError("Could not verify remote revision", res.code, checkBody))
@@ -519,7 +529,7 @@ class GoogleDriveApiClient(
                 }
                 val initReq = if (existingFileId == null) initReqBuilder.post(initBody).build() else initReqBuilder.patch(initBody).build()
 
-                sessionUri = httpClient.newCall(initReq).execute().use { res ->
+                sessionUri = executeWithRetry(initReq, canContinue = canContinue).use { res ->
                     if (res.code == 412) {
                         throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
                     }
@@ -554,7 +564,7 @@ class GoogleDriveApiClient(
                     .header("Content-Range", "bytes */0")
                     .put(ByteArray(0).toRequestBody(mediaType))
                     .build()
-                return@withContext httpClient.newCall(req).execute().use { res ->
+                return@withContext executeWithRetry(req, canContinue = canContinue).use { res ->
                     val body = res.body?.string().orEmpty()
                     if (res.code == 412) {
                         throw DriveRevisionConflictException("Drive changed during sync. Retry to merge.")
@@ -594,7 +604,7 @@ class GoogleDriveApiClient(
                         .put(buffer.toRequestBody(mediaType, 0, bytesRead))
                         .build()
 
-                    val completedItem = httpClient.newCall(chunkReq).execute().use { res ->
+                    val completedItem = executeWithRetry(chunkReq, canContinue = canContinue).use { res ->
                         when {
                             res.code == 308 -> {
                                 val ackEnd = parseResumableRangeEnd(res.header("Range"))
@@ -703,8 +713,33 @@ class GoogleDriveApiClient(
                 StandardCopyOption.REPLACE_EXISTING
             )
         } catch (_: Exception) {
-            source.copyTo(dest, overwrite = true)
-            source.delete()
+            val parent = dest.parentFile ?: File(".")
+            if (!parent.exists()) parent.mkdirs()
+            val staged = File(parent, ".${dest.name}.${System.nanoTime()}.swap")
+            try {
+                source.inputStream().buffered().use { input ->
+                    FileOutputStream(staged).use { fos ->
+                        input.copyTo(fos)
+                        fos.flush()
+                        fos.fd.sync()
+                    }
+                }
+                try {
+                    Files.move(
+                        staged.toPath(),
+                        dest.toPath(),
+                        StandardCopyOption.REPLACE_EXISTING,
+                        StandardCopyOption.ATOMIC_MOVE
+                    )
+                } catch (_: Exception) {
+                    if (!staged.renameTo(dest)) {
+                        Files.move(staged.toPath(), dest.toPath(), StandardCopyOption.REPLACE_EXISTING)
+                    }
+                }
+                source.delete()
+            } finally {
+                if (staged.exists()) staged.delete()
+            }
         }
     }
 
@@ -715,7 +750,8 @@ class GoogleDriveApiClient(
         canContinue: () -> Boolean = { true },
         onProgressBytes: ((Long) -> Unit)? = null,
         resume: Boolean = false,
-        remoteVersion: String? = null
+        remoteVersion: String? = null,
+        maxBytes: Long = DEFAULT_MAX_FILE_DOWNLOAD_BYTES
     ): Boolean = withContext(Dispatchers.IO) {
         val parent = destFile.parentFile
         if (parent != null && !parent.exists()) parent.mkdirs()
@@ -756,7 +792,7 @@ class GoogleDriveApiClient(
                 var retryFromScratch = false
                 var fetchNextChunk = false
                 var completedVia416 = false
-                httpClient.newCall(reqBuilder.build()).execute().use { res ->
+                executeWithRetry(reqBuilder.build(), canContinue = canContinue).use { res ->
                     when {
                         res.code == 416 && resume && resumeOffset > 0L -> {
                             val serverTotal = parseUnsatisfiableRangeTotal(res.header("Content-Range"))
@@ -794,6 +830,12 @@ class GoogleDriveApiClient(
                             } else {
                                 val body = res.body ?: return@withContext false
                                 val bodyContentLen = body.contentLength().takeIf { it >= 0L }
+                                if (spec.totalLength != null && spec.totalLength > maxBytes) {
+                                    throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                                }
+                                if (bodyContentLen != null && resumeOffset + bodyContentLen > maxBytes) {
+                                    throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                                }
                                 onProgressBytes?.invoke(resumeOffset)
                                 var sessionBytes = 0L
                                 var lastReportedBytes = resumeOffset
@@ -804,8 +846,11 @@ class GoogleDriveApiClient(
                                             check(canContinue()) { "Download paused" }
                                             val n = input.read(buffer)
                                             if (n < 0) break
-                                            output.write(buffer, 0, n)
                                             sessionBytes += n
+                                            if (resumeOffset + sessionBytes > maxBytes) {
+                                                throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                                            }
+                                            output.write(buffer, 0, n)
                                             val totalBytes = resumeOffset + sessionBytes
                                             if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
                                                 lastReportedBytes = totalBytes
@@ -843,6 +888,9 @@ class GoogleDriveApiClient(
                         res.code == 200 -> {
                             val body = res.body ?: return@withContext false
                             val expectedBytes = body.contentLength().takeIf { it >= 0L }
+                            if (expectedBytes != null && expectedBytes > maxBytes) {
+                                throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                            }
                             resumeOffset = 0L
                             if (resume) {
                                 metaFile.writeText(resumeKey)
@@ -856,8 +904,11 @@ class GoogleDriveApiClient(
                                         check(canContinue()) { "Download paused" }
                                         val n = input.read(buffer)
                                         if (n < 0) break
-                                        output.write(buffer, 0, n)
                                         totalBytes += n
+                                        if (totalBytes > maxBytes) {
+                                            throw IOException("Remote file exceeds safe size limit ($maxBytes bytes)")
+                                        }
+                                        output.write(buffer, 0, n)
                                         if (onProgressBytes != null && totalBytes - lastReportedBytes >= reportStepBytes) {
                                             lastReportedBytes = totalBytes
                                             onProgressBytes(totalBytes)
@@ -911,14 +962,19 @@ class GoogleDriveApiClient(
         }
     }
 
-    private suspend fun executeWithRetry(request: Request, maxRetries: Int = 3): okhttp3.Response {
+    private suspend fun executeWithRetry(
+        request: Request,
+        maxRetries: Int = 3,
+        canContinue: () -> Boolean = { true }
+    ): okhttp3.Response {
         var attempt = 0
         while (true) {
+            if (attempt > 0) check(canContinue()) { "Drive request paused" }
             val res = httpClient.newCall(request).execute()
             if (!isRetryableHttpCode(res.code) || attempt >= maxRetries) {
                 return res
             }
-            val delayMs = computeRetryDelayMs(attempt, res.header("Retry-After"))
+            val delayMs = retryDelayFn(attempt, res.header("Retry-After"))
             res.close()
             attempt++
             delay(delayMs)
@@ -970,7 +1026,13 @@ class GoogleDriveApiClient(
         val changes = mutableListOf<AppDataChange>()
         var pageToken: String? = startPageToken
         var newStartToken: String? = null
+        val seenTokens = HashSet<String>()
+        var pageCount = 0
         do {
+            pageCount++
+            if (pageCount > MAX_PAGINATION_PAGES) {
+                throw IOException("Drive pagination exceeded maximum page limit ($MAX_PAGINATION_PAGES)")
+            }
             val encodedToken = URLEncoder.encode(pageToken, "UTF-8")
             val url = "$baseUrl/changes?pageToken=$encodedToken&spaces=appDataFolder&includeRemoved=true&pageSize=1000&fields=nextPageToken,newStartPageToken,changes(fileId,removed,file($FIELDS))"
             val req = Request.Builder()
@@ -988,7 +1050,11 @@ class GoogleDriveApiClient(
                         changes.add(AppDataChange(fileId = fileId, removed = ch.removed, file = ch.file?.toRemoteItem()))
                     }
                 }
-                pageToken = parsed.nextPageToken
+                val nextToken = parsed.nextPageToken
+                if (!nextToken.isNullOrBlank() && !seenTokens.add(nextToken)) {
+                    throw IOException("Drive pagination returned a repeating pageToken")
+                }
+                pageToken = nextToken
                 if (!parsed.newStartPageToken.isNullOrBlank()) {
                     newStartToken = parsed.newStartPageToken
                 }
@@ -1100,7 +1166,13 @@ class GoogleDriveApiClient(
     suspend fun listAppDataFiles(token: String): List<RemoteDriveItem> = withContext(Dispatchers.IO) {
         val results = mutableListOf<RemoteDriveItem>()
         var pageToken: String? = null
+        val seenTokens = HashSet<String>()
+        var pageCount = 0
         do {
+            pageCount++
+            if (pageCount > MAX_PAGINATION_PAGES) {
+                throw IOException("Drive pagination exceeded maximum page limit ($MAX_PAGINATION_PAGES)")
+            }
             val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
             val url = "$baseUrl/files?spaces=appDataFolder&pageSize=1000&fields=nextPageToken,files($FIELDS)$tokenParam"
             val req = Request.Builder()
@@ -1114,7 +1186,11 @@ class GoogleDriveApiClient(
                 if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("AppData query failed", res.code, body))
                 val parsed = json.decodeFromString<DriveFileListResponse>(body)
                 results.addAll(parsed.files.map { it.toRemoteItem() })
-                pageToken = parsed.nextPageToken
+                val nextToken = parsed.nextPageToken
+                if (!nextToken.isNullOrBlank() && !seenTokens.add(nextToken)) {
+                    throw IOException("Drive pagination returned a repeating pageToken")
+                }
+                pageToken = nextToken
             }
         } while (!pageToken.isNullOrBlank())
         results
@@ -1176,7 +1252,13 @@ class GoogleDriveApiClient(
     private suspend fun queryFiles(token: String, query: String): List<RemoteDriveItem> {
         val results = mutableListOf<RemoteDriveItem>()
         var pageToken: String? = null
+        val seenTokens = HashSet<String>()
+        var pageCount = 0
         do {
+            pageCount++
+            if (pageCount > MAX_PAGINATION_PAGES) {
+                throw IOException("Drive pagination exceeded maximum page limit ($MAX_PAGINATION_PAGES)")
+            }
             val encodedQ = URLEncoder.encode(query, "UTF-8")
             val tokenParam = if (pageToken != null) "&pageToken=${URLEncoder.encode(pageToken, "UTF-8")}" else ""
             val url = "$baseUrl/files?q=$encodedQ&pageSize=100&fields=nextPageToken,files($FIELDS)$tokenParam"
@@ -1191,7 +1273,11 @@ class GoogleDriveApiClient(
                 if (!res.isSuccessful) throw DriveApiException(res.code, formatApiError("Drive query failed", res.code, body))
                 val parsed = json.decodeFromString<DriveFileListResponse>(body)
                 results.addAll(parsed.files.map { it.toRemoteItem() })
-                pageToken = parsed.nextPageToken
+                val nextToken = parsed.nextPageToken
+                if (!nextToken.isNullOrBlank() && !seenTokens.add(nextToken)) {
+                    throw IOException("Drive pagination returned a repeating pageToken")
+                }
+                pageToken = nextToken
             }
         } while (!pageToken.isNullOrBlank())
         return results

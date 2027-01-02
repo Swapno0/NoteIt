@@ -96,8 +96,10 @@ fun SettingsScreen(
 
     LaunchedEffect(updateState) {
         val ready = updateState as? UpdateCheckState.ReadyToInstall ?: return@LaunchedEffect
-        if (viewModel.canInstallPackages()) {
-            runCatching { context.startActivity(viewModel.createInstallIntent(ready.apkFile)) }
+        if (!ready.autoPromptConsumed && viewModel.canInstallPackages()) {
+            if (viewModel.consumeAutoInstallPrompt(ready.apkFile)) {
+                runCatching { context.startActivity(viewModel.createInstallIntent(ready.apkFile)) }
+            }
         }
     }
 
@@ -492,6 +494,7 @@ fun SettingsScreen(
                                 }
                             }
                             Button(onClick = {
+                                viewModel.consumeAutoInstallPrompt(u.apkFile)
                                 val intent = if (viewModel.canInstallPackages()) {
                                     viewModel.createInstallIntent(u.apkFile)
                                 } else {

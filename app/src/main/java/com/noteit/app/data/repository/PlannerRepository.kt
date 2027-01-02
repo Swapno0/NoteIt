@@ -184,17 +184,25 @@ class PlannerRepository(
             val now = System.currentTimeMillis()
             val oldSchema = PlannerSerializer.decodeSchemaStrict(existing.schemaJson)
             val oldPropIds = oldSchema.properties.mapTo(HashSet()) { it.id }
+            val oldPropsById = oldSchema.properties.associateBy { it.id }
             val transformed = transform(oldSchema)
             val rawOrderedProps = transformed.properties.mapIndexed { idx, p -> p.copy(sortOrder = idx) }
             val validPropIds = rawOrderedProps.mapTo(HashSet()) { it.id }
             val orderedProps = rawOrderedProps.map { prop ->
-                if (prop.type == PropertyType.DUE_COUNTDOWN &&
-                    prop.targetDatePropertyId != null &&
-                    prop.targetDatePropertyId !in validPropIds
+                val prev = oldPropsById[prop.id]
+                val currentOptIds = prop.options.mapTo(HashSet()) { it.id }
+                val removedOptIds = prev?.options.orEmpty()
+                    .map { it.id }
+                    .filterTo(HashSet()) { it !in currentOptIds }
+                val nextDeletedOpts = (prev?.deletedOptionIds.orEmpty() + prop.deletedOptionIds + removedOptIds) - currentOptIds
+                val sanitized = prop.copy(deletedOptionIds = nextDeletedOpts)
+                if (sanitized.type == PropertyType.DUE_COUNTDOWN &&
+                    sanitized.targetDatePropertyId != null &&
+                    sanitized.targetDatePropertyId !in validPropIds
                 ) {
-                    prop.copy(targetDatePropertyId = null)
+                    sanitized.copy(targetDatePropertyId = null)
                 } else {
-                    prop
+                    sanitized
                 }
             }
             val addedPropIds = orderedProps.map { it.id }.filter { it !in oldPropIds }
@@ -257,15 +265,10 @@ class PlannerRepository(
             val oldPrimaryDatePropId = oldSchema.properties.firstOrNull { it.type == PropertyType.DATE }?.id
             val newPrimaryDatePropId = orderedProps.firstOrNull { it.type == PropertyType.DATE }?.id
             val updatedRows = if (oldPrimaryDatePropId != newPrimaryDatePropId) {
-                rowDao.getActiveByDatabase(databaseId).map { row ->
+                rowDao.getActiveByDatabase(databaseId).mapNotNull { row ->
                     val props = PlannerSerializer.decodePropsStrict(row.propsJson)
                     val dateCell = newPrimaryDatePropId?.let { props[it] }
-                    row.copy(
-                        primaryDateEpochDay = dateCell?.dateEpochDay,
-                        primaryEndDateEpochDay = dateCell?.endDateEpochDay,
-                        primaryStartTimeMinutes = dateCell?.startTimeMinutes,
-                        primaryEndTimeMinutes = dateCell?.endTimeMinutes
-                    )
+                    reindexPrimaryDateRow(row, dateCell, now)
                 }
             } else {
                 emptyList()
@@ -683,13 +686,31 @@ class PlannerRepository(
     suspend fun updateCalendarEvent(event: CalendarEventEntity) {
         val safeEnd = maxOf(event.startDateEpochDay, event.endDateEpochDay)
         db.withTransaction {
+            val now = System.currentTimeMillis()
+            val existing = eventDao.getById(event.id)
+            val oldSpec = existing?.let { RecurrenceSpec.parse(it.recurrenceRule) }
+            val newSpec = RecurrenceSpec.parse(event.recurrenceRule)
+            val finalRule = if (existing != null && oldSpec != null && newSpec.isRepeating) {
+                val untilChanged = newSpec.untilEpochDay != oldSpec.untilEpochDay || newSpec.rule != oldSpec.rule
+                when {
+                    untilChanged -> newSpec.copy(
+                        untilUpdatedAt = maxOf(now, (oldSpec.untilUpdatedAt ?: 0L) + 1L)
+                    ).encode()
+                    newSpec.untilUpdatedAt == null && oldSpec.untilUpdatedAt != null ->
+                        newSpec.copy(untilUpdatedAt = oldSpec.untilUpdatedAt).encode()
+                    else -> event.recurrenceRule
+                }
+            } else {
+                event.recurrenceRule
+            }
             eventDao.upsert(
                 event.copy(
                     title = event.title.trim().ifEmpty { "Untitled Event" },
                     endDateEpochDay = safeEnd,
                     startTimeMinutes = if (event.isAllDay) null else event.startTimeMinutes,
                     endTimeMinutes = if (event.isAllDay) null else event.endTimeMinutes,
-                    updatedAt = System.currentTimeMillis()
+                    recurrenceRule = finalRule,
+                    updatedAt = now
                 )
             )
             syncMeta?.markCalendarDirty()
@@ -712,15 +733,16 @@ class PlannerRepository(
     ) {
         val changed = db.withTransaction {
             val existing = eventDao.getById(id) ?: return@withTransaction false
+            val now = System.currentTimeMillis()
             val spec = com.noteit.app.model.RecurrenceSpec.parse(existing.recurrenceRule)
             val updatedSpec = PlannerEngine.applyRecurringDelete(
                 startEpochDay = existing.startDateEpochDay,
                 endEpochDay = existing.endDateEpochDay,
                 spec = spec,
                 occurrenceStartEpochDay = occurrenceStartEpochDay,
-                scope = scope
+                scope = scope,
+                nowMs = now
             )
-            val now = System.currentTimeMillis()
             if (updatedSpec == null) {
                 eventDao.markDeleted(id, now)
             } else {
@@ -928,6 +950,31 @@ class PlannerRepository(
     )
 
     companion object {
+        internal fun reindexPrimaryDateRow(
+            row: DatabaseRowEntity,
+            dateCell: CellValue?,
+            now: Long
+        ): DatabaseRowEntity? {
+            val nextStart = dateCell?.dateEpochDay
+            val nextEnd = dateCell?.endDateEpochDay
+            val nextStartMin = dateCell?.startTimeMinutes
+            val nextEndMin = dateCell?.endTimeMinutes
+            if (row.primaryDateEpochDay == nextStart &&
+                row.primaryEndDateEpochDay == nextEnd &&
+                row.primaryStartTimeMinutes == nextStartMin &&
+                row.primaryEndTimeMinutes == nextEndMin
+            ) {
+                return null
+            }
+            return row.copy(
+                primaryDateEpochDay = nextStart,
+                primaryEndDateEpochDay = nextEnd,
+                primaryStartTimeMinutes = nextStartMin,
+                primaryEndTimeMinutes = nextEndMin,
+                updatedAt = maxOf(now, row.updatedAt + 1L)
+            )
+        }
+
         internal fun planDatabaseRowUpsert(
             existingLocalRows: List<DatabaseRowSyncRecord>,
             mergedIncomingRows: List<DatabaseRowSyncRecord>

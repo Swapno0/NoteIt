@@ -189,6 +189,7 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         val container = (application as NoteItApplication).container
         container.refreshTodayDate()
+        container.driveSyncManager.onAppForeground()
         container.driveSyncManager.requestForegroundSync()
     }
 

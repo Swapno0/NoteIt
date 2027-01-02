@@ -717,6 +717,7 @@ fun EditorScreen(
                                 imageDir = viewModel.imageDir,
                                 content = state.currentContent,
                                 contentVersion = state.contentVersion,
+                                discardPendingStrokesToken = state.discardPendingStrokesToken,
                                 toolConfig = alignment.tool(state.toolConfig),
                                 selection = state.activeSelection,
                                 selectedBlockId = state.selectedBlockId,
@@ -1244,7 +1245,12 @@ fun EditorScreen(
                                     }
                                 },
                                 onReferenceLinkClicked = ::openReferenceInPrimary,
-                                onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
+                                onMirrorBlockToPrimary = { block ->
+                                    viewModel.mirrorBlockFromSecondaryToPrimary(
+                                        block = block,
+                                        onAttachSyncGroupInSecondary = secondaryVm::attachSyncGroupToBlockOnCurrentPage
+                                    )
+                                },
                                 onToggleMode = viewModel::toggleSecondaryMode,
                                 onToggleMinimize = viewModel::toggleSecondaryMinimized,
                                 onClose = viewModel::closeSecondaryNote,
@@ -1311,7 +1317,12 @@ fun EditorScreen(
                                         }
                                     },
                                     onReferenceLinkClicked = ::openReferenceInPrimary,
-                                    onMirrorBlockToPrimary = viewModel::mirrorBlockFromSecondaryToPrimary,
+                                    onMirrorBlockToPrimary = { block ->
+                                        viewModel.mirrorBlockFromSecondaryToPrimary(
+                                            block = block,
+                                            onAttachSyncGroupInSecondary = secondaryVm::attachSyncGroupToBlockOnCurrentPage
+                                        )
+                                    },
                                     onToggleMode = viewModel::toggleSecondaryMode,
                                     onToggleMinimize = viewModel::toggleSecondaryMinimized,
                                     onClose = viewModel::closeSecondaryNote,
@@ -1584,7 +1595,6 @@ fun EditorScreen(
             onSelectNotebook = { id ->
                 showOpenTabPicker = false
                 if (id != state.notebook?.id) {
-                    viewModel.flushSaveImmediately()
                     onSwitchTab(id, com.noteit.app.model.EditorTabKind.NOTEBOOK)
                 }
             }

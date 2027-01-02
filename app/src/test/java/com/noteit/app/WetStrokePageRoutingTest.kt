@@ -2,9 +2,13 @@ package com.noteit.app
 
 import com.noteit.app.ink.PagePendingStrokeBuffer
 import com.noteit.app.ink.PageStrokeTarget
+import com.noteit.app.ink.mergeEraseResultWithConcurrentShapes
+import com.noteit.app.ink.mergeEraseResultWithConcurrentStrokes
 import com.noteit.app.ink.partitionFinishedStrokesByPage
+import com.noteit.app.model.CanvasShape
 import com.noteit.app.model.InkStroke
 import com.noteit.app.model.PageContent
+import com.noteit.app.model.ShapeType
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import org.junit.Assert.assertEquals
@@ -101,5 +105,75 @@ class WetStrokePageRoutingTest {
         // Once committed, s0 is pruned and not duplicated.
         val p0AfterCommit = buffer.mergeForPage("p0", PageContent(strokes = listOf(committedA, s0)))
         assertEquals(listOf("committed-a", "s0"), p0AfterCommit.strokes.map { it.id })
+    }
+
+    @Test
+    fun authoritativeResetPreventsSingleStrokeUndoResurrection() {
+        val buffer = PagePendingStrokeBuffer()
+        val s1 = stroke("s1")
+        val s2 = stroke("s2")
+        val s3 = stroke("s3")
+        val otherPageStroke = stroke("other")
+
+        buffer.addAll("p-empty", listOf(s1))
+        buffer.addAll("p-other", listOf(otherPageStroke))
+
+        // Empty page -> draw 1 stroke -> undo: incoming is empty, must NOT resurrect s1.
+        val undoneToEmpty = buffer.reconcileContent(
+            pageKey = "p-empty",
+            incoming = PageContent(),
+            current = PageContent(strokes = listOf(s1)),
+            versionChanged = true,
+            isAuthoritativeReset = true
+        )
+        assertTrue(undoneToEmpty.strokes.isEmpty())
+        assertTrue(!buffer.hasPendingForPage("p-empty"))
+
+        // 2 strokes -> draw 1 stroke -> undo: incoming has 2 strokes, must NOT resurrect s3.
+        buffer.addAll("p-two", listOf(s3))
+        val undoneToTwo = buffer.reconcileContent(
+            pageKey = "p-two",
+            incoming = PageContent(strokes = listOf(s1, s2)),
+            current = PageContent(strokes = listOf(s1, s2, s3)),
+            versionChanged = true,
+            isAuthoritativeReset = true
+        )
+        assertEquals(listOf("s1", "s2"), undoneToTwo.strokes.map { it.id })
+        assertTrue(!buffer.hasPendingForPage("p-two"))
+
+        // Another page's pending buffer remains untouched.
+        assertTrue(buffer.hasPendingForPage("p-other"))
+    }
+
+    @Test
+    fun mergeEraseResultPreservesConcurrentStrokesAndShapesWithoutDuplicates() {
+        val s1 = stroke("s1")
+        val s2 = stroke("s2")
+        val sNew = stroke("s-new")
+
+        val mergedStrokes = mergeEraseResultWithConcurrentStrokes(
+            snapshotStrokes = listOf(s1, s2),
+            erasedStrokes = listOf(s1),
+            currentStrokes = listOf(s1, s2, sNew)
+        )
+        assertEquals(listOf("s1", "s-new"), mergedStrokes.map { it.id })
+
+        // Already present in erasedStrokes -> not duplicated.
+        val mergedNoDup = mergeEraseResultWithConcurrentStrokes(
+            snapshotStrokes = listOf(s1),
+            erasedStrokes = listOf(s1, sNew),
+            currentStrokes = listOf(s1, sNew)
+        )
+        assertEquals(listOf("s1", "s-new"), mergedNoDup.map { it.id })
+
+        val sh1 = CanvasShape("sh1", ShapeType.RECTANGLE, 0f, 0f, 10f, 10f, 0xFF000000, strokeWidth = 2f, opacity = 1f)
+        val sh2 = CanvasShape("sh2", ShapeType.RECTANGLE, 10f, 10f, 20f, 20f, 0xFF000000, strokeWidth = 2f, opacity = 1f)
+        val shNew = CanvasShape("sh-new", ShapeType.OVAL, 20f, 20f, 30f, 30f, 0xFF000000, strokeWidth = 2f, opacity = 1f)
+        val mergedShapes = mergeEraseResultWithConcurrentShapes(
+            snapshotShapes = listOf(sh1, sh2),
+            erasedShapes = listOf(sh1),
+            currentShapes = listOf(sh1, sh2, shNew)
+        )
+        assertEquals(listOf("sh1", "sh-new"), mergedShapes.map { it.id })
     }
 }

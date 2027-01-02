@@ -119,9 +119,14 @@ object DocumentFolderLogic {
             val existing = merged[incoming.id]
             when {
                 existing == null -> merged[incoming.id] = incoming
+                existing.isDeleted && incoming.isDeleted ->
+                    merged[incoming.id] = (if (incoming.updatedAt >= existing.updatedAt) incoming else existing)
+                        .copy(isDeleted = true, updatedAt = maxOf(existing.updatedAt, incoming.updatedAt))
+                existing.isDeleted ->
+                    merged[incoming.id] = existing.copy(isDeleted = true, updatedAt = maxOf(existing.updatedAt, incoming.updatedAt))
+                incoming.isDeleted ->
+                    merged[incoming.id] = incoming.copy(isDeleted = true, updatedAt = maxOf(existing.updatedAt, incoming.updatedAt))
                 incoming.updatedAt > existing.updatedAt -> merged[incoming.id] = incoming
-                incoming.updatedAt == existing.updatedAt && incoming.isDeleted && !existing.isDeleted ->
-                    merged[incoming.id] = incoming
             }
         }
         val activeFolders = merged.values.filterNot { it.isDeleted }
@@ -238,6 +243,21 @@ class DocumentFolderStore(context: Context) {
             mutex.withLock { writeLocked(merged) }
             if (notify) onChanged()
         }
+
+    suspend fun mergeAndSaveRemote(
+        remote: DocumentFoldersPayload,
+        notify: Boolean = false
+    ): Pair<Boolean, DocumentFoldersPayload> = withContext(Dispatchers.IO) {
+        val result = mutex.withLock {
+            val current = readLockedStrict()
+            val merged = DocumentFolderLogic.mergePayloads(current, remote)
+            val changed = merged != current
+            if (changed) writeLocked(merged)
+            changed to merged
+        }
+        if (result.first && notify) onChanged()
+        result
+    }
 
     suspend fun createFolder(
         name: String,

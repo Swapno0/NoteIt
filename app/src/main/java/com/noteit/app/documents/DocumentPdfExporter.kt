@@ -255,7 +255,7 @@ class DocumentPdfExporter(
                     blockBg = blockBg,
                     blockBorder = blockBorder
                 ) { x, y ->
-                    drawToggleTriangle(x + 2f, y + 4f, block.collapsed)
+                    drawToggleTriangle(x + 2f, y + 4f, collapsed = false)
                 }
                 TextBlockKind.DIVIDER -> {
                     ensureSpace(16f)
@@ -952,11 +952,11 @@ class DocumentPdfExporter(
         private const val AUDIO_BORDER = 0xFFCBD5E1.toInt()
 
         fun prepareBlocksForExport(blocks: List<TextBlock>): List<TextBlock> {
-            val visible = TextEditing.visible(blocks)
-            return if (visible.size > 1 && TextEditing.isTrailingBlankTextBlock(visible.last())) {
-                visible.dropLast(1)
+            val exportable = blocks.filterNot { it.kind == TextBlockKind.TABLE }
+            return if (exportable.size > 1 && TextEditing.isTrailingBlankTextBlock(exportable.last())) {
+                exportable.dropLast(1)
             } else {
-                visible
+                exportable
             }
         }
 

@@ -92,6 +92,7 @@ class NoteItApplication : Application() {
                     if (!file.isFile) return@forEach
                     val shouldDelete = when {
                         file.name.startsWith("sync_") && file.name.endsWith(".pdf") -> true
+                        file.name.startsWith("NoteIt-") && file.name.endsWith(".apk.tmp") -> true
                         file.name.startsWith("NoteIt-") && file.name.endsWith(".apk") -> {
                             val tag = file.name.removePrefix("NoteIt-").removeSuffix(".apk")
                             !AppVersionComparator.isNewer(tag, BuildConfig.VERSION_NAME)

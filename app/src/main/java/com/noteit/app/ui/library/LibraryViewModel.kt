@@ -21,6 +21,7 @@ import com.noteit.app.pdf.BatchExportNaming
 import com.noteit.app.pdf.BatchExportProgress
 import com.noteit.app.pdf.BatchFileExporter
 import com.noteit.app.pdf.PdfExportManager
+import com.noteit.app.pdf.PdfImportResult
 import com.noteit.app.sync.SyncUiState
 import com.noteit.app.update.UpdateCheckState
 import kotlinx.coroutines.CancellationException
@@ -486,12 +487,15 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun importPdf(uri: Uri, onImported: (String) -> Unit) {
         viewModelScope.launch {
             _statusMessage.value = "Importing PDF…"
-            val nb = container.pdfImportManager.importPdf(uri, _selectedFolderId.value)
-            if (nb != null) {
-                _statusMessage.value = "Imported \"${nb.title}\" (${nb.pageCount} pages)"
-                onImported(nb.id)
-            } else {
-                _statusMessage.value = container.pdfImportManager.lastErrorMessage ?: "Could not import PDF file"
+            when (val result = container.pdfImportManager.importPdf(uri, _selectedFolderId.value)) {
+                is PdfImportResult.Success -> {
+                    val nb = result.value
+                    _statusMessage.value = "Imported \"${nb.title}\" (${nb.pageCount} pages)"
+                    onImported(nb.id)
+                }
+                is PdfImportResult.Failure -> {
+                    _statusMessage.value = result.errorMessage
+                }
             }
         }
     }

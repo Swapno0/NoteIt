@@ -12,6 +12,55 @@ import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.UUID
 
+/** Serializes queued fire-and-forget and suspending document writes in strict FIFO order. */
+internal class DocumentSaveQueue(private val scope: CoroutineScope) {
+    private val lock = Any()
+    private var tail: Job? = null
+
+    fun enqueue(onError: (Exception) -> Unit, action: suspend () -> Unit) {
+        synchronized(lock) {
+            val prev = tail
+            val next = scope.launch {
+                prev?.join()
+                try {
+                    action()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    onError(e)
+                }
+            }
+            tail = next
+        }
+    }
+
+    suspend fun <T> executeSerialized(action: suspend () -> T): T {
+        val deferred = CompletableDeferred<T>()
+        synchronized(lock) {
+            val prev = tail
+            val next = scope.launch {
+                prev?.join()
+                try {
+                    deferred.complete(action())
+                } catch (t: Throwable) {
+                    deferred.completeExceptionally(t)
+                    if (t is CancellationException) throw t
+                }
+            }
+            tail = next
+        }
+        return deferred.await()
+    }
+
+    suspend fun flush() {
+        while (true) {
+            val job = synchronized(lock) { tail } ?: break
+            job.join()
+            if (synchronized(lock) { tail === job }) break
+        }
+    }
+}
+
 /** Files are independent of handwriting pages. No media bytes or inactive document bodies in memory. */
 class DocumentStore(context: Context) {
     private val context = context.applicationContext
@@ -27,8 +76,7 @@ class DocumentStore(context: Context) {
     private val mutex = Mutex()
     private val indexMutex = Mutex()
     private val syncPrefsLock = Any()
-    private val pendingSaveLock = Any()
-    private var lastPendingSaveJob: Job? = null
+    private val saveQueue = DocumentSaveQueue(scope)
     val summaries = MutableStateFlow<List<DocumentSummary>>(emptyList())
     val index = MutableStateFlow(DocumentIndexSnapshot.EMPTY)
     val loaded = MutableStateFlow(false)
@@ -41,7 +89,27 @@ class DocumentStore(context: Context) {
         private val DOC_ID_REGEX = Regex("[a-zA-Z0-9-]+")
         fun isDocumentJsonFile(f: File): Boolean =
             f.isFile && f.extension == "json" && f.name != "folders.json" && f.nameWithoutExtension.matches(DOC_ID_REGEX)
+
+        internal fun cleanupStaleRecordingsInDir(
+            dir: File,
+            nowMs: Long = System.currentTimeMillis(),
+            maxAgeMs: Long = 10L * 60L * 1000L
+        ): Int {
+            if (!dir.isDirectory) return 0
+            val cutoff = nowMs - maxAgeMs
+            var deleted = 0
+            dir.listFiles { f ->
+                f.isFile && f.name.endsWith(".recording") && f.lastModified().let { it > 0L && it < cutoff }
+            }?.forEach { f ->
+                if (runCatching { f.delete() }.getOrDefault(false)) deleted++
+            }
+            return deleted
+        }
     }
+    fun cleanupStaleRecordings(
+        nowMs: Long = System.currentTimeMillis(),
+        maxAgeMs: Long = 10L * 60L * 1000L
+    ): Int = cleanupStaleRecordingsInDir(attachments, nowMs, maxAgeMs)
     fun file(id: String): File { require(id.matches(DOC_ID_REGEX)); return File(root, "$id.json") }
     fun attachment(name: String): File {
         require(name.matches(Regex("[a-zA-Z0-9-]+\\.(m4a|mp3|wav|ogg|aac|jpg|png|webp|pdf)")))
@@ -124,6 +192,9 @@ class DocumentStore(context: Context) {
     fun knownRevisions(docId: String): Set<String> = synchronized(syncPrefsLock) {
         DocumentRevisions.parseHistory(syncPrefs.getString("history-$docId", null))
     }
+    fun syncedRevision(docId: String): String? = synchronized(syncPrefsLock) {
+        syncPrefs.getString("base-$docId", null)
+    }
     fun existingDocumentIds(): Set<String> =
         root.listFiles { f -> isDocumentJsonFile(f) }
             ?.mapTo(HashSet()) { it.nameWithoutExtension }
@@ -153,11 +224,32 @@ class DocumentStore(context: Context) {
             }
         }
     }
-    suspend fun save(doc: TextDocument, notify: Boolean = true) {
+    private suspend fun saveInternal(doc: TextDocument, notify: Boolean) {
         withContext(storeDispatcher) {
             mutex.withLock { saveLocked(doc) }
         }
         if (notify) onChanged()
+    }
+    suspend fun save(doc: TextDocument, notify: Boolean = true) {
+        saveQueue.executeSerialized { saveInternal(doc, notify) }
+    }
+    suspend fun saveIfRevisionMatches(
+        doc: TextDocument,
+        expectedRevision: String?,
+        notify: Boolean = false
+    ): Boolean {
+        flushPendingSaves()
+        val saved = withContext(storeDispatcher) {
+            mutex.withLock {
+                val f = file(doc.id)
+                val currentRev = if (f.exists()) loadLocked(doc.id).revision else null
+                if (currentRev != expectedRevision) return@withLock false
+                saveLocked(doc)
+                true
+            }
+        }
+        if (saved && notify) onChanged()
+        return saved
     }
     /** Atomically loads, transforms, and persists a document under [mutex] with no unlock gap. */
     suspend fun updateDocument(
@@ -166,6 +258,7 @@ class DocumentStore(context: Context) {
         notifyHistory: Boolean = false,
         transform: (TextDocument) -> TextDocument?
     ): TextDocument? {
+        flushPendingSaves()
         val saved = withContext(storeDispatcher) {
             mutex.withLock {
                 val f = runCatching { file(id) }.getOrNull() ?: return@withLock null
@@ -197,6 +290,7 @@ class DocumentStore(context: Context) {
         }
     }
     suspend fun moveDocuments(ids: Collection<String>, folderId: String?): Int {
+        flushPendingSaves()
         var moved = 0
         withContext(storeDispatcher) {
             mutex.withLock {
@@ -229,6 +323,7 @@ class DocumentStore(context: Context) {
         }
     }
     suspend fun deleteDocuments(ids: Collection<String>): Int {
+        flushPendingSaves()
         var trashed = 0
         withContext(storeDispatcher) {
             mutex.withLock {
@@ -262,6 +357,7 @@ class DocumentStore(context: Context) {
         return updated.favorite
     }
     suspend fun duplicateDocument(id: String): TextDocument {
+        flushPendingSaves()
         val copy = withContext(storeDispatcher) {
             mutex.withLock {
                 val existing = loadLocked(id)
@@ -318,6 +414,7 @@ class DocumentStore(context: Context) {
         return copy
     }
     suspend fun reparentDocumentsFromFolder(deletedFolderId: String, targetFolderId: String?) {
+        flushPendingSaves()
         var changed = false
         withContext(storeDispatcher) {
             mutex.withLock {
@@ -380,8 +477,10 @@ class DocumentStore(context: Context) {
         id: String,
         notify: Boolean = true,
         recordLocalPurge: Boolean = true
-    ) = withContext(storeDispatcher) {
-        mutex.withLock {
+    ) {
+        flushPendingSaves()
+        withContext(storeDispatcher) {
+            mutex.withLock {
             val targetFile = file(id)
             val candidateAttachments = if (targetFile.exists()) {
                 runCatching {
@@ -425,6 +524,7 @@ class DocumentStore(context: Context) {
                     }
                 }
             }
+            }
         }
         if (notify) onHistoryChanged()
     }
@@ -436,29 +536,16 @@ class DocumentStore(context: Context) {
     }
     /** Blocks until every queued [enqueueSave] has finished writing to disk. */
     suspend fun flushPendingSaves() {
-        while (true) {
-            val job = synchronized(pendingSaveLock) { lastPendingSaveJob } ?: break
-            job.join()
-            if (synchronized(pendingSaveLock) { lastPendingSaveJob === job }) break
-        }
+        saveQueue.flush()
         withContext(storeDispatcher) { }
     }
     /** Runs outside the UI lifecycle, so leaving a tab cannot cancel its last local save. */
     fun enqueueSave(doc: TextDocument, onSaved: (() -> Unit)? = null) {
-        synchronized(pendingSaveLock) {
-            val prev = lastPendingSaveJob
-            val next = scope.launch {
-                prev?.join()
-                try {
-                    save(doc)
-                    onSaved?.invoke()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    error.value = "Could not save document: ${e.message}"
-                }
-            }
-            lastPendingSaveJob = next
+        saveQueue.enqueue(
+            onError = { e -> error.value = "Could not save document: ${e.message}" }
+        ) {
+            saveInternal(doc, notify = true)
+            onSaved?.invoke()
         }
     }
     suspend fun refresh() = withContext(storeDispatcher) {

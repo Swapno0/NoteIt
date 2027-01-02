@@ -66,12 +66,21 @@ class AppVersionComparatorTest {
         )
 
         val multiAssetHtml = """
-            <a href="/Swapno0/NoteIt/releases/download/v1.0.20/other.apk">other</a>
             <a href="/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk">debug</a>
+            <a href="/Swapno0/NoteIt/releases/download/v1.0.20/other.apk">other</a>
         """.trimIndent()
         assertEquals(
-            "https://github.com/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk",
+            "https://github.com/Swapno0/NoteIt/releases/download/v1.0.20/other.apk",
             AppUpdateManager.parseApkDownloadUrlFromExpandedAssets(multiAssetHtml)
+        )
+
+        val debugOnlyHtml = """
+            <a href="/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk">debug</a>
+        """.trimIndent()
+        assertNull(AppUpdateManager.parseApkDownloadUrlFromExpandedAssets(debugOnlyHtml, allowDebugFallback = false))
+        assertEquals(
+            "https://github.com/Swapno0/NoteIt/releases/download/v1.0.20/app-debug.apk",
+            AppUpdateManager.parseApkDownloadUrlFromExpandedAssets(debugOnlyHtml, allowDebugFallback = true)
         )
 
         assertNull(AppUpdateManager.parseApkDownloadUrlFromExpandedAssets("<html>no apk</html>"))

@@ -133,7 +133,7 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET isFavorite = :favorite, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
     suspend fun setFavorite(id: String, favorite: Boolean, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET folderId = :folderId, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
+    @Query("UPDATE notebooks SET folderId = :folderId, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id AND isDeleted = 0")
     suspend fun moveToFolder(id: String, folderId: String?, status: String, now: Long)
 
     @Query("UPDATE notebooks SET lastOpenedAt = :now WHERE id = :id")
@@ -145,7 +145,7 @@ interface NotebookDao {
     @Query("UPDATE notebooks SET localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now WHERE id = :id")
     suspend fun markDirty(id: String, status: String, now: Long)
 
-    @Query("UPDATE notebooks SET isDeleted = 1, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
+    @Query("UPDATE notebooks SET isDeleted = 1, folderId = NULL, localRevision = localRevision + 1, syncStatus = :status, updatedAt = :now, pageCount = 0, pdfFileName = NULL, thumbnailPath = NULL WHERE id = :id")
     suspend fun markPendingDelete(id: String, status: String, now: Long)
 
     @Query("DELETE FROM notebooks WHERE id = :id")

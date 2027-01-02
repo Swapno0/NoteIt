@@ -2,9 +2,11 @@ package com.noteit.app.data.preferences
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
@@ -21,11 +23,16 @@ import com.noteit.app.ui.theme.ThemeTypefaces
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.encodeToString
+import java.io.IOException
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "noteit_prefs")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "noteit_prefs",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 data class UserPreferences(
     val themeMode: ThemeMode = ThemeMode.DARK,
@@ -98,7 +105,11 @@ class UserPreferencesRepository(private val context: Context) {
         val DOCUMENT_AUTO_CORRECT = booleanPreferencesKey("document_auto_correct")
     }
 
-    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data.map { p ->
+    val preferencesFlow: Flow<UserPreferences> = context.dataStore.data
+        .catch { e ->
+            if (e is IOException) emit(emptyPreferences()) else throw e
+        }
+        .map { p ->
         val toolbarConfig = p[Keys.TOOLBAR_CONFIG_JSON]?.let { raw ->
             runCatching { PageContentSerializer.json.decodeFromString<ToolbarConfig>(raw) }.getOrNull()
         } ?: ToolbarConfig()
@@ -205,7 +216,20 @@ class UserPreferencesRepository(private val context: Context) {
     }
 
     suspend fun setPenPresetsUpdatedAt(timestampMs: Long) {
-        context.dataStore.edit { it[Keys.PEN_PRESETS_UPDATED_AT] = timestampMs }
+        context.dataStore.edit { prefs ->
+            val curUpdated = prefs[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L
+            val curSynced = prefs[Keys.PEN_PRESETS_LAST_SYNCED_AT] ?: 0L
+            prefs[Keys.PEN_PRESETS_UPDATED_AT] = maxOf(timestampMs, curUpdated + 1L, curSynced + 1L)
+        }
+    }
+
+    suspend fun advancePenPresetsUpdatedAt(minTimestampMs: Long) {
+        context.dataStore.edit { prefs ->
+            val curUpdated = prefs[Keys.PEN_PRESETS_UPDATED_AT] ?: 0L
+            if (minTimestampMs > curUpdated) {
+                prefs[Keys.PEN_PRESETS_UPDATED_AT] = minTimestampMs
+            }
+        }
     }
 
     suspend fun setEditorTabs(state: EditorTabsState) {

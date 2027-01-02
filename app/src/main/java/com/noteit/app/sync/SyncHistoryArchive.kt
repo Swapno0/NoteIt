@@ -143,7 +143,7 @@ object SyncHistoryArchive {
         minLooseDeleteAgeMs: Long = 0L
     ): SyncHistoryCompactionPlan {
         fun isOldEnoughToDelete(item: RemoteDriveItem): Boolean =
-            minLooseDeleteAgeMs <= 0L || item.modifiedTimeMs <= 0L || (nowMs - item.modifiedTimeMs) >= minLooseDeleteAgeMs
+            minLooseDeleteAgeMs <= 0L || (item.modifiedTimeMs > 0L && (nowMs - item.modifiedTimeMs) >= minLooseDeleteAgeMs)
         val notebookEntriesById = LinkedHashMap<String, MutableList<Pair<RemoteDriveItem, NotebookEvent>>>()
         val docPurgeEntries = mutableListOf<Pair<RemoteDriveItem, String>>()
         val dbPurgeEntries = mutableListOf<Pair<RemoteDriveItem, String>>()

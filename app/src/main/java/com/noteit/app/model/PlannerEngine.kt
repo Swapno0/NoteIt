@@ -867,7 +867,8 @@ object PlannerEngine {
         endEpochDay: Long,
         spec: RecurrenceSpec,
         occurrenceStartEpochDay: Long,
-        scope: RecurringDeleteScope
+        scope: RecurringDeleteScope,
+        nowMs: Long? = null
     ): RecurrenceSpec? {
         if (!spec.isRepeating || scope == RecurringDeleteScope.ALL) return null
         val effectiveUntil = spec.untilEpochDay
@@ -881,7 +882,11 @@ object PlannerEngine {
                 val newUntil = if (effectiveUntil != null) minOf(effectiveUntil, candidateUntil) else candidateUntil
                 if (newUntil < startEpochDay) return null
                 val prunedExcluded = spec.excludedEpochDays.filterTo(linkedSetOf()) { it <= newUntil }
-                val updated = spec.copy(untilEpochDay = newUntil, excludedEpochDays = prunedExcluded)
+                val updated = spec.copy(
+                    untilEpochDay = newUntil,
+                    excludedEpochDays = prunedExcluded,
+                    untilUpdatedAt = nowMs?.let { maxOf(it, (spec.untilUpdatedAt ?: 0L) + 1L) } ?: spec.untilUpdatedAt
+                )
                 if (!hasAnyOccurrenceInWindow(startEpochDay, endEpochDay, updated, startEpochDay, newUntil)) null else updated
             }
             RecurringDeleteScope.THIS_ONLY -> {
@@ -956,17 +961,77 @@ object PlannerEngine {
         return results
     }
 
+    private fun compareDatabaseMetaCanonical(a: UserDatabaseExportBundle, b: UserDatabaseExportBundle): Int {
+        var c = a.name.compareTo(b.name)
+        if (c != 0) return c
+        c = a.icon.compareTo(b.icon)
+        if (c != 0) return c
+        c = a.colorHex.compareTo(b.colorHex)
+        if (c != 0) return c
+        c = a.folderId.orEmpty().compareTo(b.folderId.orEmpty())
+        if (c != 0) return c
+        return a.showInCalendar.compareTo(b.showInCalendar)
+    }
+
+    private fun compareRowContent(a: DatabaseRowSyncRecord, b: DatabaseRowSyncRecord): Int {
+        var c = a.title.compareTo(b.title)
+        if (c != 0) return c
+        c = a.propsJson.compareTo(b.propsJson)
+        if (c != 0) return c
+        c = a.sortOrder.compareTo(b.sortOrder)
+        if (c != 0) return c
+        c = (a.primaryDateEpochDay ?: Long.MIN_VALUE).compareTo(b.primaryDateEpochDay ?: Long.MIN_VALUE)
+        if (c != 0) return c
+        c = (a.primaryEndDateEpochDay ?: Long.MIN_VALUE).compareTo(b.primaryEndDateEpochDay ?: Long.MIN_VALUE)
+        if (c != 0) return c
+        c = (a.primaryStartTimeMinutes ?: Int.MIN_VALUE).compareTo(b.primaryStartTimeMinutes ?: Int.MIN_VALUE)
+        if (c != 0) return c
+        return (a.primaryEndTimeMinutes ?: Int.MIN_VALUE).compareTo(b.primaryEndTimeMinutes ?: Int.MIN_VALUE)
+    }
+
+    private fun compareCalendarEventContent(a: CalendarEventSyncRecord, b: CalendarEventSyncRecord): Int {
+        var c = a.title.compareTo(b.title)
+        if (c != 0) return c
+        c = a.description.compareTo(b.description)
+        if (c != 0) return c
+        c = a.location.compareTo(b.location)
+        if (c != 0) return c
+        c = a.colorHex.compareTo(b.colorHex)
+        if (c != 0) return c
+        c = a.startDateEpochDay.compareTo(b.startDateEpochDay)
+        if (c != 0) return c
+        c = a.endDateEpochDay.compareTo(b.endDateEpochDay)
+        if (c != 0) return c
+        c = (a.startTimeMinutes ?: Int.MIN_VALUE).compareTo(b.startTimeMinutes ?: Int.MIN_VALUE)
+        if (c != 0) return c
+        c = (a.endTimeMinutes ?: Int.MIN_VALUE).compareTo(b.endTimeMinutes ?: Int.MIN_VALUE)
+        if (c != 0) return c
+        c = a.isAllDay.compareTo(b.isAllDay)
+        if (c != 0) return c
+        c = a.recurrenceRule.compareTo(b.recurrenceRule)
+        if (c != 0) return c
+        c = a.linkedNotebookId.orEmpty().compareTo(b.linkedNotebookId.orEmpty())
+        if (c != 0) return c
+        return (a.linkedPageIndex ?: Int.MIN_VALUE).compareTo(b.linkedPageIndex ?: Int.MIN_VALUE)
+    }
+
     fun mergeDatabaseBundles(
         local: UserDatabaseExportBundle?,
         remote: UserDatabaseExportBundle
     ): MergedDatabaseResult {
         val base = when {
             local == null -> remote
-            local.metaUpdatedAt != null && remote.metaUpdatedAt != null ->
-                if (remote.metaUpdatedAt >= local.metaUpdatedAt) remote else local
+            local.metaUpdatedAt != null && remote.metaUpdatedAt != null -> when {
+                remote.metaUpdatedAt > local.metaUpdatedAt -> remote
+                remote.metaUpdatedAt < local.metaUpdatedAt -> local
+                compareDatabaseMetaCanonical(remote, local) >= 0 -> remote
+                else -> local
+            }
             local.metaUpdatedAt != null && remote.metaUpdatedAt == null -> local
             local.metaUpdatedAt == null && remote.metaUpdatedAt != null -> remote
-            remote.updatedAt >= local.updatedAt -> remote
+            remote.updatedAt > local.updatedAt -> remote
+            remote.updatedAt < local.updatedAt -> local
+            compareDatabaseMetaCanonical(remote, local) >= 0 -> remote
             else -> local
         }
         val other = if (local == null) null else if (base === remote) local else remote
@@ -974,28 +1039,62 @@ object PlannerEngine {
         val allDeletedProps = (local?.schema?.deletedPropertyIds.orEmpty() + remote.schema.deletedPropertyIds)
         val mergedPropsById = LinkedHashMap<String, DatabaseProperty>()
         base.schema.properties.forEach { prop ->
-            if (prop.id !in allDeletedProps) mergedPropsById[prop.id] = prop
+            if (prop.id !in allDeletedProps) {
+                val filteredOpts = if (prop.deletedOptionIds.isEmpty()) prop.options else {
+                    prop.options.filter { it.id !in prop.deletedOptionIds }
+                }
+                val liveOptIds = filteredOpts.mapTo(HashSet()) { it.id }
+                mergedPropsById[prop.id] = prop.copy(
+                    options = filteredOpts,
+                    deletedOptionIds = prop.deletedOptionIds - liveOptIds
+                )
+            }
         }
         other?.schema?.properties?.forEach { prop ->
             if (prop.id in allDeletedProps) return@forEach
             val existing = mergedPropsById[prop.id]
             if (existing == null) {
-                mergedPropsById[prop.id] = prop
+                val filteredOpts = if (prop.deletedOptionIds.isEmpty()) prop.options else {
+                    prop.options.filter { it.id !in prop.deletedOptionIds }
+                }
+                val liveOptIds = filteredOpts.mapTo(HashSet()) { it.id }
+                mergedPropsById[prop.id] = prop.copy(
+                    options = filteredOpts,
+                    deletedOptionIds = prop.deletedOptionIds - liveOptIds
+                )
             } else if (existing.type == prop.type &&
-                prop.type in setOf(PropertyType.SELECT, PropertyType.MULTI_SELECT, PropertyType.STATUS) &&
-                prop.options.isNotEmpty()
+                prop.type in setOf(PropertyType.SELECT, PropertyType.MULTI_SELECT, PropertyType.STATUS)
             ) {
+                val allDeletedOpts = existing.deletedOptionIds + prop.deletedOptionIds
                 val mergedOptions = LinkedHashMap<String, PropertyOption>()
-                existing.options.forEach { mergedOptions[it.id] = it }
-                prop.options.forEach { opt -> if (opt.id !in mergedOptions) mergedOptions[opt.id] = opt }
-                if (mergedOptions.size != existing.options.size) {
-                    mergedPropsById[prop.id] = existing.copy(options = mergedOptions.values.toList())
+                existing.options.forEach { opt ->
+                    if (opt.id !in allDeletedOpts) mergedOptions[opt.id] = opt
+                }
+                prop.options.forEach { opt ->
+                    if (opt.id !in allDeletedOpts && opt.id !in mergedOptions) mergedOptions[opt.id] = opt
+                }
+                val remainingDeletedOpts = allDeletedOpts - mergedOptions.keys
+                if (mergedOptions.values.toList() != existing.options || remainingDeletedOpts != existing.deletedOptionIds) {
+                    mergedPropsById[prop.id] = existing.copy(
+                        options = mergedOptions.values.toList(),
+                        deletedOptionIds = remainingDeletedOpts
+                    )
                 }
             }
         }
+        val validPropIds = mergedPropsById.keys
+        val orderedProps = mergedPropsById.values.mapIndexed { idx, prop ->
+            val safeTarget = if (prop.type == PropertyType.DUE_COUNTDOWN) {
+                prop.targetDatePropertyId?.takeIf { it in validPropIds }
+            } else {
+                prop.targetDatePropertyId
+            }
+            prop.copy(sortOrder = idx, targetDatePropertyId = safeTarget)
+        }
+        val orderedPropIds = orderedProps.map { it.id }
         val mergedSchema = DatabaseSchema(
-            properties = mergedPropsById.values.mapIndexed { idx, prop -> prop.copy(sortOrder = idx) },
-            deletedPropertyIds = allDeletedProps - mergedPropsById.keys
+            properties = orderedProps,
+            deletedPropertyIds = allDeletedProps - validPropIds
         )
 
         val allDeletedViews = (local?.deletedViewIds.orEmpty() + remote.deletedViewIds)
@@ -1008,6 +1107,22 @@ object PlannerEngine {
                 mergedViewsById[view.id] = view
             }
         }
+        val sanitizedViews = mergedViewsById.values.map { view ->
+            val filteredVisible = if (view.visiblePropertyIds.isEmpty()) {
+                emptyList()
+            } else {
+                view.visiblePropertyIds.filter { it in validPropIds }.ifEmpty { orderedPropIds }
+            }
+            view.copy(
+                visiblePropertyIds = filteredVisible,
+                filters = view.filters.filter { it.propertyId in validPropIds },
+                sorts = view.sorts.filter { it.propertyId in validPropIds },
+                columnCalculations = view.columnCalculations.filterKeys { it in validPropIds },
+                groupByPropertyId = view.groupByPropertyId?.takeIf { it in validPropIds },
+                subGroupByPropertyId = view.subGroupByPropertyId?.takeIf { it in validPropIds },
+                calendarDatePropertyId = view.calendarDatePropertyId?.takeIf { it in validPropIds }
+            )
+        }
 
         val rowMap = LinkedHashMap<String, DatabaseRowSyncRecord>()
         local?.rows?.forEach { rowMap[it.id] = it }
@@ -1016,12 +1131,18 @@ object PlannerEngine {
             when {
                 existing == null -> rowMap[rem.id] = rem
                 existing.isDeleted && rem.isDeleted ->
-                    rowMap[rem.id] = if (rem.updatedAt >= existing.updatedAt) rem else existing
+                    rowMap[rem.id] = when {
+                        rem.updatedAt > existing.updatedAt -> rem
+                        rem.updatedAt < existing.updatedAt -> existing
+                        compareRowContent(rem, existing) >= 0 -> rem
+                        else -> existing
+                    }
                 existing.isDeleted ->
                     rowMap[rem.id] = existing.copy(updatedAt = maxOf(existing.updatedAt, rem.updatedAt))
                 rem.isDeleted ->
                     rowMap[rem.id] = rem.copy(updatedAt = maxOf(existing.updatedAt, rem.updatedAt))
                 rem.updatedAt > existing.updatedAt -> rowMap[rem.id] = rem
+                rem.updatedAt == existing.updatedAt && compareRowContent(rem, existing) > 0 -> rowMap[rem.id] = rem
             }
         }
         val mergedUpdatedAt = maxOf(local?.updatedAt ?: 0L, remote.updatedAt)
@@ -1039,7 +1160,7 @@ object PlannerEngine {
             colorHex = base.colorHex,
             folderId = base.folderId,
             schema = mergedSchema,
-            views = mergedViewsById.values.toList(),
+            views = sanitizedViews,
             showInCalendar = base.showInCalendar,
             isDeleted = base.isDeleted || (local?.isDeleted == true) || remote.isDeleted,
             createdAt = createdAt,
@@ -1052,9 +1173,22 @@ object PlannerEngine {
 
     fun mergeRecurrenceSpecs(local: RecurrenceSpec, remote: RecurrenceSpec): RecurrenceSpec {
         if (local.rule == remote.rule && local.rule != RecurrenceRule.NONE) {
-            val excludedEpochDays = local.excludedEpochDays + remote.excludedEpochDays
-            val untilEpochDay = listOfNotNull(local.untilEpochDay, remote.untilEpochDay).minOrNull()
-            return RecurrenceSpec(local.rule, untilEpochDay, excludedEpochDays)
+            val hasTimestamp = local.untilUpdatedAt != null || remote.untilUpdatedAt != null
+            val (untilEpochDay, untilUpdatedAt) = if (hasTimestamp) {
+                val lTs = local.untilUpdatedAt ?: 0L
+                val rTs = remote.untilUpdatedAt ?: 0L
+                when {
+                    lTs > rTs -> local.untilEpochDay to local.untilUpdatedAt
+                    rTs > lTs -> remote.untilEpochDay to remote.untilUpdatedAt
+                    else -> listOfNotNull(local.untilEpochDay, remote.untilEpochDay).minOrNull() to local.untilUpdatedAt
+                }
+            } else {
+                listOfNotNull(local.untilEpochDay, remote.untilEpochDay).minOrNull() to null
+            }
+            val excludedEpochDays = (local.excludedEpochDays + remote.excludedEpochDays).let { all ->
+                if (untilEpochDay != null) all.filterTo(linkedSetOf()) { it <= untilEpochDay } else all
+            }
+            return RecurrenceSpec(local.rule, untilEpochDay, excludedEpochDays, untilUpdatedAt)
         }
         return remote
     }
@@ -1070,7 +1204,12 @@ object PlannerEngine {
             if (existing == null) {
                 merged[rem.id] = rem
             } else {
-                val winner = if (rem.updatedAt > existing.updatedAt) rem else existing
+                val winner = when {
+                    rem.updatedAt > existing.updatedAt -> rem
+                    rem.updatedAt < existing.updatedAt -> existing
+                    compareCalendarEventContent(rem, existing) >= 0 -> rem
+                    else -> existing
+                }
                 val maxUpdatedAt = maxOf(existing.updatedAt, rem.updatedAt)
                 merged[rem.id] = when {
                     existing.isDeleted || rem.isDeleted ->
@@ -1088,7 +1227,12 @@ object PlannerEngine {
                                         day >= winner.startDateEpochDay &&
                                             (winnerSpec.untilEpochDay == null || day <= winnerSpec.untilEpochDay)
                                     }
-                                RecurrenceSpec(winnerSpec.rule, winnerSpec.untilEpochDay, filteredExcluded)
+                                RecurrenceSpec(
+                                    winnerSpec.rule,
+                                    winnerSpec.untilEpochDay,
+                                    filteredExcluded,
+                                    winnerSpec.untilUpdatedAt
+                                )
                             }
                             winner.copy(
                                 recurrenceRule = mergedSpec.encode(),

@@ -39,12 +39,14 @@ import com.noteit.app.model.SyncedBlockPayload
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
+import com.noteit.app.pdf.PdfImportResult
 import com.noteit.app.ui.theme.ThemeTypefaces
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -58,23 +60,12 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 
-internal fun computeContentFingerprint(raw: String): String {
-    if (raw.isEmpty()) return "0:"
-    val digest = MessageDigest.getInstance("SHA-256").digest(raw.toByteArray(Charsets.UTF_8))
-    val sb = StringBuilder(digest.size * 2 + 12)
-    sb.append(raw.length).append(':')
-    for (b in digest) {
-        val v = b.toInt() and 0xFF
-        sb.append("0123456789abcdef"[v ushr 4])
-        sb.append("0123456789abcdef"[v and 0x0F])
-    }
-    return sb.toString()
-}
+internal fun computeContentFingerprint(raw: String): String =
+    SharedEditorResources.computeContentFingerprint(raw)
 
 data class EditorUiState(
     val notebook: NotebookEntity? = null,
@@ -83,6 +74,7 @@ data class EditorUiState(
     val currentContent: PageContent = PageContent(),
     val pageRead: PageRead = PageRead.LOADING,
     val contentVersion: Long = 0L,
+    val discardPendingStrokesToken: Long = 0L,
     val toolConfig: CanvasToolConfig = CanvasToolConfig(),
     val activeSelection: SelectionSet = SelectionSet(),
     val selectedBlockId: String? = null,
@@ -323,7 +315,7 @@ class EditorViewModel(
     init {
         if (isPrimary) {
             container.tabsManager.openTab(notebookId)
-            container.driveSyncManager.setEditorActive(true)
+            container.driveSyncManager.setEditorActive(true, com.noteit.app.sync.DriveSyncManager.NOTEBOOK_EDITOR_HOLDER)
         }
         viewModelScope.launch {
             _state.map { it.currentPageIndex }.distinctUntilChanged().collect { idx ->
@@ -347,7 +339,8 @@ class EditorViewModel(
                 val activePage = cur.pages.getOrNull(cur.currentPageIndex)
                 undoManagers.remove(update.pageId)
                 if (activePage?.id == update.pageId) {
-                    val merged = SyncedBlockMerger.mergeIntoPage(update.content, latestSyncedBlocks)
+                    val latestContent = shared.getCached(update.pageId) ?: update.content
+                    val merged = SyncedBlockMerger.mergeIntoPage(latestContent, latestSyncedBlocks)
                     if (merged != cur.currentContent || cur.pageRead != PageRead.READY) {
                         val validBlockId = cur.selectedBlockId?.takeIf { id -> merged.blocks.any { it.id == id } }
                         val validImageId = cur.selectedImageId?.takeIf { id -> merged.images.any { it.id == id } }
@@ -355,6 +348,7 @@ class EditorViewModel(
                             pageRead = PageRead.READY,
                             currentContent = merged,
                             contentVersion = ++versionCounter,
+                            discardPendingStrokesToken = cur.discardPendingStrokesToken + 1L,
                             selectedBlockId = validBlockId,
                             selectedImageId = validImageId,
                             canUndo = false,
@@ -489,11 +483,29 @@ class EditorViewModel(
                     }
                 }
                 val isNewPage = page?.id != curBefore.pages.getOrNull(curBefore.currentPageIndex)?.id
-                val isSuperseded = page != null && shared.isSupersededStamp(page.id, page.contentJson)
+                var isSuperseded = page != null && shared.isSupersededStamp(page.id, page.contentJson)
+                var recoveredSuperseded = false
+                if (page != null && isSuperseded && shared.getCached(page.id) == null) {
+                    val latestRef = shared.latestPersistedContentJson(page.id)
+                    if (latestRef != null) {
+                        val decodedLatest = withContext(shared.decodeDispatcher) {
+                            PageContentSerializer.decodeFast(page.id, latestRef)
+                        }
+                        if (decodedLatest != null) {
+                            shared.putClean(page.id, latestRef, decodedLatest, computeContentFingerprint(latestRef))
+                            recoveredSuperseded = true
+                        }
+                    }
+                    if (!recoveredSuperseded) {
+                        shared.clearSupersededStamps(page.id)
+                        isSuperseded = false
+                    }
+                }
 
                 val needsDecode = page != null &&
                     !shared.isDirtyOrSaving(page.id) &&
                     !isSuperseded &&
+                    !recoveredSuperseded &&
                     (isNewPage || (saveJob?.isActive != true && pageFingerprint != shared.lastSavedFingerprint(page.id)))
                 val decodedBase = if (page == null) {
                     PageContent()
@@ -529,8 +541,8 @@ class EditorViewModel(
                     } else {
                         null
                     }
-                } else if (page != null && (shared.isDirty(page.id) || isSuperseded)) {
-                    shared.getCached(page.id) ?: curBefore.currentContent
+                } else if (page != null && (shared.isDirtyOrSaving(page.id) || isSuperseded || recoveredSuperseded)) {
+                    shared.getCached(page.id)
                 } else {
                     curBefore.currentContent
                 }
@@ -565,12 +577,25 @@ class EditorViewModel(
                     .coerceIn(0, (pages.size - 1).coerceAtLeast(0))
                 val activePage = pages.getOrNull(safeIdx)
                 shared.registry.setActivePage(paneId, activePage?.id)
-                val canApplyToActive = activePage != null &&
+                val canApplyDecoded = activePage != null &&
                     activePage.id == page?.id &&
                     mergedDecoded != null &&
-                    !shared.isDirtyOrSaving(activePage.id) &&
-                    cur.contentVersion == curBefore.contentVersion
+                    cur.contentVersion == curBefore.contentVersion &&
+                    !shared.isDirtyOrSaving(activePage.id)
+                val canHydrateLiveOrSuperseded = activePage != null &&
+                    activePage.id == page?.id &&
+                    mergedDecoded != null &&
+                    cur.contentVersion == curBefore.contentVersion &&
+                    (shared.isDirtyOrSaving(activePage.id) || isSuperseded || recoveredSuperseded) &&
+                    (isNewPage || cur.pageRead != PageRead.READY)
+                val canApplyToActive = canApplyDecoded || canHydrateLiveOrSuperseded
                 val contentChanged = canApplyToActive && (isNewPage || mergedDecoded != cur.currentContent)
+                val nextPageRead = when {
+                    activePage == null -> PageRead.READY
+                    canApplyDecoded && needsDecode -> PageRead.READY
+                    canHydrateLiveOrSuperseded -> PageRead.READY
+                    else -> cur.pageRead
+                }
                 val nextVersion = if (contentChanged) ++versionCounter else cur.contentVersion
                 val indexClamped = safeIdx != cur.currentPageIndex
 
@@ -578,7 +603,7 @@ class EditorViewModel(
                     pages = pages,
                     currentPageIndex = safeIdx,
                     pageJumpToken = if (indexClamped) cur.pageJumpToken + 1 else cur.pageJumpToken,
-                    pageRead = if (canApplyToActive && needsDecode) PageRead.READY else cur.pageRead,
+                    pageRead = nextPageRead,
                     currentContent = if (contentChanged) mergedDecoded!! else cur.currentContent,
                     contentVersion = nextVersion,
                     canUndo = activePage?.let { undoManager(it.id).canUndo } ?: false,
@@ -712,6 +737,7 @@ class EditorViewModel(
     }
 
     private fun schedulePostSaveRasterRefresh(pageId: String, storedJson: String, content: PageContent) {
+        if (!viewModelScope.isActive) return
         val page = _state.value.pages.firstOrNull { it.id == pageId } ?: return
         if (page.pdfPageIndex != null || content.isEmpty) return
         val key = rasterKeyFor(page, contentJsonOverride = storedJson)
@@ -795,23 +821,64 @@ class EditorViewModel(
 
     private fun schedulePageDecode(page: PageEntity) {
         if (page.id in failedReads) return
-        if (shared.isDirtyOrSaving(page.id) || shared.isSupersededStamp(page.id, page.contentJson)) return
-        if (shared.getCleanIfStampMatches(page.id, page.contentJson) != null) return
-        if (page.contentJson.isEmpty() || page.contentJson == "{}") {
-            shared.putClean(page.id, page.contentJson, PageContent())
+        if (shared.isDirtyOrSaving(page.id)) {
+            if (currentPage()?.id == page.id && _state.value.pageRead != PageRead.READY) {
+                val cached = shared.getCached(page.id)
+                if (cached != null) {
+                    val merged = SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
+                    _state.value = _state.value.copy(
+                        pageRead = PageRead.READY,
+                        currentContent = merged,
+                        contentVersion = ++versionCounter
+                    )
+                }
+            }
+            return
+        }
+        val usingLatestPersisted: Boolean
+        val effectiveJson: String
+        if (shared.isSupersededStamp(page.id, page.contentJson)) {
+            val cached = shared.getCached(page.id)
+            if (cached != null) {
+                if (currentPage()?.id == page.id && _state.value.pageRead != PageRead.READY) {
+                    val merged = SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
+                    _state.value = _state.value.copy(
+                        pageRead = PageRead.READY,
+                        currentContent = merged,
+                        contentVersion = ++versionCounter
+                    )
+                }
+                return
+            }
+            val latestRef = shared.latestPersistedContentJson(page.id)
+            if (latestRef != null) {
+                effectiveJson = latestRef
+                usingLatestPersisted = true
+            } else {
+                shared.clearSupersededStamps(page.id)
+                effectiveJson = page.contentJson
+                usingLatestPersisted = false
+            }
+        } else {
+            effectiveJson = page.contentJson
+            usingLatestPersisted = false
+        }
+        if (shared.getCleanIfStampMatches(page.id, effectiveJson) != null) return
+        if (effectiveJson.isEmpty() || effectiveJson == "{}") {
+            shared.putClean(page.id, effectiveJson, PageContent())
             return
         }
         if (decodeTracker.isDecoding(page.id)) return
         val isDark = page.pdfPageIndex == null &&
             PaperColorPalette.isDarkPaper(page.paperColorHex)
-        val rasterKey = if (page.pdfPageIndex == null) rasterKeyFor(page) else null
+        val rasterKey = if (page.pdfPageIndex == null) rasterKeyFor(page, contentJsonOverride = effectiveJson) else null
         val job = viewModelScope.launch(shared.decodeDispatcher) {
-            val decoded = shared.getCleanIfStampMatches(page.id, page.contentJson)
-                ?: PageContentSerializer.decodeFast(page.id, page.contentJson)
+            val decoded = shared.getCleanIfStampMatches(page.id, effectiveJson)
+                ?: PageContentSerializer.decodeFast(page.id, effectiveJson)
             ensureActive()
-            val fingerprint = computeContentFingerprint(page.contentJson)
+            val fingerprint = computeContentFingerprint(effectiveJson)
             if (decoded != null) {
-                shared.putClean(page.id, page.contentJson, decoded, fingerprint)
+                shared.putClean(page.id, effectiveJson, decoded, fingerprint)
                 if (decoded.images.isNotEmpty()) {
                     StrokeCanvasRenderer.preloadImages(imageDir, decoded.images)
                 }
@@ -839,8 +906,9 @@ class EditorViewModel(
             ensureActive()
             withContext(Dispatchers.Main) {
                 val cur = _state.value
+                val supersededMismatch = !usingLatestPersisted && shared.isSupersededStamp(page.id, page.contentJson)
                 if (shared.isDirtyOrSaving(page.id) ||
-                    shared.isSupersededStamp(page.id, page.contentJson) ||
+                    supersededMismatch ||
                     cur.pages.getOrNull(page.pageIndex)?.contentJson != page.contentJson ||
                     cur.pages.getOrNull(page.pageIndex)?.id != page.id
                 ) return@withContext
@@ -852,7 +920,7 @@ class EditorViewModel(
                     return@withContext
                 }
                 failedReads.remove(page.id)
-                shared.putClean(page.id, page.contentJson, decoded, fingerprint)
+                shared.putClean(page.id, effectiveJson, decoded, fingerprint)
                 notifyCacheUpdated()
                 val activePage = cur.pages.getOrNull(cur.currentPageIndex)
                 if (activePage?.id == page.id && !shared.isDirtyOrSaving(page.id)) {
@@ -1021,7 +1089,7 @@ class EditorViewModel(
     }
 
     fun onEditorForegrounded() {
-        container.driveSyncManager.setEditorActive(true)
+        container.driveSyncManager.setEditorActive(true, com.noteit.app.sync.DriveSyncManager.NOTEBOOK_EDITOR_HOLDER)
     }
 
     fun addPage(template: PaperTemplate? = null, paperColorHex: String? = null) {
@@ -1048,12 +1116,12 @@ class EditorViewModel(
             _state.value = _state.value.copy(statusMessage = "Importing PDF…")
             flushSaveSuspending()
             val curIdx = _state.value.currentPageIndex
-            val inserted = container.pdfImportManager.insertPdfIntoNotebook(notebookId, uri, curIdx)
-            if (inserted.isEmpty()) {
-                _state.value = _state.value.copy(
-                    statusMessage = container.pdfImportManager.lastErrorMessage ?: "Could not import PDF"
-                )
-                return@launch
+            val inserted = when (val result = container.pdfImportManager.insertPdfIntoNotebook(notebookId, uri, curIdx)) {
+                is PdfImportResult.Failure -> {
+                    _state.value = _state.value.copy(statusMessage = result.errorMessage)
+                    return@launch
+                }
+                is PdfImportResult.Success -> result.value
             }
             container.driveSyncManager.markEditedInEditor()
             openInsertedPage(inserted.first(), PageContent())
@@ -1120,11 +1188,15 @@ class EditorViewModel(
         val current = _state.value
         if (current.pageRead != PageRead.READY ||
             !request.matches(currentPage(), current.currentContent, current.contentVersion)) return false
-        onContentMutated(current.currentContent, updated)
+        onContentMutated(current.currentContent, updated, authoritativeReset = true)
         return true
     }
 
-    fun onContentMutated(previous: PageContent, updated: PageContent) {
+    fun onContentMutated(
+        previous: PageContent,
+        updated: PageContent,
+        authoritativeReset: Boolean = false
+    ) {
         val page = currentPage() ?: return
         if (_state.value.pageRead != PageRead.READY) {
             // A pen can land on a neighboring sheet before its decode completes.
@@ -1135,15 +1207,17 @@ class EditorViewModel(
         }
         val um = undoManager(page.id)
         um.recordTransition(previous, updated)
-        val rev = shared.putLiveEdit(notebookId, page.id, updated, paneId, previousContentJson = page.contentJson)
-        _state.value = _state.value.copy(
+        shared.putLiveEdit(notebookId, page.id, updated, paneId, previousContentJson = page.contentJson)
+        val cur = _state.value
+        _state.value = cur.copy(
             currentContent = updated,
             contentVersion = ++versionCounter,
+            discardPendingStrokesToken = if (authoritativeReset) cur.discardPendingStrokesToken + 1L else cur.discardPendingStrokesToken,
             canUndo = um.canUndo,
             canRedo = um.canRedo
         )
         container.driveSyncManager.markEditedInEditor()
-        scheduleDebouncedSave(page.id, updated, rev)
+        scheduleDebouncedSave()
     }
 
     fun onStrokesCommittedToPage(pageIndex: Int, pageId: String?, strokes: List<InkStroke>) {
@@ -1174,7 +1248,7 @@ class EditorViewModel(
         um.recordTransition(previous, updated)
         val rev = shared.putLiveEdit(notebookId, targetPage.id, updated, paneId, previousContentJson = targetPage.contentJson)
         container.driveSyncManager.markEditedInEditor()
-        scheduleDebouncedSave(targetPage.id, updated, rev)
+        scheduleDebouncedSave()
         _cachedPageVersion.value = _cachedPageVersion.value + 1L
 
         val latestCur = _state.value
@@ -1194,10 +1268,12 @@ class EditorViewModel(
         val page = currentPage() ?: return
         val um = undoManager(page.id)
         val restored = um.undo(_state.value.currentContent) ?: return
-        val rev = shared.putLiveEdit(notebookId, page.id, restored, paneId, previousContentJson = page.contentJson)
-        _state.value = _state.value.copy(
+        shared.putLiveEdit(notebookId, page.id, restored, paneId, previousContentJson = page.contentJson)
+        val cur = _state.value
+        _state.value = cur.copy(
             currentContent = restored,
             contentVersion = ++versionCounter,
+            discardPendingStrokesToken = cur.discardPendingStrokesToken + 1L,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
             selectedImageId = null,
@@ -1205,7 +1281,7 @@ class EditorViewModel(
             canRedo = um.canRedo
         )
         container.driveSyncManager.markEditedInEditor()
-        scheduleDebouncedSave(page.id, restored, rev)
+        scheduleDebouncedSave()
     }
 
     fun redo() {
@@ -1213,10 +1289,12 @@ class EditorViewModel(
         val page = currentPage() ?: return
         val um = undoManager(page.id)
         val restored = um.redo(_state.value.currentContent) ?: return
-        val rev = shared.putLiveEdit(notebookId, page.id, restored, paneId, previousContentJson = page.contentJson)
-        _state.value = _state.value.copy(
+        shared.putLiveEdit(notebookId, page.id, restored, paneId, previousContentJson = page.contentJson)
+        val cur = _state.value
+        _state.value = cur.copy(
             currentContent = restored,
             contentVersion = ++versionCounter,
+            discardPendingStrokesToken = cur.discardPendingStrokesToken + 1L,
             activeSelection = SelectionSet(),
             selectedBlockId = null,
             selectedImageId = null,
@@ -1224,13 +1302,13 @@ class EditorViewModel(
             canRedo = um.canRedo
         )
         container.driveSyncManager.markEditedInEditor()
-        scheduleDebouncedSave(page.id, restored, rev)
+        scheduleDebouncedSave()
     }
 
     fun clearCurrentPage() {
         val prev = _state.value.currentContent
         if (prev.isEmpty) return
-        onContentMutated(prev, PageContent())
+        onContentMutated(prev, PageContent(), authoritativeReset = true)
     }
 
     private fun persistToolConfig(config: CanvasToolConfig) {
@@ -1372,7 +1450,7 @@ class EditorViewModel(
             }
             val um = undoManager(page.id)
             um.recordTransition(base, updated)
-            val rev = shared.putLiveEdit(notebookId, page.id, updated, paneId, previousContentJson = page.contentJson)
+            shared.putLiveEdit(notebookId, page.id, updated, paneId, previousContentJson = page.contentJson)
             _state.value = _state.value.copy(
                 pageRead = PageRead.READY,
                 currentContent = updated,
@@ -1381,8 +1459,61 @@ class EditorViewModel(
                 canRedo = um.canRedo
             )
             container.driveSyncManager.markEditedInEditor()
-            scheduleDebouncedSave(page.id, updated, rev)
+            scheduleDebouncedSave()
         }
+    }
+
+    fun attachSyncGroupToBlockOnCurrentPage(blockId: String, syncGroupId: String): Boolean {
+        val cur = _state.value
+        if (cur.pageRead != PageRead.READY) return false
+        val prev = cur.currentContent
+        val existing = prev.blocks.firstOrNull { it.id == blockId } ?: return false
+        if (existing.syncGroupId == syncGroupId) return true
+        val updatedBlocks = prev.blocks.map { b ->
+            if (b.id == blockId) b.copy(syncGroupId = syncGroupId) else b
+        }
+        onContentMutated(prev, prev.copy(blocks = updatedBlocks))
+        return true
+    }
+
+    private suspend fun mutateExternalPage(
+        targetNotebookId: String,
+        targetPageIndex: Int,
+        transform: (PageContent) -> PageContent?
+    ): Boolean {
+        val targetPages = repo.getPages(targetNotebookId)
+        if (targetPages.isEmpty()) return false
+        val targetPage = targetPages.getOrNull(targetPageIndex.coerceIn(0, targetPages.lastIndex)) ?: return false
+        val base = shared.getCached(targetPage.id)
+            ?: withContext(shared.decodeDispatcher) {
+                PageContentSerializer.decodeFast(targetPage.id, targetPage.contentJson)
+            }
+            ?: return false
+        val updated = transform(base) ?: return false
+        val rev = shared.putExternalContent(
+            notebookId = targetNotebookId,
+            pageId = targetPage.id,
+            content = updated,
+            sourcePaneId = paneId,
+            previousContentJson = targetPage.contentJson
+        )
+        if (shared.beginSave(targetPage.id, rev)) {
+            try {
+                val stored = repo.savePageContent(targetNotebookId, targetPage.id, updated, revision = rev)
+                if (stored != null) {
+                    shared.markSaved(
+                        pageId = targetPage.id,
+                        storedJson = stored,
+                        savedContent = updated,
+                        savedRevision = rev,
+                        fingerprint = computeContentFingerprint(stored)
+                    )
+                }
+            } finally {
+                shared.endSave(targetPage.id, rev)
+            }
+        }
+        return true
     }
 
     fun mirrorBlockToSecondary(
@@ -1418,7 +1549,15 @@ class EditorViewModel(
                 onDeliverToSecondary(mirroredCopy)
                 _state.value = _state.value.copy(statusMessage = "Mirrored live synced block to the other pane!")
             } else {
-                val ok = repo.appendBlockToPage(secId, targetSecPage, mirroredCopy)
+                val ok = mutateExternalPage(secId, targetSecPage) { current ->
+                    val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
+                    val placed = mirroredCopy.copy(
+                        id = UUID.randomUUID().toString(),
+                        x = 70f,
+                        y = yOffset
+                    )
+                    current.copy(blocks = current.blocks + placed)
+                }
                 _state.value = _state.value.copy(
                     statusMessage = if (ok) "Mirrored live synced block to the other pane!" else "Could not mirror block"
                 )
@@ -1469,7 +1608,15 @@ class EditorViewModel(
             _state.value = _state.value.copy(statusMessage = "Sent reference link to p.${pageIdx + 1}")
         } else {
             viewModelScope.launch {
-                val ok = repo.appendBlockToPage(secId, targetSecPage, refBlock)
+                val ok = mutateExternalPage(secId, targetSecPage) { current ->
+                    val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
+                    val placed = refBlock.copy(
+                        id = UUID.randomUUID().toString(),
+                        x = 70f,
+                        y = yOffset
+                    )
+                    current.copy(blocks = current.blocks + placed)
+                }
                 _state.value = _state.value.copy(
                     statusMessage = if (ok) "Sent reference link to p.${pageIdx + 1}" else "Could not send reference"
                 )
@@ -1477,22 +1624,27 @@ class EditorViewModel(
         }
     }
 
-    fun mirrorBlockFromSecondaryToPrimary(block: CanvasBlock) {
+    fun mirrorBlockFromSecondaryToPrimary(
+        block: CanvasBlock,
+        onAttachSyncGroupInSecondary: ((blockId: String, syncGroupId: String) -> Boolean)? = null
+    ) {
         val secId = _state.value.secondaryNotebookId ?: return
         val secPageIdx = _state.value.secondaryCurrentPageIndex
         val groupId = block.syncGroupId ?: UUID.randomUUID().toString()
         viewModelScope.launch {
             repo.upsertSyncedBlock(groupId, SyncedBlockMerger.extractPayload(block))
             if (block.syncGroupId == null) {
-                repo.attachSyncGroupToBlock(secId, secPageIdx, block.id, groupId)?.let { (secPageId, secUpdated) ->
-                    shared.putExternalContent(secId, secPageId, secUpdated, paneId).also { rev ->
-                        shared.markSaved(
-                            secPageId,
-                            repo.getPageContentRef(secPageId) ?: "",
-                            secUpdated,
-                            rev,
-                            computeContentFingerprint(repo.getPageContentRef(secPageId) ?: "")
-                        )
+                val attachedLive = onAttachSyncGroupInSecondary?.invoke(block.id, groupId) == true
+                if (!attachedLive) {
+                    mutateExternalPage(secId, secPageIdx) { current ->
+                        var changed = false
+                        val updatedBlocks = current.blocks.map { b ->
+                            if (b.id == block.id && b.syncGroupId != groupId) {
+                                changed = true
+                                b.copy(syncGroupId = groupId)
+                            } else b
+                        }
+                        if (changed) current.copy(blocks = updatedBlocks) else null
                     }
                 }
             }
@@ -1899,7 +2051,9 @@ class EditorViewModel(
                 width = bounds.width,
                 height = bounds.height
             )
-            val ok = repo.appendImageToPage(secId, targetIdx, img)
+            val ok = mutateExternalPage(secId, targetIdx) { current ->
+                current.copy(images = current.images + img)
+            }
             if (ok) {
                 container.driveSyncManager.markEditedInEditor()
                 _state.value = _state.value.copy(statusMessage = "Dropped captured image onto second pane")
@@ -1934,29 +2088,33 @@ class EditorViewModel(
 
             undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
             undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId)
+            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
+            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
 
-            shared.beginDetachedSave(sourcePage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                sourcePage.id,
-                sourceAfter,
-                onStored = { stored ->
-                    shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(sourcePage.id) }
-            )
-            shared.beginDetachedSave(targetPage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                targetPage.id,
-                targetAfter,
-                onStored = { stored ->
-                    shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(targetPage.id) }
-            )
+            if (shared.beginSave(sourcePage.id, sourceRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = sourcePage.id,
+                    content = sourceAfter,
+                    revision = sourceRev,
+                    onStored = { stored ->
+                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
+                )
+            }
+            if (shared.beginSave(targetPage.id, targetRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = targetPage.id,
+                    content = targetAfter,
+                    revision = targetRev,
+                    onStored = { stored ->
+                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(targetPage.id, targetRev) }
+                )
+            }
             container.driveSyncManager.markEditedInEditor()
 
             val targetUm = undoManager(targetPage.id)
@@ -2009,29 +2167,33 @@ class EditorViewModel(
 
             undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
             undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId)
+            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
+            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
 
-            shared.beginDetachedSave(sourcePage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                sourcePage.id,
-                sourceAfter,
-                onStored = { stored ->
-                    shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(sourcePage.id) }
-            )
-            shared.beginDetachedSave(targetPage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                targetPage.id,
-                targetAfter,
-                onStored = { stored ->
-                    shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(targetPage.id) }
-            )
+            if (shared.beginSave(sourcePage.id, sourceRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = sourcePage.id,
+                    content = sourceAfter,
+                    revision = sourceRev,
+                    onStored = { stored ->
+                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
+                )
+            }
+            if (shared.beginSave(targetPage.id, targetRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = targetPage.id,
+                    content = targetAfter,
+                    revision = targetRev,
+                    onStored = { stored ->
+                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(targetPage.id, targetRev) }
+                )
+            }
             container.driveSyncManager.markEditedInEditor()
             container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
             if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
@@ -2084,29 +2246,33 @@ class EditorViewModel(
 
             undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
             undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId)
+            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
+            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
 
-            shared.beginDetachedSave(sourcePage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                sourcePage.id,
-                sourceAfter,
-                onStored = { stored ->
-                    shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(sourcePage.id) }
-            )
-            shared.beginDetachedSave(targetPage.id)
-            repo.savePageContentDetached(
-                notebookId,
-                targetPage.id,
-                targetAfter,
-                onStored = { stored ->
-                    shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                },
-                onComplete = { shared.endDetachedSave(targetPage.id) }
-            )
+            if (shared.beginSave(sourcePage.id, sourceRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = sourcePage.id,
+                    content = sourceAfter,
+                    revision = sourceRev,
+                    onStored = { stored ->
+                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
+                )
+            }
+            if (shared.beginSave(targetPage.id, targetRev)) {
+                repo.savePageContentDetached(
+                    notebookId = notebookId,
+                    pageId = targetPage.id,
+                    content = targetAfter,
+                    revision = targetRev,
+                    onStored = { stored ->
+                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
+                    },
+                    onComplete = { shared.endSave(targetPage.id, targetRev) }
+                )
+            }
             container.driveSyncManager.markEditedInEditor()
             container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
             if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
@@ -2136,7 +2302,7 @@ class EditorViewModel(
         val prev = _state.value.currentContent
         val updated = LassoGeometry.deleteSelection(prev, sel)
         _state.value = _state.value.copy(activeSelection = SelectionSet())
-        onContentMutated(prev, updated)
+        onContentMutated(prev, updated, authoritativeReset = true)
     }
 
     // Text box & image insertion
@@ -2362,71 +2528,66 @@ class EditorViewModel(
         _state.value = _state.value.copy(statusMessage = null)
     }
 
-    private fun scheduleDebouncedSave(pageId: String, content: PageContent, revision: Long) {
+    private fun scheduleDebouncedSave() {
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(400L)
-            val pending = shared.snapshotDirtyForNotebook(notebookId)
-            for (entry in pending) {
-                val stored = repo.savePageContent(notebookId, entry.pageId, entry.content)
-                shared.markSaved(
-                    pageId = entry.pageId,
-                    storedJson = stored,
-                    savedContent = entry.content,
-                    savedRevision = entry.revision,
-                    fingerprint = computeContentFingerprint(stored)
-                )
-                schedulePostSaveRasterRefresh(entry.pageId, stored, entry.content)
-            }
+            flushAllDirtyPagesDetached(refreshRaster = true)
         }
     }
 
     private suspend fun flushSaveSuspending() {
         saveJob?.cancel()
-        val pending = shared.snapshotDirtyForNotebook(notebookId)
-        for (entry in pending) {
-            val stored = repo.savePageContent(notebookId, entry.pageId, entry.content)
-            shared.markSaved(
-                pageId = entry.pageId,
-                storedJson = stored,
-                savedContent = entry.content,
-                savedRevision = entry.revision,
-                fingerprint = computeContentFingerprint(stored)
-            )
-            schedulePostSaveRasterRefresh(entry.pageId, stored, entry.content)
-        }
+        flushAllDirtyPagesDetached(refreshRaster = true)
+        repo.awaitPendingSaves()
     }
 
-    private fun flushAllDirtyPagesDetached(): Boolean {
+    private fun flushAllDirtyPagesDetached(refreshRaster: Boolean = true): Boolean {
         val toSave = shared.snapshotDirtyForNotebook(notebookId)
         if (toSave.isEmpty()) return false
+        val sharedRef = shared
+        val nbId = notebookId
         toSave.forEach { entry ->
-            shared.beginDetachedSave(entry.pageId)
-            repo.savePageContentDetached(
-                notebookId = notebookId,
-                pageId = entry.pageId,
-                content = entry.content,
-                onStored = { stored ->
-                    shared.markSaved(
+            if (!sharedRef.beginSave(entry.pageId, entry.revision)) return@forEach
+            val onStored: (String) -> Unit = if (refreshRaster) {
+                { stored ->
+                    sharedRef.markSaved(
                         pageId = entry.pageId,
                         storedJson = stored,
                         savedContent = entry.content,
                         savedRevision = entry.revision,
-                        fingerprint = computeContentFingerprint(stored)
+                        fingerprint = SharedEditorResources.computeContentFingerprint(stored)
                     )
                     schedulePostSaveRasterRefresh(entry.pageId, stored, entry.content)
-                },
+                }
+            } else {
+                { stored ->
+                    sharedRef.markSaved(
+                        pageId = entry.pageId,
+                        storedJson = stored,
+                        savedContent = entry.content,
+                        savedRevision = entry.revision,
+                        fingerprint = SharedEditorResources.computeContentFingerprint(stored)
+                    )
+                }
+            }
+            repo.savePageContentDetached(
+                notebookId = nbId,
+                pageId = entry.pageId,
+                content = entry.content,
+                revision = entry.revision,
+                onStored = onStored,
                 onComplete = {
-                    shared.endDetachedSave(entry.pageId)
+                    sharedRef.endSave(entry.pageId, entry.revision)
                 }
             )
         }
         return true
     }
 
-    fun flushSaveImmediately(triggerSyncOnComplete: Boolean = false) {
+    fun flushSaveImmediately(triggerSyncOnComplete: Boolean = false, refreshRaster: Boolean = true) {
         saveJob?.cancel()
-        if (flushAllDirtyPagesDetached() && triggerSyncOnComplete) {
+        if (flushAllDirtyPagesDetached(refreshRaster = refreshRaster) && triggerSyncOnComplete) {
             // MainActivity.onStop releases the editor gate. Sync joins detached saves.
             container.driveSyncManager.markEditedInEditor()
         }
@@ -2443,7 +2604,7 @@ class EditorViewModel(
         if (isPrimary) {
             container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         }
-        flushSaveImmediately()
+        flushSaveImmediately(refreshRaster = false)
     }
 
     override fun onCleared() {
@@ -2457,7 +2618,7 @@ class EditorViewModel(
         if (isPrimary) {
             container.tabsManager.updatePageIndex(notebookId, _state.value.currentPageIndex)
         }
-        flushAllDirtyPagesDetached()
+        flushAllDirtyPagesDetached(refreshRaster = false)
         val pdfsToEvict = shared.registry.unregisterPane(paneId)
         if (!(isPrimary && switchingTabs)) {
             pdfsToEvict.forEach {
@@ -2466,7 +2627,7 @@ class EditorViewModel(
             }
         }
         if (isPrimary && !switchingTabs) {
-            container.driveSyncManager.requestSyncAfterEditorExit()
+            container.driveSyncManager.requestSyncAfterEditorExit(com.noteit.app.sync.DriveSyncManager.NOTEBOOK_EDITOR_HOLDER)
         }
         super.onCleared()
     }

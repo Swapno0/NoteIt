@@ -53,6 +53,7 @@ class SettingsViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun canInstallPackages(): Boolean = updateManager.canInstallPackages()
+    fun consumeAutoInstallPrompt(apkFile: File): Boolean = updateManager.consumeAutoInstallPrompt(apkFile)
     fun createInstallIntent(apkFile: File): Intent = updateManager.createInstallApkIntent(apkFile)
     fun createUnknownSourcesIntent(): Intent = updateManager.createUnknownSourcesSettingsIntent()
 

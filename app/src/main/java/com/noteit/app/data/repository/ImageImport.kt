@@ -6,9 +6,11 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
+import com.noteit.app.model.PageContentStorage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
@@ -111,7 +113,9 @@ internal object ImageImport {
         val target = File(directory, "img_${UUID.randomUUID()}.$suffix")
         var complete = false
         try {
-            target.outputStream().buffered().use { check(image.compress(format, 92, it)) }
+            PageContentStorage.writeAtomically(target) { out ->
+                BufferedOutputStream(out).use { check(image.compress(format, 92, it)) }
+            }
             check(target.length() > 0)
             complete = true
             return ImportedImage(target.name, image.width, image.height)

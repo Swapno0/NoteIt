@@ -830,6 +830,7 @@ fun UnifiedSecondaryPane(
                         imageDir = viewModel.imageDir,
                         content = state.currentContent,
                         contentVersion = state.contentVersion,
+                        discardPendingStrokesToken = state.discardPendingStrokesToken,
                         toolConfig = displayedConfig,
                         selection = state.activeSelection,
                         selectedBlockId = state.selectedBlockId,

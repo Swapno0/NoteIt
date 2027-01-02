@@ -199,12 +199,7 @@ class DocumentsWorkspaceViewModel(
             folderStore.refresh()
         }
         viewModelScope.launch(Dispatchers.IO) {
-            runCatching {
-                val dir = store.attachment("cleanup.tmp").parentFile ?: return@runCatching
-                val cutoff = System.currentTimeMillis() - 10L * 60L * 1000L
-                dir.listFiles { f -> f.isFile && f.name.endsWith(".recording") && f.lastModified() < cutoff }
-                    ?.forEach { runCatching { it.delete() } }
-            }
+            runCatching { store.cleanupStaleRecordings() }
         }
     }
 
@@ -218,10 +213,10 @@ class DocumentsWorkspaceViewModel(
         val shouldHold = openDocIds.isNotEmpty()
         if (shouldHold && !editorGateHeld) {
             editorGateHeld = true
-            container.driveSyncManager.setEditorActive(true)
+            container.driveSyncManager.setEditorActive(true, com.noteit.app.sync.DriveSyncManager.DOCUMENTS_EDITOR_HOLDER)
         } else if (!shouldHold && editorGateHeld) {
             editorGateHeld = false
-            container.driveSyncManager.requestSyncAfterEditorExit()
+            container.driveSyncManager.requestSyncAfterEditorExit(com.noteit.app.sync.DriveSyncManager.DOCUMENTS_EDITOR_HOLDER)
         }
     }
 
@@ -246,7 +241,7 @@ class DocumentsWorkspaceViewModel(
         secondaryDocumentVm.leave()
         if (editorGateHeld) {
             editorGateHeld = false
-            container.driveSyncManager.requestSyncAfterEditorExit()
+            container.driveSyncManager.requestSyncAfterEditorExit(com.noteit.app.sync.DriveSyncManager.DOCUMENTS_EDITOR_HOLDER)
         }
     }
 
@@ -553,30 +548,27 @@ class DocumentsWorkspaceViewModel(
         val targetIds = docIds.toSet()
         exitSelectionMode()
         viewModelScope.launch {
-            val openMovedIds = HashSet<String>()
+            val openIds = HashSet<String>()
+            var savedOpen = false
             val primaryDocId = documentVm.document?.id
             if (primaryDocId != null && primaryDocId in targetIds) {
-                documentVm.change { it.copy(folderId = folderId) }
-                val snap = documentVm.document
-                if (snap != null) {
-                    runCatching { store.save(snap, notify = false) }
-                    openMovedIds.add(primaryDocId)
+                openIds.add(primaryDocId)
+                if (runCatching { documentVm.applyExternalFolderChange(folderId) }.getOrDefault(false)) {
+                    savedOpen = true
                 }
             }
             val secondaryDocIdOpen = secondaryDocumentVm.document?.id
-            if (secondaryDocIdOpen != null && secondaryDocIdOpen in targetIds && secondaryDocIdOpen !in openMovedIds) {
-                secondaryDocumentVm.change { it.copy(folderId = folderId) }
-                val snap = secondaryDocumentVm.document
-                if (snap != null) {
-                    runCatching { store.save(snap, notify = false) }
-                    openMovedIds.add(secondaryDocIdOpen)
+            if (secondaryDocIdOpen != null && secondaryDocIdOpen in targetIds) {
+                openIds.add(secondaryDocIdOpen)
+                if (runCatching { secondaryDocumentVm.applyExternalFolderChange(folderId) }.getOrDefault(false)) {
+                    savedOpen = true
                 }
             }
-            val remaining = targetIds - openMovedIds
+            val remaining = targetIds - openIds
             val movedRemaining = if (remaining.isNotEmpty()) {
                 runCatching { store.moveDocuments(remaining, folderId) }.getOrDefault(0)
             } else 0
-            if (openMovedIds.isNotEmpty() && movedRemaining == 0) {
+            if (savedOpen && movedRemaining == 0) {
                 store.onChanged()
             }
             if (folderId != null) expandedFolderIds = expandedFolderIds + folderId
@@ -709,6 +701,7 @@ class DocumentsWorkspaceViewModel(
         viewModelScope.launch {
             runCatching { folderStore.renameFolder(id, name, colorHex) }
                 .onSuccess { showToast("Updated folder") }
+                .onFailure { showToast("Could not update folder") }
         }
     }
 
@@ -718,12 +711,14 @@ class DocumentsWorkspaceViewModel(
                 .onSuccess { moved ->
                     if (moved && newParentId != null) expandedFolderIds = expandedFolderIds + newParentId
                 }
+                .onFailure { showToast("Could not move folder") }
         }
     }
 
     fun reorderFolder(parentId: String?, fromId: String, toId: String) {
         viewModelScope.launch {
-            folderStore.reorderSibling(parentId, fromId, toId)
+            runCatching { folderStore.reorderSibling(parentId, fromId, toId) }
+                .onFailure { showToast("Could not reorder folders") }
         }
     }
 
@@ -899,7 +894,7 @@ class DocumentsWorkspaceViewModel(
         vmSlotB.dispose()
         if (editorGateHeld) {
             editorGateHeld = false
-            container.driveSyncManager.requestSyncAfterEditorExit()
+            container.driveSyncManager.requestSyncAfterEditorExit(com.noteit.app.sync.DriveSyncManager.DOCUMENTS_EDITOR_HOLDER)
         }
     }
 }

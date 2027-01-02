@@ -378,106 +378,129 @@ internal class NotebookSync(
         for ((loserItem, loserManifest) in plan.divergentExtras) {
             checkpoint()
             val label = shortTitle(loserManifest.title)
-            onStatus("Resolving duplicate copy of \"$label\"…")
-            restorePdfs(loserManifest.id, loserManifest.title, loserManifest.pdfFileName, loserManifest.pages, onStatus)
-            restoreImagesV2(loserManifest.id, loserManifest.title, loserManifest.images, failIfMissingRemote = true, onStatus = onStatus)
-            val stagedSources = loserManifest.pages.sortedBy { it.pageIndex }.map { entry ->
-                checkpoint()
-                if (entry.isSparseEmpty()) {
-                    check(NotebookFingerprint.matchesEmptyPageHash(entry)) {
-                        "Page hash mismatch for blank page ${entry.pageIndex + 1}."
-                    }
-                    entry to PreparedPageSource.Empty
-                } else {
-                    val staged = ensureStagedPageBlob(loserManifest.id, entry) {
-                        onStatus("Downloading duplicate \"$label\" — page ${entry.pageIndex + 1}…")
-                    }
-                    entry to if (staged.isEmpty) {
-                        PreparedPageSource.Empty
-                    } else {
-                        PreparedPageSource.StagedBlob(staged.file, staged.strokeCount)
-                    }
-                }
-            }
-            materializeStagedImages(loserManifest.id, loserManifest.images)
-
-            val conflictId = java.util.UUID.randomUUID().toString()
-            val pdfMap = mutableMapOf<String, String>()
-            val newMainPdfName = loserManifest.pdfFileName?.let { origName ->
-                val srcFile = repository.pdfFile(origName)
-                check(srcFile.isFile && srcFile.length() > 0L) { "Missing source PDF for duplicate copy of ${loserManifest.title}" }
-                val targetName = "$conflictId.pdf"
-                val dstFile = repository.pdfFile(targetName)
-                PageContentStorage.writeAtomically(dstFile) { out ->
-                    srcFile.inputStream().buffered().use { it.copyTo(out) }
-                }
-                pdfMap[origName] = targetName
-                targetName
-            }
-            for (pagePdf in loserManifest.pages.mapNotNull { it.pdfFileName }.distinct()) {
-                if (pagePdf in pdfMap) continue
-                val srcFile = repository.pdfFile(pagePdf)
-                check(srcFile.isFile && srcFile.length() > 0L) { "Missing inserted PDF for duplicate copy of ${loserManifest.title}" }
-                val targetName = "${conflictId}_pdf_${java.util.UUID.randomUUID()}.pdf"
-                val dstFile = repository.pdfFile(targetName)
-                PageContentStorage.writeAtomically(dstFile) { out ->
-                    srcFile.inputStream().buffered().use { it.copyTo(out) }
-                }
-                pdfMap[pagePdf] = targetName
-            }
-
-            val now = System.currentTimeMillis()
-            val conflictPages = stagedSources.map { (entry, source) ->
-                checkpoint()
-                val (contentRef, strokeCount) = when (source) {
-                    PreparedPageSource.Empty -> "" to 0
-                    is PreparedPageSource.StagedBlob ->
-                        PageContentStorage.stageVerifiedBinaryFile(source.file) to source.strokeCount
-                    is PreparedPageSource.LocalReuse -> error("Unexpected local reuse in duplicate manifest resolution")
-                }
-                PageEntity(
-                    id = java.util.UUID.randomUUID().toString(),
-                    notebookId = conflictId,
-                    pageIndex = entry.pageIndex,
-                    widthPt = entry.widthPt,
-                    heightPt = entry.heightPt,
-                    template = entry.template,
-                    paperColorHex = entry.paperColorHex,
-                    bookmarkLabel = entry.bookmarkLabel,
-                    bookmarkColorHex = entry.bookmarkColorHex,
-                    pdfFileName = entry.pdfFileName?.let { pdfMap[it] },
-                    pdfPageIndex = entry.pdfPageIndex,
-                    contentJson = contentRef,
-                    strokeCount = strokeCount,
-                    updatedAt = now
-                )
-            }
-            val conflictEntity = NotebookEntity(
-                id = conflictId,
-                title = "${loserManifest.title} (Conflict)",
-                folderId = loserManifest.folderId,
-                coverColorHex = loserManifest.coverColorHex,
-                coverStyle = loserManifest.coverStyle,
-                defaultTemplate = loserManifest.defaultTemplate,
-                defaultPaperColorHex = loserManifest.defaultPaperColorHex,
-                pdfFileName = newMainPdfName,
-                pageCount = conflictPages.size.coerceAtLeast(1),
-                isFavorite = loserManifest.isFavorite,
-                isDeleted = states[notebookId] == NotebookState.TRASHED,
-                isDatabaseNotebook = false,
-                driveFileId = null,
-                remoteRevision = null,
-                drivePdfFileId = null,
-                driveSourcePdfFileId = null,
-                syncStatus = SyncStatus.DIRTY.name,
-                createdAt = loserManifest.createdAt,
-                updatedAt = now,
-                lastOpenedAt = now,
-                lastSyncedAt = 0L
+            val conflictId = duplicateManifestConflictId(
+                notebookId = notebookId,
+                loserDriveItemId = loserItem.id,
+                loserFingerprintDigest = NotebookFingerprint.of(loserManifest).digest()
             )
-            repository.insertStandaloneConflictCopy(conflictEntity, conflictPages, canApply)
+            val existingConflict = repository.getNotebookById(conflictId)
+            if (existingConflict == null) {
+                onStatus("Resolving duplicate copy of \"$label\"…")
+                restorePdfs(loserManifest.id, loserManifest.title, loserManifest.pdfFileName, loserManifest.pages, onStatus)
+                restoreImagesV2(loserManifest.id, loserManifest.title, loserManifest.images, failIfMissingRemote = true, onStatus = onStatus)
+                val stagedSources = loserManifest.pages.sortedBy { it.pageIndex }.map { entry ->
+                    checkpoint()
+                    if (entry.isSparseEmpty()) {
+                        check(NotebookFingerprint.matchesEmptyPageHash(entry)) {
+                            "Page hash mismatch for blank page ${entry.pageIndex + 1}."
+                        }
+                        entry to PreparedPageSource.Empty
+                    } else {
+                        val staged = ensureStagedPageBlob(loserManifest.id, entry) {
+                            onStatus("Downloading duplicate \"$label\" — page ${entry.pageIndex + 1}…")
+                        }
+                        entry to if (staged.isEmpty) {
+                            PreparedPageSource.Empty
+                        } else {
+                            PreparedPageSource.StagedBlob(staged.file, staged.strokeCount)
+                        }
+                    }
+                }
+                materializeStagedImages(loserManifest.id, loserManifest.images)
+
+                val createdPdfFiles = mutableListOf<File>()
+                try {
+                    val pdfMap = mutableMapOf<String, String>()
+                    val newMainPdfName = loserManifest.pdfFileName?.let { origName ->
+                        val srcFile = repository.pdfFile(origName)
+                        check(srcFile.isFile && srcFile.length() > 0L) { "Missing source PDF for duplicate copy of ${loserManifest.title}" }
+                        val targetName = "$conflictId.pdf"
+                        val dstFile = repository.pdfFile(targetName)
+                        PageContentStorage.writeAtomically(dstFile) { out ->
+                            srcFile.inputStream().buffered().use { it.copyTo(out) }
+                        }
+                        createdPdfFiles.add(dstFile)
+                        pdfMap[origName] = targetName
+                        targetName
+                    }
+                    for (pagePdf in loserManifest.pages.mapNotNull { it.pdfFileName }.distinct()) {
+                        if (pagePdf in pdfMap) continue
+                        val srcFile = repository.pdfFile(pagePdf)
+                        check(srcFile.isFile && srcFile.length() > 0L) { "Missing inserted PDF for duplicate copy of ${loserManifest.title}" }
+                        val targetName = "${conflictId}_pdf_${java.util.UUID.randomUUID()}.pdf"
+                        val dstFile = repository.pdfFile(targetName)
+                        PageContentStorage.writeAtomically(dstFile) { out ->
+                            srcFile.inputStream().buffered().use { it.copyTo(out) }
+                        }
+                        createdPdfFiles.add(dstFile)
+                        pdfMap[pagePdf] = targetName
+                    }
+
+                    val now = System.currentTimeMillis()
+                    val conflictPages = stagedSources.map { (entry, source) ->
+                        checkpoint()
+                        val (contentRef, strokeCount) = when (source) {
+                            PreparedPageSource.Empty -> "" to 0
+                            is PreparedPageSource.StagedBlob ->
+                                PageContentStorage.stageVerifiedBinaryFile(source.file) to source.strokeCount
+                            is PreparedPageSource.LocalReuse -> error("Unexpected local reuse in duplicate manifest resolution")
+                        }
+                        PageEntity(
+                            id = java.util.UUID.randomUUID().toString(),
+                            notebookId = conflictId,
+                            pageIndex = entry.pageIndex,
+                            widthPt = entry.widthPt,
+                            heightPt = entry.heightPt,
+                            template = entry.template,
+                            paperColorHex = entry.paperColorHex,
+                            bookmarkLabel = entry.bookmarkLabel,
+                            bookmarkColorHex = entry.bookmarkColorHex,
+                            pdfFileName = entry.pdfFileName?.let { pdfMap[it] },
+                            pdfPageIndex = entry.pdfPageIndex,
+                            contentJson = contentRef,
+                            strokeCount = strokeCount,
+                            updatedAt = now
+                        )
+                    }
+                    val conflictEntity = NotebookEntity(
+                        id = conflictId,
+                        title = "${loserManifest.title} (Conflict)",
+                        folderId = loserManifest.folderId,
+                        coverColorHex = loserManifest.coverColorHex,
+                        coverStyle = loserManifest.coverStyle,
+                        defaultTemplate = loserManifest.defaultTemplate,
+                        defaultPaperColorHex = loserManifest.defaultPaperColorHex,
+                        pdfFileName = newMainPdfName,
+                        pageCount = conflictPages.size.coerceAtLeast(1),
+                        isFavorite = loserManifest.isFavorite,
+                        isDeleted = states[notebookId] == NotebookState.TRASHED,
+                        isDatabaseNotebook = false,
+                        driveFileId = null,
+                        remoteRevision = null,
+                        drivePdfFileId = null,
+                        driveSourcePdfFileId = null,
+                        syncStatus = SyncStatus.DIRTY.name,
+                        createdAt = loserManifest.createdAt,
+                        updatedAt = now,
+                        lastOpenedAt = now,
+                        lastSyncedAt = 0L
+                    )
+                    repository.insertStandaloneConflictCopy(conflictEntity, conflictPages, canApply)
+                } catch (t: Throwable) {
+                    createdPdfFiles.forEach { runCatching { it.delete() } }
+                    throw t
+                }
+                conflicts++
+            }
+            val conflictNb = repository.getNotebookById(conflictId)
+                ?: error("Missing conflict copy $conflictId")
+            if (remoteById[conflictId].isNullOrEmpty() && conflictNb.driveFileId == null) {
+                checkpoint()
+                val conflictScan = buildLocalManifest(conflictNb)
+                uploadV2(conflictNb, conflictScan, existingManifest = null, supersededV1 = emptyList(), onStatus = onStatus)
+            }
+            checkpoint()
             apiClient.deleteFilePermanently(token, loserItem.id)
-            conflicts++
         }
         for (extraItem in plan.identicalExtras) {
             checkpoint()
@@ -1131,7 +1154,7 @@ internal class NotebookSync(
             images = finalImages.toList(),
             hasPdfBackground = merged.pdfFileName != null || normalizedEntries.any { it.pdfFileName != null }
         )
-        val uploadedManifest = uploadManifestFile(notebook, finalManifest, remoteItem, recordPending = true)
+        val uploadedManifest = uploadManifestFile(notebook, finalManifest, remoteItem, recordPending = false)
         materializeStagedImages(merged.id, finalImages)
         val mergedPageEntities = materializePreparedPages(merged.id, preparedPages)
         applyManifestPages(notebook, uploadedManifest, finalManifest, mergedPageEntities, mainPdfId, conflict = false)
@@ -1196,7 +1219,7 @@ internal class NotebookSync(
             }
             uploadPageBlobFromContent(bundle.id, entry, pageById.getValue(entry.id).content)
         }
-        val uploadedManifest = uploadManifestFile(notebook, manifest, existingManifest = null, recordPending = true)
+        val uploadedManifest = uploadManifestFile(notebook, manifest, existingManifest = null, recordPending = false)
         val pageEntities = bundle.pages.sortedBy { it.pageIndex }.map { p ->
             checkpoint()
             PageEntity(
@@ -1651,7 +1674,13 @@ internal class NotebookSync(
         val syncTmpDir = File(context.cacheDir, "sync_tmp").apply { mkdirs() }
         val tmpFile = File(syncTmpDir, "dl_${item.id}_${System.nanoTime()}.manifest.gz")
         val manifest = try {
-            val downloaded = apiClient.downloadFileToFile(token, item.id, tmpFile, canApply)
+            val downloaded = apiClient.downloadFileToFile(
+                token,
+                item.id,
+                tmpFile,
+                canApply,
+                maxBytes = GoogleDriveApiClient.DEFAULT_MAX_DOWNLOAD_BYTES
+            )
             if (!downloaded || tmpFile.length() == 0L) {
                 error("Could not read ${item.name}. Both versions have been kept.")
             }

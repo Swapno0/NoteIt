@@ -142,11 +142,17 @@ internal data class NotebookFingerprint(
             for ((id, hash) in pages.entries.sortedBy { it.key }) {
                 append('\n').append(id).append('=').append(hash)
             }
+            if (pageOrder != null) {
+                append("\norder=").append(pageOrder.joinToString(","))
+            }
         }
     )
 
-    fun sameContentAs(other: NotebookFingerprint?): Boolean =
-        other != null && metadata == other.metadata && pages == other.pages
+    fun sameContentAs(other: NotebookFingerprint?): Boolean {
+        if (other == null || metadata != other.metadata || pages != other.pages) return false
+        if (pageOrder != null && other.pageOrder != null && pageOrder != other.pageOrder) return false
+        return true
+    }
 
     companion object {
         private val json = PageContentSerializer.json
@@ -371,6 +377,14 @@ internal data class DuplicateManifestResolution(
     val divergentExtras: List<Pair<RemoteDriveItem, NotebookManifestV2>>
 )
 
+internal fun duplicateManifestConflictId(
+    notebookId: String,
+    loserDriveItemId: String,
+    loserFingerprintDigest: String
+): String = UUID.nameUUIDFromBytes(
+    "dup-manifest:$notebookId:$loserDriveItemId:$loserFingerprintDigest".toByteArray(Charsets.UTF_8)
+).toString()
+
 internal fun classifyDuplicateManifests(
     candidates: List<Pair<RemoteDriveItem, NotebookManifestV2>>
 ): DuplicateManifestResolution {
@@ -452,7 +466,7 @@ internal fun computeOrphanBlobsToDelete(
     nowMs: Long = System.currentTimeMillis()
 ): List<RemoteDriveItem> {
     fun isOldEnough(item: RemoteDriveItem): Boolean =
-        minAgeMs <= 0L || item.modifiedTimeMs <= 0L || (nowMs - item.modifiedTimeMs) >= minAgeMs
+        minAgeMs <= 0L || (item.modifiedTimeMs > 0L && (nowMs - item.modifiedTimeMs) >= minAgeMs)
 
     val livePages = manifest.pages.mapNotNullTo(HashSet(manifest.pages.size)) {
         it.pageBlobName?.takeIf(String::isNotBlank)

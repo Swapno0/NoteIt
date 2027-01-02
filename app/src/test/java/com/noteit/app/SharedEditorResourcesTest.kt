@@ -5,6 +5,10 @@ import com.noteit.app.model.PageContent
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import com.noteit.app.ui.editor.SharedEditorResources
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -14,7 +18,7 @@ import org.junit.Test
 class SharedEditorResourcesTest {
 
     private fun newShared(): SharedEditorResources =
-        SharedEditorResources(maxContentBytes = 1024 * 1024, onEvictDirtyPage = { _, _, _ -> })
+        SharedEditorResources(maxContentBytes = 1024 * 1024, onEvictDirtyPage = { _, _, _, _ -> })
 
     private fun strokeContent(id: String): PageContent = PageContent(
         strokes = listOf(
@@ -193,7 +197,7 @@ class SharedEditorResourcesTest {
         val evicted = mutableListOf<String>()
         val shared = SharedEditorResources(
             maxContentBytes = 1024,
-            onEvictDirtyPage = { _, pageId, _ -> evicted.add(pageId) }
+            onEvictDirtyPage = { _, pageId, _, _ -> evicted.add(pageId) }
         )
         val nb = "nb-1"
         val dirtyPage = "page-dirty"
@@ -212,5 +216,97 @@ class SharedEditorResourcesTest {
         assertTrue(shared.isDirty(dirtyPage))
         shared.markSaved(dirtyPage, "@file:d2.nbin.gz", twoStrokeContent(), rev2, fingerprint = "fp-2")
         assertFalse(shared.isDirty(dirtyPage))
+    }
+
+    @Test
+    fun beginSaveDeduplicatesSameRevisionAllowsNewerAndPermitsRetryAfterEndSave() {
+        val shared = newShared()
+        val nb = "nb-1"
+        val p = "page-save"
+        val rev1 = shared.putLiveEdit(nb, p, strokeContent("s1"), "pane-1")
+
+        assertTrue(shared.beginSave(p, rev1))
+        assertFalse(shared.beginSave(p, rev1))
+        assertTrue(shared.hasInFlightSave(p))
+
+        // Newer revision is permitted while older is in flight.
+        val rev2 = shared.putLiveEdit(nb, p, twoStrokeContent(), "pane-1")
+        assertTrue(shared.beginSave(p, rev2))
+        // Older revision is rejected while rev2 is in flight.
+        assertFalse(shared.beginSave(p, rev1))
+
+        // If rev2 ends without markSaved (e.g. IO failure), retry is allowed.
+        shared.endSave(p, rev2)
+        shared.endSave(p, rev1)
+        assertFalse(shared.hasInFlightSave(p))
+        assertTrue(shared.beginSave(p, rev2))
+
+        shared.markSaved(p, "@file:p_v2.nbin.gz", twoStrokeContent(), rev2, fingerprint = "fp-2")
+        shared.endSave(p, rev2)
+        assertFalse(shared.beginSave(p, rev2))
+        assertFalse(shared.beginSave(p, rev1))
+    }
+
+    @Test
+    fun latestPersistedContentJsonTracksLatestAndClearsOnRemovePage() {
+        val shared = newShared()
+        val p = "page-ref"
+        assertNull(shared.latestPersistedContentJson(p))
+
+        val rev1 = shared.putLiveEdit("nb-1", p, strokeContent("s1"), "pane-1")
+        shared.markSaved(p, "@file:p_v1.nbin.gz", strokeContent("s1"), rev1, fingerprint = "fp-1")
+        assertEquals("@file:p_v1.nbin.gz", shared.latestPersistedContentJson(p))
+
+        val rev2 = shared.putLiveEdit("nb-1", p, twoStrokeContent(), "pane-1")
+        shared.markSaved(p, "@file:p_v2.nbin.gz", twoStrokeContent(), rev2, fingerprint = "fp-2")
+        assertEquals("@file:p_v2.nbin.gz", shared.latestPersistedContentJson(p))
+
+        // Stale rev1 must not overwrite latestPersistedContentJson.
+        shared.markSaved(p, "@file:p_v1.nbin.gz", strokeContent("s1"), rev1, fingerprint = "fp-1")
+        assertEquals("@file:p_v2.nbin.gz", shared.latestPersistedContentJson(p))
+
+        shared.removePage(p)
+        assertNull(shared.latestPersistedContentJson(p))
+    }
+
+    @Test
+    fun liveUpdatesDropOldestOnOverflowRatherThanNewest() = runTest {
+        val shared = newShared()
+        val nb = "nb-1"
+        val p = "page-burst"
+        val release = CompletableDeferred<Unit>()
+        val received = mutableListOf<Long>()
+        val collector = launch(UnconfinedTestDispatcher(testScheduler)) {
+            shared.liveUpdates.collect { update ->
+                release.await()
+                received.add(update.revision)
+            }
+        }
+        var lastRev = 0L
+        repeat(300) { i ->
+            lastRev = shared.putLiveEdit(nb, p, strokeContent("s-$i"), "pane-src")
+        }
+        release.complete(Unit)
+        testScheduler.advanceUntilIdle()
+        collector.cancel()
+
+        // DROP_OLDEST retains the newest 256 buffered emissions (45..300) alongside the
+        // in-flight first emission (1), never dropping the newest update.
+        assertEquals(300L, lastRev)
+        assertEquals(257, received.size)
+        assertEquals(1L, received.first())
+        assertEquals(45L, received[1])
+        assertEquals(lastRev, received.last())
+        assertEquals(strokeContent("s-299"), shared.getCached(p))
+    }
+
+    @Test
+    fun computeContentFingerprintUsesSha256Format() {
+        assertEquals("0:", SharedEditorResources.computeContentFingerprint(""))
+        val fp = SharedEditorResources.computeContentFingerprint("@file:abc.nbin.gz")
+        assertTrue(fp.startsWith("17:"))
+        assertEquals(3 + 64, fp.length)
+        assertFalse(fp == "17:${"@file:abc.nbin.gz".hashCode()}")
+        assertEquals(fp, SharedEditorResources.computeContentFingerprint("@file:abc.nbin.gz"))
     }
 }

@@ -42,7 +42,8 @@ data class DatabaseProperty(
     val type: PropertyType,
     val options: List<PropertyOption> = emptyList(),
     val targetDatePropertyId: String? = null,
-    val sortOrder: Int = 0
+    val sortOrder: Int = 0,
+    val deletedOptionIds: Set<String> = emptySet()
 )
 
 @Serializable
@@ -180,7 +181,8 @@ enum class RecurringDeleteScope {
 data class RecurrenceSpec(
     val rule: RecurrenceRule = RecurrenceRule.NONE,
     val untilEpochDay: Long? = null,
-    val excludedEpochDays: Set<Long> = emptySet()
+    val excludedEpochDays: Set<Long> = emptySet(),
+    val untilUpdatedAt: Long? = null
 ) {
     val isRepeating: Boolean get() = rule != RecurrenceRule.NONE
 
@@ -191,6 +193,7 @@ data class RecurrenceSpec(
         if (excludedEpochDays.isNotEmpty()) {
             parts.add("EX=${excludedEpochDays.sorted().joinToString(",")}")
         }
+        untilUpdatedAt?.let { parts.add("UTS=$it") }
         return parts.joinToString(";")
     }
 
@@ -217,6 +220,7 @@ data class RecurrenceSpec(
                 .getOrDefault(RecurrenceRule.NONE)
             if (rule == RecurrenceRule.NONE) return RecurrenceSpec()
             var until: Long? = null
+            var untilUpdatedAt: Long? = null
             val excluded = linkedSetOf<Long>()
             for (i in 1 until tokens.size) {
                 val part = tokens[i].trim()
@@ -229,9 +233,17 @@ data class RecurrenceSpec(
                             tok.trim().toLongOrNull()?.let { excluded.add(it) }
                         }
                     }
+                    part.startsWith("UTS=") -> {
+                        untilUpdatedAt = part.removePrefix("UTS=").toLongOrNull()
+                    }
                 }
             }
-            return RecurrenceSpec(rule = rule, untilEpochDay = until, excludedEpochDays = excluded)
+            return RecurrenceSpec(
+                rule = rule,
+                untilEpochDay = until,
+                excludedEpochDays = excluded,
+                untilUpdatedAt = untilUpdatedAt
+            )
         }
     }
 }

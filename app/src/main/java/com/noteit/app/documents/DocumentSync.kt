@@ -74,20 +74,13 @@ class DocumentSync(
                 id in existingLocalDocIds ||
                 (id in remoteLoosePurged && id !in localPurged)
         }
-        val needsPurgeWork = activePurgeTargets.any { id ->
-            grouped[id].orEmpty().isNotEmpty() || mediaByDoc[id].orEmpty().isNotEmpty() || id in existingLocalDocIds
-        }
-        val liveLocalAttachments = if (needsPurgeWork) {
-            store.referencedAttachmentsExcluding(allPurged)
-        } else {
-            emptySet()
-        }
+        val purgedIdsWithRemoteMedia = activePurgeTargets.filter { mediaByDoc[it].orEmpty().isNotEmpty() }
         for (id in activePurgeTargets) {
             checkActive()
             val existsLocally = id in existingLocalDocIds
             if (id !in localPurged && existsLocally) {
                 val local = runCatching { store.load(id) }.getOrNull()
-                val base = store.syncPrefs.getString("base-$id", null)
+                val base = store.syncedRevision(id)
                 if (local != null && !local.deleted && local.revision != base) {
                     val copyId = DocumentRevisions.conflictId("purge:$id:${local.revision}")
                     if (copyId !in allPurged && !store.file(copyId).exists()) {
@@ -103,23 +96,9 @@ class DocumentSync(
                     }
                 }
             }
-            val safeAttachments = if (id !in localPurged && existsLocally) {
-                store.referencedAttachmentsExcluding(allPurged)
-            } else {
-                liveLocalAttachments
-            }
             grouped[id].orEmpty().forEach { item ->
                 checkActive()
                 api.deleteFilePermanently(token, item.id)
-            }
-            if (safeAttachments != null) {
-                mediaByDoc[id].orEmpty().forEach { item ->
-                    if (item.name !in safeAttachments) {
-                        checkActive()
-                        api.deleteFilePermanently(token, item.id)
-                        media.remove(item.name)
-                    }
-                }
             }
             if (existsLocally || (id in remoteLoosePurged && id !in localPurged)) {
                 store.deleteDocumentPermanently(
@@ -163,7 +142,7 @@ class DocumentSync(
             checkActive()
             val temp = File(store.root, "download-${UUID.randomUUID()}.tmp")
             try {
-                check(api.downloadFileToFile(token, item.id, temp, canContinue)) { "Document download interrupted" }
+                check(api.downloadFileToFile(token, item.id, temp, canContinue, maxBytes = 16L * 1024L * 1024L)) { "Document download interrupted" }
                 check(temp.length() <= 16 * 1024 * 1024) { "Document is too large to open safely" }
                 val doc = store.json.decodeFromString<TextDocument>(temp.readText())
                 require(doc.id == item.noteItId)
@@ -195,7 +174,7 @@ class DocumentSync(
                 val heads = remote.filter { it.name in headNames }
                     .distinctBy { it.name }
                     .sortedWith(compareBy<RemoteDriveItem>({ it.modifiedTimeMs }, { it.name }))
-                val base = store.syncPrefs.getString("base-$id", null)
+                val base = store.syncedRevision(id)
                 val winner = heads.lastOrNull()
                 val winnerRevision = winner?.name?.split('.')?.get(2)
                 val summary = summariesById[id]
@@ -258,7 +237,9 @@ class DocumentSync(
                             )
                         }
                     }
-                    store.save(downloaded, false)
+                    check(store.saveIfRevisionMatches(downloaded, expectedRevision = local.revision, notify = false)) {
+                        "Document changed locally during sync; will retry."
+                    }
                     if (winnerRevision != null) {
                         store.recordKnownRevision(id, winnerRevision)
                         if (heads.size == 1) store.recordSyncedRevision(id, winnerRevision)
@@ -268,7 +249,9 @@ class DocumentSync(
                     val downloaded = download(winner)
                     downloadedRev = downloaded.revision
                     checkActive()
-                    store.save(downloaded, false)
+                    check(store.saveIfRevisionMatches(downloaded, expectedRevision = local?.revision, notify = false)) {
+                        "Document changed locally during sync; will retry."
+                    }
                     if (winnerRevision != null) {
                         store.recordKnownRevision(id, winnerRevision)
                         if (heads.size == 1) store.recordSyncedRevision(id, winnerRevision)
@@ -276,8 +259,11 @@ class DocumentSync(
                 }
                 checkActive()
                 if (heads.size > 1) {
+                    val expectedMergeRev = downloadedRev ?: local?.revision
                     val resolved = store.load(id).copy(revision = DocumentRevisions.conflictId("merge:" + heads.joinToString("|") { it.name }))
-                    store.save(resolved, false)
+                    check(store.saveIfRevisionMatches(resolved, expectedRevision = expectedMergeRev, notify = false)) {
+                        "Document changed locally during sync; will retry."
+                    }
                     val uploadedName = upload(resolved, boundedParents)
                     DocumentRevisions.prunableAncestors(remote, uploadedName).forEach { old ->
                         runCatching { api.deleteFilePermanently(token, old.id) }
@@ -304,6 +290,21 @@ class DocumentSync(
             } catch (t: Throwable) {
                 if (shouldAbortSyncPass(t, canContinue)) throw t
                 failedDocuments.add(summary.title.ifBlank { summary.id })
+            }
+        }
+        // Only remove purged documents' Drive attachments AFTER all remote docs & conflict copies have been pulled and reconciled.
+        if (purgedIdsWithRemoteMedia.isNotEmpty() && failedDocuments.isEmpty()) {
+            val liveAttachments = store.referencedAttachmentsExcluding(allPurged)
+            if (liveAttachments != null) {
+                for (id in purgedIdsWithRemoteMedia) {
+                    mediaByDoc[id].orEmpty().forEach { item ->
+                        if (item.name !in liveAttachments) {
+                            checkActive()
+                            api.deleteFilePermanently(token, item.id)
+                            media.remove(item.name)
+                        }
+                    }
+                }
             }
         }
         return syncedCount
@@ -344,7 +345,15 @@ class DocumentSync(
             for (item in remoteMatches) {
                 val temp = File(store.root, "download-folders-${UUID.randomUUID()}.tmp")
                 val decoded = try {
-                    check(api.downloadFileToFile(token, item.id, temp, canContinue)) {
+                    check(
+                        api.downloadFileToFile(
+                            token,
+                            item.id,
+                            temp,
+                            canContinue,
+                            maxBytes = GoogleDriveApiClient.DEFAULT_MAX_DOWNLOAD_BYTES
+                        )
+                    ) {
                         "Document folders download interrupted"
                     }
                     checkActive()
@@ -360,10 +369,10 @@ class DocumentSync(
 
             if (!hasLocalData && remoteMerged == null) return 0
 
-            val freshLocal = folders.getSnapshot()
-            val merged = if (remoteMerged != null) DocumentFolderLogic.mergePayloads(freshLocal, remoteMerged) else freshLocal
-            if (merged != freshLocal) {
-                folders.applyMergedPayload(merged, notify = false)
+            val (changedLocally, merged) = if (remoteMerged != null) {
+                folders.mergeAndSaveRemote(remoteMerged, notify = false)
+            } else {
+                false to folders.getSnapshot()
             }
             val shouldUpload = remoteMeta == null || duplicates.isNotEmpty() || merged != remoteMerged
             if (shouldUpload && (merged.folders.isNotEmpty() || merged.orders.isNotEmpty())) {
@@ -400,7 +409,7 @@ class DocumentSync(
                 syncMeta?.setDocumentFoldersRevision(remoteRev)
                 syncMeta?.clearDocumentFoldersDirtyIfUnchanged(snapshotGen)
             }
-            return if (merged != freshLocal) 1 else 0
+            return if (changedLocally) 1 else 0
         }
         return 0
     }

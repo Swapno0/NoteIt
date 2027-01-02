@@ -21,13 +21,21 @@ export PATH="$JAVA_HOME/bin:$ANDROID_HOME/platform-tools:$PATH"
 Output APK: `app/build/outputs/apk/debug/app-debug.apk`
 
 ## How to Release an Update to All Users (Free via GitHub Releases)
-1. Bump `versionCode` and `versionName` in `app/build.gradle.kts` (e.g., `versionCode = 3`, `versionName = "1.0.2"`).
-2. Run `./gradlew assembleDebug` on the same machine so the APK uses the same signing key (users update in place without losing notes or breaking Google Drive OAuth).
-3. Create a new release at [github.com/Swapno0/NoteIt/releases/new](https://github.com/Swapno0/NoteIt/releases/new):
-   - Tag: e.g. `v1.0.2`
-   - Attach `app/build/outputs/apk/debug/app-debug.apk`
+1. Bump `versionCode` and `versionName` in `app/build.gradle.kts` (e.g., `versionCode = 48`, `versionName = "1.0.47"`).
+2. Configure your persistent release signing keystore (so users update in place without losing notes or breaking Google Drive OAuth) using either a git-ignored `keystore.properties` file at the repo root (`storeFile`, `storePassword`, `keyAlias`, `keyPassword`) or the environment variables `NOTEIT_KEYSTORE_PATH`, `NOTEIT_KEYSTORE_PASSWORD`, `NOTEIT_KEY_ALIAS`, and `NOTEIT_KEY_PASSWORD`.
+3. Build a **signed release APK** with R8 minification & resource shrinking (do **not** ship `app-debug.apk`):
+   ```bash
+   ./gradlew assembleRelease
+   ```
+   Copy `app/build/outputs/apk/release/app-release.apk` to e.g. `NoteIt-v1.0.47.apk` and optionally generate a SHA-256 checksum file:
+   ```bash
+   sha256sum NoteIt-v1.0.47.apk > NoteIt-v1.0.47.apk.sha256
+   ```
+4. Create a new release at [github.com/Swapno0/NoteIt/releases/new](https://github.com/Swapno0/NoteIt/releases/new):
+   - Tag: e.g. `v1.0.47`
+   - Attach `NoteIt-v1.0.47.apk` (or `app-release.apk`) and optionally `NoteIt-v1.0.47.apk.sha256`
    - Click **Publish release**.
-4. Everyone using NoteIt automatically sees the update banner in the Library (and in **Settings → App Updates**) and can download & install in one tap.
+5. Everyone using NoteIt automatically sees the update banner in the Library (and in **Settings → App Updates**) and can download, verify, and install in one tap.
 
 ## Docs
 - [GOOGLE_DRIVE_SETUP.md](GOOGLE_DRIVE_SETUP.md) — Google Cloud OAuth setup instructions
