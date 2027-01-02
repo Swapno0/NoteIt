@@ -102,14 +102,11 @@ fun ToolSettingsPopover(
                     if (changingStyle) {
                         Text("Brush over handwriting to restyle entire strokes.",
                             style = MaterialTheme.typography.bodySmall)
-                    }
-                    val choosePen = if (changingStyle) onSetStylePen else onSelectTool
-                    if (choosePen != null) {
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             listOf(ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.BALLPOINT, ToolType.BRUSH, ToolType.PENCIL).forEach { pen ->
                                 FilterChip(
-                                    selected = (if (changingStyle) config.stylePen else config.toolType) == pen,
-                                    onClick = { choosePen(pen) },
+                                    selected = config.stylePen == pen,
+                                    onClick = { onSetStylePen(pen) },
                                     label = { Text(pen.displayName) }
                                 )
                             }

@@ -188,14 +188,14 @@ abstract class NoteItDatabase : RoomDatabase() {
                 db.penPresetDao().upsertAll(
                     listOf(
                         PenPresetEntity(
-                            id = "preset-fountain-black",
-                            label = "Ink",
-                            toolType = ToolType.FOUNTAIN.name,
+                            id = "preset-ballpoint-black",
+                            label = "Black",
+                            toolType = ToolType.BALLPOINT.name,
                             colorArgb = 0xFF1E293B,
-                            strokeWidth = 4.5f,
+                            strokeWidth = 3.6f,
                             opacity = 1f,
-                            pressureSensitivity = 0.72f,
-                            smoothing = 0.5f,
+                            pressureSensitivity = 0.25f,
+                            smoothing = 0.4f,
                             sortOrder = 0
                         ),
                         PenPresetEntity(
@@ -210,14 +210,14 @@ abstract class NoteItDatabase : RoomDatabase() {
                             sortOrder = 1
                         ),
                         PenPresetEntity(
-                            id = "preset-brush-crimson",
-                            label = "Accent",
-                            toolType = ToolType.BRUSH.name,
+                            id = "preset-ballpoint-crimson",
+                            label = "Red",
+                            toolType = ToolType.BALLPOINT.name,
                             colorArgb = 0xFFDC2626,
-                            strokeWidth = 7.5f,
+                            strokeWidth = 4.0f,
                             opacity = 1f,
-                            pressureSensitivity = 0.85f,
-                            smoothing = 0.55f,
+                            pressureSensitivity = 0.25f,
+                            smoothing = 0.4f,
                             sortOrder = 2
                         ),
                         PenPresetEntity(

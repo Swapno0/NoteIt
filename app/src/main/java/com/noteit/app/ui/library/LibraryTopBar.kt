@@ -41,6 +41,8 @@ internal fun LibraryTopBar(
     onManageFolders: () -> Unit,
     onCustomize: () -> Unit,
     onImport: () -> Unit,
+    onImportMarkdown: () -> Unit = {},
+    onNewDocument: () -> Unit = {},
     onSort: (SortOption) -> Unit,
     onToggleView: () -> Unit,
     onSettings: () -> Unit,
@@ -60,7 +62,7 @@ internal fun LibraryTopBar(
             value = state.searchQuery,
             onValueChange = onQuery,
             singleLine = true,
-            placeholder = { Text("Search notes, PDFs and databases", maxLines = 1) },
+            placeholder = { Text("Search notes, docs & PDFs", maxLines = 1) },
             leadingIcon = {
                 IconButton(onClick = ::closeSearch) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "Close search")
@@ -131,12 +133,16 @@ internal fun LibraryTopBar(
                             onClick = { menu = false; click() }
                         )
                     }
-                    if (state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty()) {
+                    if (state.childFolders.isNotEmpty() || state.notebooks.isNotEmpty() || state.documents.isNotEmpty()) {
                         action("Select multiple", Icons.Default.Checklist, onSelect)
                     }
                     if (!roomy) {
                         if (openTabCount > 0) action("Resume tabs ($openTabCount)", Icons.Default.Tab, onResumeTabs)
                         action("Import PDF", Icons.Default.UploadFile, onImport)
+                    }
+                    if (state.filter != LibraryFilter.TRASH) {
+                        action("New document", Icons.Default.Article, onNewDocument)
+                        action("Import Markdown (.md)", Icons.Default.Description, onImportMarkdown)
                     }
                     action("Sort", Icons.AutoMirrored.Filled.Sort) { sorting = true }
                     if (state.isGridView) action("List view", Icons.AutoMirrored.Filled.ViewList, onToggleView)
@@ -146,7 +152,6 @@ internal fun LibraryTopBar(
                     }
                     if (state.filter != LibraryFilter.TRASH) {
                         action("Create folder", Icons.Default.CreateNewFolder, onNewFolder)
-                        action("Create database", Icons.Default.Storage, onNewDatabase)
                     }
                     action("Manage folders", Icons.Default.FolderOpen, onManageFolders)
                     action("Customize sidebar", Icons.Default.Tune, onCustomize)

@@ -137,7 +137,9 @@ import com.noteit.app.model.NotionColor
 import com.noteit.app.model.PageScrollDirection
 import com.noteit.app.model.PaperColorPalette
 import com.noteit.app.model.PaperTemplate
+import com.noteit.app.model.TabSplitConfig
 import com.noteit.app.model.ToolType
+import com.noteit.app.model.ToolbarConfig
 import com.noteit.app.model.ToolbarDockPosition
 import com.noteit.app.pdf.PdfExportManager
 import com.noteit.app.ui.components.parseHexColor
@@ -163,7 +165,14 @@ fun EditorScreen(
     viewModel: EditorViewModel,
     onBack: () -> Unit,
     onSwitchTab: (String, com.noteit.app.model.EditorTabKind) -> Unit = { _, _ -> },
-    onCloseTab: (String) -> Unit = {}
+    onCloseTab: (String) -> Unit = {},
+    showTabBar: Boolean = true,
+    externalSplit: TabSplitConfig? = null,
+    onOpenSplitPicker: (() -> Unit)? = null,
+    onSplitRatioChanged: ((Float) -> Unit)? = null,
+    onSwapSplitSides: (() -> Unit)? = null,
+    onCloseExternalSplit: (() -> Unit)? = null,
+    secondaryDocumentContent: (@Composable (Modifier) -> Unit)? = null
 ) {
     val state by key(viewModel) { viewModel.state.collectAsState() }
     val primaryBudget by key(viewModel) { viewModel.prefetchBudget.collectAsState() }
@@ -243,6 +252,17 @@ fun EditorScreen(
     val tabsState by container.tabsManager.state.collectAsState()
     val memoryTrimGen by container.memoryTrimGeneration.collectAsState()
     val presets by key(viewModel) { viewModel.penPresets.collectAsState() }
+    val visiblePresets = remember(presets) {
+        presets.filter { EditorTools.presetTool(it.toolType) != null }
+    }
+    fun reorderVisiblePresets(reorderedVisibleIds: List<String>) {
+        val visibleIds = visiblePresets.mapTo(HashSet()) { it.id }
+        val queue = ArrayDeque(reorderedVisibleIds)
+        val mergedIds = presets.map { preset ->
+            if (preset.id in visibleIds && queue.isNotEmpty()) queue.removeFirst() else preset.id
+        }
+        viewModel.reorderPresets(mergedIds)
+    }
     val preferences by container.preferencesRepository.preferencesFlow.collectAsState(initial = UserPreferences())
     val allNotebooks by key(viewModel) { viewModel.allNotebooks.collectAsState() }
     val notebooksById = remember(allNotebooks) { allNotebooks.associateBy { it.id } }
@@ -306,8 +326,15 @@ fun EditorScreen(
     // Split resize & Region Capture cross-pane drag state
     val density = LocalDensity.current
     val layoutDirection = LocalLayoutDirection.current
-    var splitRatio by remember { mutableFloatStateOf(0.54f) }
     var isDraggingSplitDivider by remember { mutableStateOf(false) }
+    var splitRatio by remember(externalSplit?.secondaryId) {
+        mutableFloatStateOf((externalSplit?.splitRatio ?: 0.54f).coerceIn(0.25f, 0.75f))
+    }
+    LaunchedEffect(externalSplit?.splitRatio) {
+        externalSplit?.splitRatio?.let { saved ->
+            if (!isDraggingSplitDivider) splitRatio = saved.coerceIn(0.25f, 0.75f)
+        }
+    }
     var primaryCapturedRegion by remember(viewModel) { mutableStateOf<CapturedRegion?>(null) }
     var primaryClearCaptureToken by remember(viewModel) { mutableIntStateOf(0) }
     var secondaryClearCaptureToken by remember { mutableIntStateOf(0) }
@@ -434,7 +461,7 @@ fun EditorScreen(
         ) {
             // Browser-style document tab strip stays pinned at the top even in Fullscreen mode
             val activeTabId = state.notebook?.id ?: tabsState.activeNotebookId.orEmpty()
-            if (tabsState.tabs.isNotEmpty()) {
+            if (showTabBar && tabsState.tabs.isNotEmpty()) {
                 EditorTabBar(
                     tabs = tabsState.tabs,
                     activeNotebookId = activeTabId,
@@ -537,12 +564,16 @@ fun EditorScreen(
                                         )
                                     }
                                 }
-                                IconButton(onClick = { showSecondaryPicker = true }) {
+                                IconButton(onClick = {
+                                    if (onOpenSplitPicker != null) onOpenSplitPicker()
+                                    else showSecondaryPicker = true
+                                }) {
                                     Icon(
                                         Icons.Default.VerticalSplit,
-                                        contentDescription = "Split / Popup Note",
-                                        tint = if (state.secondaryNotebookId != null) MaterialTheme.colorScheme.primary
-                                        else MaterialTheme.colorScheme.onSurface
+                                        contentDescription = "Split Screen",
+                                        tint = if (state.secondaryNotebookId != null || secondaryDocumentContent != null) {
+                                            MaterialTheme.colorScheme.primary
+                                        } else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                                 if (state.secondaryNotebookId != null) {
@@ -595,12 +626,12 @@ fun EditorScreen(
                         isFloating = false,
                         toolConfig = alignment.tool(state.toolConfig),
                         toolbarConfig = state.toolbarConfig,
-                        presets = presets,
+                        presets = visiblePresets,
                         onSelectTool = ::selectEditorTool,
                         onApplyPreset = viewModel::applyPreset,
                         onSavePreset = viewModel::saveCurrentAsPreset,
                         onDeletePreset = viewModel::deletePreset,
-                        onReorderPresets = viewModel::reorderPresets,
+                        onReorderPresets = ::reorderVisiblePresets,
                         onCustomizeToolbar = { showCustomizeToolbar = true },
                         onOpenPalette = openPalette,
                         onAlignHandwriting = ::openAlignment,
@@ -631,8 +662,9 @@ fun EditorScreen(
             ) {
                 val workspaceWidthPx = constraints.maxWidth.toFloat()
                 val workspaceHeightPx = constraints.maxHeight.toFloat()
-                val isSplitActive = secondaryVm != null && state.isSecondarySplitMode
-                val splitOrder = if (preferences.splitSidesSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
+                val isSplitActive = (secondaryVm != null && state.isSecondarySplitMode) || secondaryDocumentContent != null
+                val splitSwapped = if (externalSplit != null) externalSplit.swapped else preferences.splitSidesSwapped
+                val splitOrder = if (splitSwapped) SplitPaneOrder.Swapped else SplitPaneOrder.Normal
                 val primaryOnRight = splitOrder.primaryOnRight(layoutDirection)
                 val secondaryVisibleNow = state.secondaryNotebookId != null && (state.isSecondarySplitMode || !state.isSecondaryMinimized)
                 val dragPointer = activeCaptureDrag?.let { Offset(it.currentWindowX, it.currentWindowY) }
@@ -653,12 +685,12 @@ fun EditorScreen(
                                 isFloating = false,
                                 toolConfig = alignment.tool(state.toolConfig),
                                 toolbarConfig = state.toolbarConfig,
-                                presets = presets,
+                                presets = visiblePresets,
                                 onSelectTool = ::selectEditorTool,
                                 onApplyPreset = viewModel::applyPreset,
                                 onSavePreset = viewModel::saveCurrentAsPreset,
                                 onDeletePreset = viewModel::deletePreset,
-                                onReorderPresets = viewModel::reorderPresets,
+                                onReorderPresets = ::reorderVisiblePresets,
                                 onCustomizeToolbar = { showCustomizeToolbar = true },
                                 onOpenPalette = openPalette,
                                 onAlignHandwriting = ::openAlignment,
@@ -867,12 +899,12 @@ fun EditorScreen(
                                     isFloating = true,
                                     toolConfig = alignment.tool(state.toolConfig),
                                     toolbarConfig = state.toolbarConfig,
-                                    presets = presets,
+                                    presets = visiblePresets,
                                     onSelectTool = ::selectEditorTool,
                                     onApplyPreset = viewModel::applyPreset,
                                     onSavePreset = viewModel::saveCurrentAsPreset,
                                     onDeletePreset = viewModel::deletePreset,
-                                    onReorderPresets = viewModel::reorderPresets,
+                                    onReorderPresets = ::reorderVisiblePresets,
                                     onCustomizeToolbar = { showCustomizeToolbar = true },
                                     onOpenPalette = openPalette,
                                     onAlignHandwriting = ::openAlignment,
@@ -992,25 +1024,6 @@ fun EditorScreen(
                                         IconButton(onClick = { confirmDeleteBlockId = selectedBlk.id }, modifier = Modifier.size(32.dp)) {
                                             Icon(Icons.Default.Delete, contentDescription = "Delete block", tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(16.dp))
                                         }
-                                    }
-                                }
-                            } else if (state.toolConfig.toolType == ToolType.BLOCK && state.activeSelection.isEmpty) {
-                                Surface(
-                                    shape = MaterialTheme.shapes.extraLarge,
-                                    color = MaterialTheme.colorScheme.primaryContainer,
-                                    shadowElevation = 6.dp,
-                                    modifier = Modifier
-                                        .align(Alignment.BottomCenter)
-                                        .padding(bottom = 70.dp)
-                                        .clickable { showInsertBlockDialog = true }
-                                ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
-                                    ) {
-                                        Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(5.dp))
-                                        Text("Add Block / Template", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
@@ -1193,12 +1206,12 @@ fun EditorScreen(
                                 isFloating = false,
                                 toolConfig = alignment.tool(state.toolConfig),
                                 toolbarConfig = state.toolbarConfig,
-                                presets = presets,
+                                presets = visiblePresets,
                                 onSelectTool = ::selectEditorTool,
                                 onApplyPreset = viewModel::applyPreset,
                                 onSavePreset = viewModel::saveCurrentAsPreset,
                                 onDeletePreset = viewModel::deletePreset,
-                                onReorderPresets = viewModel::reorderPresets,
+                                onReorderPresets = ::reorderVisiblePresets,
                                 onCustomizeToolbar = { showCustomizeToolbar = true },
                                 onOpenPalette = openPalette,
                                 onAlignHandwriting = ::openAlignment,
@@ -1218,7 +1231,47 @@ fun EditorScreen(
                     }
                 }
 
-                if (secondaryVm != null && state.isSecondarySplitMode) {
+                if (secondaryDocumentContent != null) {
+                    val dockedToolbarReservePx = if (
+                        state.toolbarDock == ToolbarDockPosition.LEFT ||
+                        state.toolbarDock == ToolbarDockPosition.RIGHT
+                    ) with(density) { 64.dp.toPx() } else 0f
+                    val minPrimaryRatio = if (workspaceWidthPx > 0f && dockedToolbarReservePx > 0f) {
+                        max(0.25f, ((dockedToolbarReservePx + with(density) { 180.dp.toPx() }) / workspaceWidthPx).coerceAtMost(0.55f))
+                    } else 0.25f
+                    val effectiveSplitRatio = splitRatio.coerceIn(minPrimaryRatio, 0.75f)
+                    Row(modifier = Modifier.fillMaxSize(), horizontalArrangement = splitOrder) {
+                        key(viewModel) { primaryContent(Modifier.weight(effectiveSplitRatio).fillMaxHeight()) }
+                        SplitDividerLine(isDragging = isDraggingSplitDivider)
+                        secondaryDocumentContent(Modifier.weight(1f - effectiveSplitRatio).fillMaxHeight())
+                    }
+                    SplitDividerHandle(
+                        order = splitOrder,
+                        workspaceWidthPx = workspaceWidthPx,
+                        primaryRatio = effectiveSplitRatio,
+                        isDragging = isDraggingSplitDivider,
+                        onDraggingChanged = { isDraggingSplitDivider = it },
+                        onSwap = {
+                            if (onSwapSplitSides != null) onSwapSplitSides()
+                            else uiScope.launch { container.preferencesRepository.swapSplitSides() }
+                        },
+                        onReset = {
+                            val seamPx = with(density) { SplitDividerSeamWidth.roundToPx().toFloat() }
+                            val avail = (workspaceWidthPx - seamPx).coerceAtLeast(1f)
+                            val reset = (0.5f + dockedToolbarReservePx / (2f * avail)).coerceIn(minPrimaryRatio, 0.62f)
+                            splitRatio = reset
+                            onSplitRatioChanged?.invoke(reset)
+                        },
+                        onResize = { delta ->
+                            val next = (splitRatio + delta).coerceIn(minPrimaryRatio, 0.75f)
+                            splitRatio = next
+                            onSplitRatioChanged?.invoke(next)
+                        },
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .zIndex(35f)
+                    )
+                } else if (secondaryVm != null && state.isSecondarySplitMode) {
                     val dockedToolbarReservePx = if (
                         state.toolbarDock == ToolbarDockPosition.LEFT ||
                         state.toolbarDock == ToolbarDockPosition.RIGHT
@@ -1236,8 +1289,12 @@ fun EditorScreen(
                                 viewModel = secondaryVm,
                                 role = EditorPaneRole.SPLIT_SECONDARY,
                                 isMinimized = false,
+                                allowPopupMode = false,
                                 onInteract = { focusedPane = EditorPaneRole.SPLIT_SECONDARY },
-                                onTitleClick = { showSecondaryTitlePicker = true },
+                                onTitleClick = {
+                                    if (onOpenSplitPicker != null) onOpenSplitPicker()
+                                    else showSecondaryTitlePicker = true
+                                },
                                 onSendPageReferenceToPrimary = {
                                     secondaryVm.createPageReferenceBlock()?.let { block ->
                                         viewModel.appendExternalBlock(block)
@@ -1253,7 +1310,10 @@ fun EditorScreen(
                                 },
                                 onToggleMode = viewModel::toggleSecondaryMode,
                                 onToggleMinimize = viewModel::toggleSecondaryMinimized,
-                                onClose = viewModel::closeSecondaryNote,
+                                onClose = {
+                                    if (onCloseExternalSplit != null) onCloseExternalSplit()
+                                    else viewModel.closeSecondaryNote()
+                                },
                                 workspaceWidthPx = workspaceWidthPx,
                                 workspaceHeightPx = workspaceHeightPx,
                                 isDropTargetHighlighted = highlightSecondary,
@@ -1288,13 +1348,22 @@ fun EditorScreen(
                         primaryRatio = effectiveSplitRatio,
                         isDragging = isDraggingSplitDivider,
                         onDraggingChanged = { isDraggingSplitDivider = it },
-                        onSwap = { uiScope.launch { container.preferencesRepository.swapSplitSides() } },
+                        onSwap = {
+                            if (onSwapSplitSides != null) onSwapSplitSides()
+                            else uiScope.launch { container.preferencesRepository.swapSplitSides() }
+                        },
                         onReset = {
                             val seamPx = with(density) { SplitDividerSeamWidth.roundToPx().toFloat() }
                             val avail = (workspaceWidthPx - seamPx).coerceAtLeast(1f)
-                            splitRatio = (0.5f + dockedToolbarReservePx / (2f * avail)).coerceIn(minPrimaryRatio, 0.62f)
+                            val reset = (0.5f + dockedToolbarReservePx / (2f * avail)).coerceIn(minPrimaryRatio, 0.62f)
+                            splitRatio = reset
+                            onSplitRatioChanged?.invoke(reset)
                         },
-                        onResize = { delta -> splitRatio = (splitRatio + delta).coerceIn(minPrimaryRatio, 0.75f) },
+                        onResize = { delta ->
+                            val next = (splitRatio + delta).coerceIn(minPrimaryRatio, 0.75f)
+                            splitRatio = next
+                            onSplitRatioChanged?.invoke(next)
+                        },
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .zIndex(35f)
@@ -1572,11 +1641,12 @@ fun EditorScreen(
         ToolbarCustomizationDialog(
             toolbarConfig = state.toolbarConfig,
             toolbarDock = state.toolbarDock,
-            presets = presets,
+            allowedItems = ToolbarConfig.PRIMARY_ALLOWED_ITEMS,
+            presets = visiblePresets,
             onUpdateConfig = viewModel::updateToolbarConfig,
             onResetConfig = viewModel::resetToolbarConfig,
             onUpdateDock = viewModel::setToolbarDock,
-            onReorderPresets = viewModel::reorderPresets,
+            onReorderPresets = ::reorderVisiblePresets,
             onDeletePreset = viewModel::deletePreset,
             onDismiss = { showCustomizeToolbar = false }
         )
@@ -1608,11 +1678,11 @@ fun EditorScreen(
             onDismiss = { showSecondaryPicker = false },
             onCreateStudyNote = {
                 showSecondaryPicker = false
-                viewModel.createAndOpenPopupStudyNote()
+                viewModel.createAndOpenSplitStudyNote()
             },
-            onSelectNotebook = { id, split ->
+            onSelectNotebook = { id, _ ->
                 showSecondaryPicker = false
-                viewModel.openSecondaryNote(id, splitMode = split)
+                viewModel.openSecondaryNote(id, splitMode = true)
             }
         )
     }
@@ -1650,7 +1720,7 @@ fun EditorScreen(
                     Button(
                         onClick = {
                             showSecondaryTitlePicker = false
-                            viewModel.createAndOpenPopupStudyNote()
+                            viewModel.createAndOpenSplitStudyNote()
                         },
                         modifier = Modifier.fillMaxWidth()
                     ) {
@@ -1773,407 +1843,4 @@ fun EditorScreen(
             onDismiss = { confirmDeleteImage = false }
         )
     }
-}
-
-@Composable
-internal fun AddPageDialog(
-    defaultTemplate: PaperTemplate,
-    defaultPaperColorHex: String,
-    pageIndex: Int,
-    onDismiss: () -> Unit,
-    onInsertPdf: (() -> Unit)? = null,
-    onAdd: (PaperTemplate, String) -> Unit
-) {
-    var template by remember(defaultTemplate) { mutableStateOf(defaultTemplate) }
-    var color by remember(defaultPaperColorHex) {
-        mutableStateOf(PaperColorPalette.normalizePaperColorHex(defaultPaperColorHex))
-    }
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Add after page ${pageIndex + 1}") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                if (onInsertPdf != null) {
-                    OutlinedButton(
-                        onClick = onInsertPdf,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Insert PDF after page ${pageIndex + 1}…")
-                    }
-                    HorizontalDivider()
-                }
-                PaperPicker(template, color) { paper, hex ->
-                    template = paper
-                    color = hex
-                }
-            }
-        },
-        confirmButton = { Button(onClick = { onAdd(template, color) }) { Text("Add page") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
-    )
-}
-
-@Composable
-private fun PaperPicker(
-    template: PaperTemplate,
-    color: String,
-    onSelect: (PaperTemplate, String) -> Unit
-) {
-    PaperTemplate.entries.chunked(3).forEach { row ->
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            row.forEach { paper ->
-                val selected = template == paper
-                Column(
-                    modifier = Modifier.weight(1f)
-                        .clip(MaterialTheme.shapes.small)
-                        .border(
-                            if (selected) 2.dp else 1.dp,
-                            if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                            MaterialTheme.shapes.small
-                        )
-                        .clickable { onSelect(paper, color) }
-                        .padding(6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Canvas(Modifier.fillMaxWidth().height(64.dp)) {
-                        val canvas = drawContext.canvas.nativeCanvas
-                        canvas.save()
-                        val scale = size.height / 720f
-                        canvas.scale(scale, scale)
-                        canvas.clipRect(0f, 0f, size.width / scale, 720f)
-                        PageTemplateRenderer.drawTemplate(canvas, size.width / scale, 720f, paper, color)
-                        canvas.restore()
-                    }
-                    Text(paper.displayName, style = MaterialTheme.typography.labelMedium)
-                }
-            }
-        }
-    }
-    Text("Paper color", style = MaterialTheme.typography.labelLarge)
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        modifier = Modifier.horizontalScroll(rememberScrollState())
-    ) {
-        val normalizedColor = PaperColorPalette.normalizePaperColorHex(color)
-        PaperColorPalette.options.forEach { (hex, name) ->
-            val selected = hex.equals(normalizedColor, ignoreCase = true)
-            Box(
-                modifier = Modifier.size(34.dp)
-                    .clip(MaterialTheme.shapes.small)
-                    .background(parseHexColor(hex))
-                    .border(
-                        if (selected) 3.dp else 1.dp,
-                        if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outline,
-                        MaterialTheme.shapes.small
-                    )
-                    .semantics { contentDescription = name }
-                    .clickable { onSelect(template, hex) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun PageOptionsDialog(
-    currentTemplate: PaperTemplate,
-    currentPaperColor: String,
-    isPdfPage: Boolean,
-    hasPdfPages: Boolean = false,
-    pdfDarkMode: Boolean = false,
-    currentDock: ToolbarDockPosition,
-    currentScrollDirection: PageScrollDirection,
-    onDismiss: () -> Unit,
-    onUpdateStyle: (PaperTemplate, String) -> Unit,
-    onUpdateDock: (ToolbarDockPosition) -> Unit,
-    onUpdateScrollDirection: (PageScrollDirection) -> Unit,
-    onTogglePdfDarkMode: (Boolean) -> Unit = {},
-    onCustomizeToolbar: () -> Unit,
-    onAlignSelection: () -> Unit,
-    onInsertPdf: () -> Unit,
-    onOpenPdfOutline: (() -> Unit)? = null,
-    onSearchPdfText: (() -> Unit)? = null,
-    onAddToCalendar: () -> Unit,
-    onClearPage: () -> Unit
-) {
-    var selectedTemplate by remember { mutableStateOf(currentTemplate) }
-    var selectedColor by remember {
-        mutableStateOf(PaperColorPalette.normalizePaperColorHex(currentPaperColor))
-    }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Page & Toolbar Options") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Text("Page Scroll Direction", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    PageScrollDirection.entries.forEach { dir ->
-                        FilterChip(
-                            selected = currentScrollDirection == dir,
-                            onClick = { onUpdateScrollDirection(dir) },
-                            label = { Text(dir.displayName) }
-                        )
-                    }
-                }
-
-                Text("Toolbar Position", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.horizontalScroll(rememberScrollState())
-                ) {
-                    ToolbarDockPosition.entries.forEach { pos ->
-                        FilterChip(
-                            selected = currentDock == pos,
-                            onClick = { onUpdateDock(pos) },
-                            label = { Text(pos.displayName) }
-                        )
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onCustomizeToolbar,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Customize Toolbar…")
-                }
-
-                OutlinedButton(onClick = onAlignSelection, modifier = Modifier.fillMaxWidth()) {
-                    Text("Lasso handwriting to align…")
-                }
-
-                OutlinedButton(
-                    onClick = onInsertPdf,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Insert PDF After This Page…")
-                }
-
-                if (onOpenPdfOutline != null) {
-                    OutlinedButton(
-                        onClick = onOpenPdfOutline,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Table of Contents…")
-                    }
-                }
-
-                if (onSearchPdfText != null) {
-                    OutlinedButton(
-                        onClick = onSearchPdfText,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Text("Search PDF Text…")
-                    }
-                }
-
-                if (hasPdfPages) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 2.dp)
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Dark Mode PDF Reading",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium
-                            )
-                            Text(
-                                "Soft-inverts PDF pages only — keeps ink colors untouched",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                        Switch(
-                            checked = pdfDarkMode,
-                            onCheckedChange = onTogglePdfDarkMode
-                        )
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onAddToCalendar,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text("Add to Calendar…")
-                }
-
-                if (!isPdfPage) {
-                    HorizontalDivider()
-                    PaperPicker(selectedTemplate, selectedColor) { template, color ->
-                        selectedTemplate = template
-                        selectedColor = color
-                        onUpdateStyle(template, color)
-                    }
-                }
-
-                HorizontalDivider()
-                OutlinedButton(onClick = onClearPage, modifier = Modifier.fillMaxWidth()) {
-                    Text("Clear All Ink on This Page", color = MaterialTheme.colorScheme.error)
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = onDismiss) { Text("Done") }
-        }
-    )
-}
-
-@Composable
-private fun SecondaryNotePickerDialog(
-    currentNotebookId: String?,
-    notebooks: List<NotebookEntity>,
-    onDismiss: () -> Unit,
-    onCreateStudyNote: () -> Unit,
-    onSelectNotebook: (String, Boolean) -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("Split / Floating Popup Note") },
-        text = {
-            Column(
-                modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(onClick = onCreateStudyNote, modifier = Modifier.fillMaxWidth()) {
-                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("New Floating Study Note")
-                }
-                if (notebooks.isNotEmpty()) {
-                    Spacer(Modifier.height(4.dp))
-                    Text("Or open an existing notebook (live sync):", style = MaterialTheme.typography.labelMedium)
-                    notebooks.forEach { nb ->
-                        val isCurrent = nb.id == currentNotebookId
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = if (isCurrent) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                            else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Text(
-                                    if (isCurrent) "${nb.title} (2-page live view)" else nb.title,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = { onSelectNotebook(nb.id, false) }) {
-                                    Text("Popup")
-                                }
-                                TextButton(onClick = { onSelectNotebook(nb.id, true) }) {
-                                    Text("Split")
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        },
-        confirmButton = {},
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-internal fun TextBoxEditorDialog(
-    existing: CanvasTextBox?,
-    defaultColorArgb: Long,
-    onDismiss: () -> Unit,
-    onConfirm: (String, Float, Long, Long?, Boolean, Boolean) -> Unit
-) {
-    var text by remember { mutableStateOf(existing?.text ?: "") }
-    var fontSize by remember { mutableFloatStateOf(existing?.fontSizeSp ?: 24f) }
-    var colorArgb by remember { mutableStateOf(existing?.colorArgb ?: defaultColorArgb) }
-    var hasHighlight by remember { mutableStateOf(existing?.backgroundColorArgb != null) }
-    var isBold by remember { mutableStateOf(existing?.isBold ?: false) }
-    var isItalic by remember { mutableStateOf(existing?.isItalic ?: false) }
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        modifier = Modifier.dismissKeyboardOnOutsideTouch(),
-        title = { Text(if (existing == null) "Add Text Box" else "Edit Text Box") },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("Text") },
-                    minLines = 2,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
-                Text("Size: ${fontSize.toInt()} pt", style = MaterialTheme.typography.labelMedium)
-                Slider(value = fontSize, onValueChange = { fontSize = it }, valueRange = 14f..56f)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(selected = isBold, onClick = { isBold = !isBold }, label = { Text("Bold") })
-                    FilterChip(selected = isItalic, onClick = { isItalic = !isItalic }, label = { Text("Italic") })
-                    FilterChip(selected = hasHighlight, onClick = { hasHighlight = !hasHighlight }, label = { Text("Highlight") })
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    InkColorPalette.quickColors.forEach { argb ->
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(Color(argb.toInt()))
-                                .border(
-                                    if (argb == colorArgb) 2.5.dp else 1.dp,
-                                    if (argb == colorArgb) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                    CircleShape
-                                )
-                                .clickable { colorArgb = argb }
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            Button(onClick = {
-                onConfirm(
-                    text,
-                    fontSize,
-                    colorArgb,
-                    if (hasHighlight) 0x80FEF08A else null,
-                    isBold,
-                    isItalic
-                )
-            }) { Text("Save") }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Cancel") }
-        }
-    )
-}
-
-@Composable
-internal fun LivePageIndicatorText(
-    pageIndexFlow: kotlinx.coroutines.flow.StateFlow<Int>,
-    pageCount: Int,
-    prefix: String = "",
-    separator: String = "/",
-    modifier: Modifier = Modifier
-) {
-    val displayedIndex by pageIndexFlow.collectAsState()
-    val shown = if (pageCount == 0) 0 else (displayedIndex + 1).coerceIn(1, pageCount)
-    Text(
-        "$prefix$shown$separator$pageCount",
-        style = MaterialTheme.typography.labelMedium,
-        fontWeight = FontWeight.SemiBold,
-        modifier = modifier
-    )
 }

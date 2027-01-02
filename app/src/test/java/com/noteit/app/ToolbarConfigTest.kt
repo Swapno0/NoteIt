@@ -170,7 +170,7 @@ class ToolbarConfigTest {
         assertTrue(sec.visibleItems(ToolbarConfig.SECONDARY_ALLOWED_ITEMS).contains(ToolbarItem.LASER))
         assertFalse(sec.showQuickColors)
         assertFalse(sec.showQuickThicknesses)
-        assertTrue(sec.showColorPalette)
+        assertFalse(sec.showColorPalette)
         assertTrue(sec.showHandwritingAlignment)
         assertTrue(sec.showSavedPresets)
 
@@ -179,6 +179,8 @@ class ToolbarConfigTest {
             ToolbarItem.FOUNTAIN_SOFT,
             ToolbarItem.BRUSH,
             ToolbarItem.PENCIL,
+            ToolbarItem.CHANGE_STYLE,
+            ToolbarItem.NOTION_BLOCKS,
             ToolbarItem.TEXT,
             ToolbarItem.BLOCK,
             ToolbarItem.HAND
@@ -186,6 +188,32 @@ class ToolbarConfigTest {
             assertFalse(sec.visibleItems().contains(excluded))
             assertFalse(sec.visibleItems(ToolbarConfig.SECONDARY_ALLOWED_ITEMS).contains(excluded))
         }
+    }
+
+    @Test
+    fun legacyPrimaryConfigFiltersOutRemovedItemsAndNeverFallsBackToFountain() {
+        val legacyJson = """{
+            "itemOrder":["NOTION_BLOCKS","FOUNTAIN","FOUNTAIN_SOFT","BRUSH","PENCIL","CHANGE_STYLE","BLOCK","BALLPOINT"],
+            "hiddenItems":[],
+            "showColorPalette":true
+        }"""
+        val cfg = PageContentSerializer.json.decodeFromString<ToolbarConfig>(legacyJson)
+        val removed = setOf(
+            ToolbarItem.FOUNTAIN,
+            ToolbarItem.FOUNTAIN_SOFT,
+            ToolbarItem.BRUSH,
+            ToolbarItem.PENCIL,
+            ToolbarItem.CHANGE_STYLE,
+            ToolbarItem.BLOCK,
+            ToolbarItem.NOTION_BLOCKS
+        )
+        assertTrue(cfg.normalizedItems(ToolbarConfig.PRIMARY_ALLOWED_ITEMS).none { it in removed })
+        assertTrue(cfg.visibleItems(ToolbarConfig.PRIMARY_ALLOWED_ITEMS).none { it in removed })
+        assertEquals(ToolbarItem.BALLPOINT, cfg.visibleItems(ToolbarConfig.PRIMARY_ALLOWED_ITEMS).first())
+
+        val allHidden = ToolbarConfig(hiddenItems = ToolbarItem.entries.toSet())
+        assertEquals(listOf(ToolbarItem.UNDO), allHidden.visibleItems(ToolbarConfig.PRIMARY_ALLOWED_ITEMS))
+        assertEquals(listOf(ToolbarItem.BALLPOINT), allHidden.visibleItems(emptySet()))
     }
 
     @Test

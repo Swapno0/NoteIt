@@ -45,6 +45,7 @@ import com.noteit.app.ui.theme.SuccessGreen
 import com.noteit.app.ui.theme.WarningAmber
 
 private const val CALENDAR = "calendar"
+private const val GRAPH = "graph"
 private const val DATABASES = "databases"
 private const val FOLDERS = "folders"
 private const val NOTEBOOKS = "nested_notes"
@@ -55,8 +56,8 @@ internal fun CustomizeSidebarDialog(hidden: Set<String>, onDismiss: () -> Unit, 
     var draft by remember { mutableStateOf(hidden) }
     val options = remember {
         LibraryFilter.entries.filterNot { it == LibraryFilter.HOME }.map { it.name to it.label } +
-            listOf(CALENDAR to "Calendar", DATABASES to "Databases", FOLDERS to "Folders",
-                NOTEBOOKS to "Notes inside folders", SYNC to "Google Drive")
+            listOf(GRAPH to "Graph View", CALENDAR to "Calendar", FOLDERS to "Folders",
+                NOTEBOOKS to "Items inside folders", SYNC to "Google Drive")
     }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -192,6 +193,8 @@ internal fun LibrarySidebar(
     onDeleteDatabase: (UserDatabaseEntity) -> Unit,
     onSelectFolder: (String?) -> Unit,
     onOpenNotebook: (String) -> Unit,
+    onOpenDocument: (String) -> Unit = {},
+    onSelectGraph: () -> Unit = {},
     onNewSubfolder: (String) -> Unit,
     onRenameFolder: (FolderEntity) -> Unit,
     onDeleteFolder: (FolderEntity) -> Unit,
@@ -211,7 +214,7 @@ internal fun LibrarySidebar(
 
     val showFolders = FOLDERS !in hidden
     val showNotes = showFolders && NOTEBOOKS !in hidden
-    val showDatabases = DATABASES !in hidden
+    val showDatabases = false
     val isNotes = activeDestination == WorkspaceDestination.Notes
     val labelAlpha = ((expandFraction - 0.15f) / 0.85f).coerceIn(0f, 1f)
     val treeAlpha = ((expandFraction - 0.25f) / 0.75f).coerceIn(0f, 1f)
@@ -232,6 +235,13 @@ internal fun LibrarySidebar(
             .filter { it.folderId != null && !it.isHiddenFromHome() }
             .groupBy { it.folderId }
             .mapValues { (_, list) -> list.sortedBy { it.title.lowercase() } }
+    }
+    val documentsByFolder = remember(state.allDocuments, showNotes) {
+        if (!showNotes) emptyMap()
+        else state.allDocuments.asSequence()
+            .filter { it.folderId != null }
+            .groupBy { it.folderId }
+            .mapValues { (_, list) -> list.sortedBy { it.title.ifBlank { "Untitled document" }.lowercase() } }
     }
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
@@ -291,13 +301,13 @@ internal fun LibrarySidebar(
                         )
                     }
                 }
-                item(key = "documents") {
+                if (GRAPH !in hidden) item(key = GRAPH) {
                     SidebarNavItem(
-                        label = stringResource(R.string.nav_documents),
-                        icon = Icons.Outlined.Article,
-                        selected = false,
+                        label = "Graph View",
+                        icon = Icons.Outlined.Hub,
+                        selected = activeDestination == WorkspaceDestination.Graph,
                         labelAlpha = labelAlpha,
-                        onClick = onOpenDocuments
+                        onClick = onSelectGraph
                     )
                 }
                 if (CALENDAR !in hidden) item(key = CALENDAR) {
@@ -394,7 +404,7 @@ internal fun LibrarySidebar(
                                     ) {
                                         SidebarFolderTreeNode(
                                             folder, depth, state.selectedFolderId, expandedFolderIds,
-                                            foldersByParent, notebooksByFolder, databasesByFolder,
+                                            foldersByParent, notebooksByFolder, documentsByFolder, databasesByFolder,
                                             onToggleExpand = { id ->
                                                 expandedFolderIds = if (id in expandedFolderIds) expandedFolderIds - id else expandedFolderIds + id
                                             },
@@ -407,8 +417,9 @@ internal fun LibrarySidebar(
                             val indentDp = (depth.coerceAtMost(5) * 14).dp
                             val childDatabases = databasesByFolder[folder.id].orEmpty()
                             val childNotebooks = notebooksByFolder[folder.id].orEmpty()
+                            val childDocuments = documentsByFolder[folder.id].orEmpty()
                             val children = foldersByParent[folder.id].orEmpty()
-                            if (children.isEmpty() && childDatabases.isEmpty() && childNotebooks.isEmpty()) {
+                            if (children.isEmpty() && childDatabases.isEmpty() && childNotebooks.isEmpty() && childDocuments.isEmpty()) {
                                 item(key = "empty-${folder.id}") {
                                     Box(Modifier.animateItem().fillMaxWidth().clipToBounds()) {
                                         Box(
@@ -467,6 +478,40 @@ internal fun LibrarySidebar(
                                             Spacer(Modifier.width(8.dp))
                                             Text(
                                                 nb.title,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                            items(childDocuments, key = { "doc-${it.id}" }) { doc ->
+                                Box(Modifier.animateItem().fillMaxWidth().clipToBounds()) {
+                                    Box(
+                                        Modifier
+                                            .wrapContentWidth(align = Alignment.Start, unbounded = true)
+                                            .width(SidebarExpandedInnerWidth)
+                                            .graphicsLayer { alpha = treeAlpha }
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(MaterialTheme.shapes.small)
+                                                .clickable { onOpenDocument(doc.id) }
+                                                .padding(start = indentDp + 38.dp, end = 8.dp, top = 5.dp, bottom = 5.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Outlined.Article,
+                                                contentDescription = null,
+                                                tint = Color(0xFF0D9488),
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                            Text(
+                                                doc.title.ifBlank { "Untitled document" },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis,
@@ -730,6 +775,7 @@ private fun SidebarFolderTreeNode(
     expandedFolderIds: Set<String>,
     foldersByParent: Map<String?, List<FolderEntity>>,
     notebooksByFolder: Map<String?, List<NotebookEntity>>,
+    documentsByFolder: Map<String?, List<com.noteit.app.documents.DocumentSummary>>,
     databasesByFolder: Map<String?, List<UserDatabaseEntity>>,
     onToggleExpand: (String) -> Unit,
     onSelectFolder: (String?) -> Unit,
@@ -739,8 +785,9 @@ private fun SidebarFolderTreeNode(
 ) {
     val childFolders = foldersByParent[folder.id].orEmpty()
     val childNotebooks = notebooksByFolder[folder.id].orEmpty()
+    val childDocuments = documentsByFolder[folder.id].orEmpty()
     val childDatabases = databasesByFolder[folder.id].orEmpty()
-    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty() || childDatabases.isNotEmpty()
+    val hasChildren = childFolders.isNotEmpty() || childNotebooks.isNotEmpty() || childDocuments.isNotEmpty() || childDatabases.isNotEmpty()
     val isExpanded = folder.id in expandedFolderIds
     val selected = selectedFolderId == folder.id
     var menuOpen by remember { mutableStateOf(false) }
@@ -786,7 +833,7 @@ private fun SidebarFolderTreeNode(
         )
         if (hasChildren) {
             Text(
-                "${childFolders.size + childNotebooks.size + childDatabases.size}",
+                "${childFolders.size + childNotebooks.size + childDocuments.size + childDatabases.size}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(end = 2.dp)

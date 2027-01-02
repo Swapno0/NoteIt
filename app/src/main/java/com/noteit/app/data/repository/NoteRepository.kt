@@ -109,6 +109,7 @@ class NoteRepository(
     private fun pageMutex(pageId: String): Mutex = pageSaveMutexes.computeIfAbsent(pageId) { Mutex() }
 
     var onLocalDataChanged: (() -> Unit)? = null
+    var onFolderDeleted: (suspend (String) -> Unit)? = null
 
     internal fun notifyChanged() {
         onLocalDataChanged?.invoke()
@@ -225,7 +226,45 @@ class NoteRepository(
             folderDao.markDeleted(id, SyncStatus.DIRTY.name, now)
             syncMeta?.markFoldersDirty()
         }
+        onFolderDeleted?.invoke(id)
         notifyChanged()
+    }
+
+    suspend fun importLegacyDocumentFolders(folders: List<FolderEntity>): Int {
+        if (folders.isEmpty()) return 0
+        val inserted = db.withTransaction {
+            val existingIds = folderDao.getAllIncludingDeleted().mapTo(HashSet()) { it.id }
+            val candidates = folders.filter { !it.isDeleted && it.id !in existingIds }
+            if (candidates.isEmpty()) return@withTransaction 0
+            val candidateIds = candidates.mapTo(HashSet()) { it.id }
+            val validIds = existingIds + candidateIds
+            val sanitized = candidates.map { folder ->
+                val safeParent = folder.parentFolderId?.takeIf { it in validIds && it != folder.id }
+                if (safeParent == folder.parentFolderId) folder else folder.copy(parentFolderId = safeParent)
+            }
+            val ordered = com.noteit.app.model.FolderTreeSanitizer.topologicalParentFirst(
+                sanitized,
+                idOf = { it.id },
+                parentIdOf = { it.parentFolderId },
+                tieBreaker = compareBy { it.name.lowercase() }
+            )
+            val now = System.currentTimeMillis()
+            ordered.forEach { folder ->
+                folderDao.upsert(
+                    folder.copy(
+                        isDeleted = false,
+                        driveFolderId = null,
+                        syncStatus = SyncStatus.DIRTY.name,
+                        createdAt = folder.createdAt.takeIf { it > 0L } ?: now,
+                        updatedAt = folder.updatedAt.takeIf { it > 0L } ?: now
+                    )
+                )
+            }
+            syncMeta?.markFoldersDirty()
+            ordered.size
+        }
+        if (inserted > 0) notifyChanged()
+        return inserted
     }
 
     internal suspend fun createNotebookInTransaction(

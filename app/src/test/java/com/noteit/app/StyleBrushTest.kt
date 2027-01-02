@@ -58,14 +58,31 @@ class StyleBrushTest {
         assertSame(page, brush.apply(page, listOf(EraserSegment(250f, 50f, 300f, 50f))))
     }
 
-    @Test fun styleIsReorderableAndRestoresTheSelectedPen() {
-        val old = ToolbarConfig(itemOrder = listOf(ToolbarItem.ERASER))
+    @Test fun styleAndRemovedPensAreHiddenFromUiAndLegacySessionsFallBackToBallpoint() {
         val tool = ToolbarItem.CHANGE_STYLE
-        assertTrue(tool in old.visibleItems())
-        val moved = old.moveItem(tool, -old.normalizedItems().size)
-        assertEquals(tool, moved.visibleItems().first())
-        assertTrue(tool in ToolbarConfig.secondaryDefault().visibleItems(ToolbarConfig.SECONDARY_ALLOWED_ITEMS))
+        assertFalse(tool in ToolbarConfig.PRIMARY_ALLOWED_ITEMS)
+        assertFalse(tool in ToolbarConfig.SECONDARY_ALLOWED_ITEMS)
+        assertFalse(tool in ToolbarConfig.secondaryDefault().visibleItems(ToolbarConfig.SECONDARY_ALLOWED_ITEMS))
+
         val saved = NotebookUiSessionCodec.withToolConfig(NotebookUiSession(), config)
         assertEquals(config, NotebookUiSessionCodec.applyToToolConfig(CanvasToolConfig(), saved))
+
+        listOf(
+            ToolType.FOUNTAIN,
+            ToolType.FOUNTAIN_SOFT,
+            ToolType.BRUSH,
+            ToolType.PENCIL,
+            ToolType.CHANGE_STYLE,
+            ToolType.BLOCK
+        ).forEach { removed ->
+            val legacy = NotebookUiSession(toolType = removed.name)
+            val resolved = NotebookUiSessionCodec.applyToToolConfig(
+                base = CanvasToolConfig(),
+                saved = legacy,
+                allowedTools = ToolbarConfig.PRIMARY_ALLOWED_TOOLS,
+                fallbackTool = ToolType.BALLPOINT
+            )
+            assertEquals("Legacy session for $removed should fall back to BALLPOINT", ToolType.BALLPOINT, resolved.toolType)
+        }
     }
 }

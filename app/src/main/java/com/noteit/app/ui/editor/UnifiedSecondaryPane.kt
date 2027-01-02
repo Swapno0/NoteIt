@@ -155,6 +155,7 @@ fun UnifiedSecondaryPane(
     onToggleMode: () -> Unit,
     onToggleMinimize: () -> Unit,
     onClose: () -> Unit,
+    allowPopupMode: Boolean = false,
     workspaceWidthPx: Float = 0f,
     workspaceHeightPx: Float = 0f,
     isDropTargetHighlighted: Boolean = false,
@@ -576,12 +577,14 @@ fun UnifiedSecondaryPane(
                                 modifier = Modifier.size(16.dp)
                             )
                         }
-                        IconButton(onClick = { onInteract(); onToggleMode() }, modifier = Modifier.size(28.dp)) {
-                            Icon(
-                                if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
-                                contentDescription = if (isSplitMode) "Float as Popup" else "Dock Split Screen",
-                                modifier = Modifier.size(16.dp)
-                            )
+                        if (!isSplitMode || allowPopupMode) {
+                            IconButton(onClick = { onInteract(); onToggleMode() }, modifier = Modifier.size(28.dp)) {
+                                Icon(
+                                    if (isSplitMode) Icons.Default.OpenInFull else Icons.Default.VerticalSplit,
+                                    contentDescription = if (isSplitMode) "Float as Popup" else "Dock Split Screen",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
                         }
                         if (!isSplitMode) {
                             IconButton(onClick = onToggleMinimize, modifier = Modifier.size(28.dp)) {
@@ -606,12 +609,6 @@ fun UnifiedSecondaryPane(
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 8.dp, vertical = 4.dp)
                     ) {
-                        if (secondaryToolbarConfig.showColorPalette) {
-                            InkPaletteButton(state.toolConfig.colorArgb) {
-                                onInteract()
-                                openPalette()
-                            }
-                        }
                         if (secondaryToolbarConfig.showHandwritingAlignment) {
                             AlignInkButton {
                                 onInteract()

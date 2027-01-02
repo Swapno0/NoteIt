@@ -86,6 +86,9 @@ class AppContainer(
         NoteRepository(appContext, database, syncMetadataStore).also { repo ->
             repo.onHistoryChanged = { driveSyncManager.requestHistorySync() }
             repo.onLocalDataChanged = { driveSyncManager.requestDebouncedSync() }
+            repo.onFolderDeleted = { deletedId ->
+                documentStore.reparentDocumentsFromFolder(deletedId, null)
+            }
         }
     }
     val plannerRepository: PlannerRepository by lazy {
@@ -95,7 +98,10 @@ class AppContainer(
     }
     val deviceCalendarRepository: DeviceCalendarRepository by lazy { DeviceCalendarRepository(appContext) }
     val notebookSessionStore by lazy { com.noteit.app.ui.editor.NotebookUiSessionStore(appContext) }
-    val tabsManager: EditorTabsManager by lazy { EditorTabsManager(preferencesRepository, noteRepository, notebookSessionStore) }
+    val tabSplitMemoryStore by lazy { com.noteit.app.ui.editor.TabSplitMemoryStore(appContext) }
+    val tabsManager: EditorTabsManager by lazy {
+        EditorTabsManager(preferencesRepository, noteRepository, notebookSessionStore, documentStore, tabSplitMemoryStore)
+    }
     val documentTabsManager by lazy { com.noteit.app.documents.DocumentTabsManager(preferencesRepository, documentStore) }
     val pdfTextService by lazy { com.noteit.app.pdf.PdfTextService(appContext, noteRepository::pdfFile) }
     val pdfPageCache: PdfPageCache by lazy { PdfPageCache() }

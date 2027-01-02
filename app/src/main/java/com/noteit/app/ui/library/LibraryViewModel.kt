@@ -11,6 +11,9 @@ import com.noteit.app.data.local.isHiddenFromHome
 import com.noteit.app.data.preferences.SidebarPreferences
 import com.noteit.app.data.preferences.UserPreferences
 import com.noteit.app.data.repository.NoteRepository
+import com.noteit.app.data.repository.UnifiedFolderMigrator
+import com.noteit.app.documents.DocumentIndexSnapshot
+import com.noteit.app.documents.DocumentSummary
 import com.noteit.app.model.CoverStyle
 import com.noteit.app.model.DatabaseStarterTemplate
 import com.noteit.app.model.NotionPageTemplate
@@ -39,6 +42,31 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.UUID
+
+sealed interface LibraryShelfEntry {
+    val key: String
+    val id: String
+    val title: String
+    val updatedAt: Long
+    val sortOpenedAt: Long
+
+    data class NotebookEntry(val notebook: NotebookEntity) : LibraryShelfEntry {
+        override val key: String get() = "nb-${notebook.id}"
+        override val id: String get() = notebook.id
+        override val title: String get() = notebook.title
+        override val updatedAt: Long get() = notebook.updatedAt
+        override val sortOpenedAt: Long get() = notebook.lastOpenedAt
+    }
+
+    data class DocumentEntry(val document: DocumentSummary) : LibraryShelfEntry {
+        override val key: String get() = "doc-${document.id}"
+        override val id: String get() = document.id
+        override val title: String get() = document.title.ifBlank { "Untitled document" }
+        override val updatedAt: Long get() = document.updatedAt
+        override val sortOpenedAt: Long get() = document.updatedAt
+    }
+}
 
 enum class LibraryFilter(val label: String) {
     HOME("Home"),
@@ -77,6 +105,11 @@ data class LibraryUiState(
     val childDatabases: List<UserDatabaseEntity> = emptyList(),
     val notebooks: List<NotebookEntity> = emptyList(),
     val allNotebooks: List<NotebookEntity> = emptyList(),
+    val documents: List<DocumentSummary> = emptyList(),
+    val allDocuments: List<DocumentSummary> = emptyList(),
+    val trashedDocuments: List<DocumentSummary> = emptyList(),
+    val shelfEntries: List<LibraryShelfEntry> = emptyList(),
+    val docIndex: DocumentIndexSnapshot = DocumentIndexSnapshot.EMPTY,
     val trashCount: Int = 0,
     val hasOfflineEdits: Boolean = false,
     val homeCount: Int = 0,
@@ -92,6 +125,7 @@ data class LibraryUiState(
 class LibraryViewModel(private val container: AppContainer) : ViewModel() {
 
     private val repo = container.noteRepository
+    private val documentStore = container.documentStore
     private val prefsRepo = container.preferencesRepository
     private val syncManager = container.driveSyncManager
 
@@ -108,6 +142,12 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     init {
         viewModelScope.launch {
             container.appUpdateManager.checkForUpdates(silentIfNoRelease = true)
+        }
+        viewModelScope.launch {
+            runCatching { documentStore.refresh() }
+            runCatching {
+                UnifiedFolderMigrator.migrateIfNeeded(repo, prefsRepo, container.documentFolderStore)
+            }
         }
     }
 
@@ -155,6 +195,11 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    private data class DocumentFeed(
+        val summaries: List<DocumentSummary>,
+        val index: DocumentIndexSnapshot
+    )
+
     val uiState: StateFlow<LibraryUiState> = combine(
         combine(_filter, _selectedFolderId, _searchQuery, sortOptionFlow, library.gridView) { f, fid, q, s, g ->
             FilterParams(f, fid, q, s, g)
@@ -165,7 +210,8 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         plannerRepo.observeDatabases(),
         prefsRepo.preferencesFlow,
         syncManager.uiState,
-        container.todayEpochDay
+        container.todayEpochDay,
+        combine(documentStore.summaries, documentStore.index, ::DocumentFeed)
     ) { arr ->
         val params = arr[0] as FilterParams
         @Suppress("UNCHECKED_CAST")
@@ -179,6 +225,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         val prefs = arr[5] as UserPreferences
         val syncState = arr[6] as SyncUiState
         val todayEpochDay = arr[7] as Long
+        val docFeed = arr[8] as DocumentFeed
+
+        val activeDocs = docFeed.summaries.filterNot { it.deleted }
+        val trashedDocs = docFeed.summaries.filter { it.deleted }
 
         val folderMap = allFolders.associateBy { it.id }
         val effectiveFolderId = params.folderId?.takeIf { it in folderMap }
@@ -205,16 +255,67 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             }
         }
 
-        val filtered = if (params.query.isNotBlank()) {
-            val q = params.query.trim().lowercase()
-            source.filter { it.title.lowercase().contains(q) }
+        val docSource = when (params.filter) {
+            LibraryFilter.TRASH -> trashedDocs
+            LibraryFilter.FAVORITES -> activeDocs.filter { it.favorite }
+            LibraryFilter.PDFS -> emptyList()
+            LibraryFilter.RECENT -> activeDocs.sortedByDescending { it.updatedAt }.take(20)
+            LibraryFilter.ALL_NOTES -> activeDocs
+            LibraryFilter.HOME -> {
+                if (effectiveFolderId != null) {
+                    activeDocs.filter { it.folderId == effectiveFolderId }
+                } else if (params.query.isNotBlank()) {
+                    activeDocs
+                } else {
+                    activeDocs.filter { effectiveFolderIdForItem(it.folderId, folderMap.keys) == null }
+                }
+            }
+        }
+
+        val queryLower = params.query.trim().lowercase()
+        val filtered = if (queryLower.isNotEmpty()) {
+            source.filter { it.title.lowercase().contains(queryLower) }
         } else source
+
+        val filteredDocs = if (queryLower.isNotEmpty()) {
+            docSource.filter { doc ->
+                doc.title.lowercase().contains(queryLower) ||
+                    doc.tags.any { it.lowercase().contains(queryLower) }
+            }
+        } else docSource
 
         val sorted = when (params.sort) {
             SortOption.UPDATED -> filtered.sortedByDescending { it.updatedAt }
             SortOption.OPENED -> filtered.sortedByDescending { it.lastOpenedAt }
             SortOption.TITLE -> filtered.sortedBy { it.title.lowercase() }
             SortOption.PAGES -> filtered.sortedByDescending { it.pageCount }
+        }
+
+        val sortedDocs = when (params.sort) {
+            SortOption.UPDATED, SortOption.OPENED, SortOption.PAGES ->
+                filteredDocs.sortedByDescending { it.updatedAt }
+            SortOption.TITLE ->
+                filteredDocs.sortedBy { it.title.ifBlank { "Untitled document" }.lowercase() }
+        }
+
+        val combinedRaw: List<LibraryShelfEntry> =
+            sorted.map { LibraryShelfEntry.NotebookEntry(it) } +
+                sortedDocs.map { LibraryShelfEntry.DocumentEntry(it) }
+
+        val shelfEntries = when (params.sort) {
+            SortOption.UPDATED -> combinedRaw.sortedByDescending { it.updatedAt }
+            SortOption.OPENED -> combinedRaw.sortedByDescending { it.sortOpenedAt }
+            SortOption.TITLE -> combinedRaw.sortedBy { it.title.lowercase() }
+            SortOption.PAGES -> combinedRaw
+        }.let { list ->
+            if (params.filter == LibraryFilter.RECENT) list.take(20) else list
+        }
+
+        val homeNotebookCount = allNotebooks.count {
+            effectiveFolderIdForItem(it.folderId, folderMap.keys) == null && !it.isHiddenFromHome()
+        }
+        val homeDocCount = activeDocs.count {
+            effectiveFolderIdForItem(it.folderId, folderMap.keys) == null
         }
 
         LibraryUiState(
@@ -236,11 +337,16 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
             } else emptyList(),
             notebooks = sorted,
             allNotebooks = allNotebooks,
-            trashCount = trash.size,
+            documents = sortedDocs,
+            allDocuments = activeDocs,
+            trashedDocuments = trashedDocs,
+            shelfEntries = shelfEntries,
+            docIndex = docFeed.index,
+            trashCount = trash.size + trashedDocs.size,
             hasOfflineEdits = trash.any { it.syncStatus == NoteRepository.RECOVERY },
-            homeCount = allNotebooks.count { effectiveFolderIdForItem(it.folderId, folderMap.keys) == null && !it.isHiddenFromHome() },
-            allCount = allNotebooks.size,
-            favCount = allNotebooks.count { it.isFavorite },
+            homeCount = homeNotebookCount + homeDocCount,
+            allCount = allNotebooks.size + activeDocs.size,
+            favCount = allNotebooks.count { it.isFavorite } + activeDocs.count { it.favorite },
             pdfCount = allNotebooks.count { it.pdfFileName != null },
             preferences = prefs,
             syncState = syncState,
@@ -321,9 +427,10 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun moveSelectedItems(
         notebookIds: Set<String>,
         folderIds: Set<String>,
-        targetFolderId: String?
+        targetFolderId: String?,
+        documentIds: Set<String> = emptySet()
     ) {
-        if (notebookIds.isEmpty() && folderIds.isEmpty()) return
+        if (notebookIds.isEmpty() && folderIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
             val nbById = uiState.value.allNotebooks.associateBy { it.id }
             var movedCount = 0
@@ -336,6 +443,9 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                 }
                 repo.moveNotebookToFolder(id, targetFolderId)
                 movedCount++
+            }
+            if (documentIds.isNotEmpty()) {
+                movedCount += documentStore.moveDocuments(documentIds, targetFolderId)
             }
             for (id in folderIds) {
                 if (repo.moveFolderToFolder(id, targetFolderId)) {
@@ -355,59 +465,242 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
-    fun trashSelectedItems(notebookIds: Set<String>, folderIds: Set<String>) {
-        if (notebookIds.isEmpty() && folderIds.isEmpty()) return
+    fun trashSelectedItems(
+        notebookIds: Set<String>,
+        folderIds: Set<String>,
+        documentIds: Set<String> = emptySet()
+    ) {
+        if (notebookIds.isEmpty() && folderIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
-            // Trash selected notebooks FIRST so selected notes inside a selected folder stay in Trash
+            // Trash selected notebooks and documents FIRST so items inside a selected folder stay in Trash
             // instead of being rescued to Home when the folder is removed.
             notebookIds.forEach { repo.moveToTrash(it) }
+            if (documentIds.isNotEmpty()) {
+                documentIds.forEach { container.tabsManager.closeTab(it) }
+                documentStore.deleteDocuments(documentIds)
+            }
             folderIds.forEach { folderId ->
                 if (_selectedFolderId.value == folderId) _selectedFolderId.value = null
                 repo.deleteFolder(folderId)
             }
             val parts = mutableListOf<String>()
             if (notebookIds.isNotEmpty()) parts.add("${notebookIds.size} note(s) moved to Trash")
+            if (documentIds.isNotEmpty()) parts.add("${documentIds.size} document(s) moved to Trash")
             if (folderIds.isNotEmpty()) parts.add("${folderIds.size} folder(s) removed")
             _statusMessage.value = parts.joinToString(", ")
         }
     }
 
     fun setFavoriteForNotebooks(notebookIds: Set<String>, favorite: Boolean) {
-        if (notebookIds.isEmpty()) return
+        setFavoriteForSelected(notebookIds, emptySet(), favorite)
+    }
+
+    fun setFavoriteForSelected(
+        notebookIds: Set<String>,
+        documentIds: Set<String>,
+        favorite: Boolean
+    ) {
+        if (notebookIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
             notebookIds.forEach { repo.setFavorite(it, favorite) }
+            for (docId in documentIds) {
+                documentStore.updateDocument(docId) { existing ->
+                    if (existing.favorite == favorite) null
+                    else existing.copy(
+                        favorite = favorite,
+                        revision = UUID.randomUUID().toString(),
+                        updatedAt = System.currentTimeMillis()
+                    )
+                }
+            }
+            val total = notebookIds.size + documentIds.size
             _statusMessage.value = if (favorite) {
-                "Added ${notebookIds.size} note(s) to Favorites"
+                "Added $total item(s) to Favorites"
             } else {
-                "Removed ${notebookIds.size} note(s) from Favorites"
+                "Removed $total item(s) from Favorites"
             }
         }
     }
 
     fun duplicateNotebooks(notebookIds: Set<String>) {
-        if (notebookIds.isEmpty()) return
+        duplicateSelected(notebookIds, emptySet())
+    }
+
+    fun duplicateSelected(notebookIds: Set<String>, documentIds: Set<String>) {
+        if (notebookIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
             var count = 0
             notebookIds.forEach { id ->
                 if (repo.duplicateNotebook(id) != null) count++
             }
-            if (count > 0) _statusMessage.value = "Duplicated $count note(s)"
+            documentIds.forEach { id ->
+                if (runCatching { documentStore.duplicateDocument(id) }.isSuccess) count++
+            }
+            if (count > 0) _statusMessage.value = "Duplicated $count item(s)"
         }
     }
 
-    fun restoreSelectedFromTrash(notebookIds: Set<String>) {
-        if (notebookIds.isEmpty()) return
+    fun restoreSelectedFromTrash(notebookIds: Set<String>, documentIds: Set<String> = emptySet()) {
+        if (notebookIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
             notebookIds.forEach { repo.restoreFromTrash(it) }
-            _statusMessage.value = "Restored ${notebookIds.size} note(s)"
+            val validFolderIds = uiState.value.folders.mapTo(HashSet()) { it.id }
+            documentIds.forEach { runCatching { documentStore.restoreDocument(it, validFolderIds) } }
+            val total = notebookIds.size + documentIds.size
+            _statusMessage.value = "Restored $total item(s)"
         }
     }
 
-    fun deleteSelectedPermanently(notebookIds: Set<String>) {
-        if (notebookIds.isEmpty()) return
+    fun deleteSelectedPermanently(notebookIds: Set<String>, documentIds: Set<String> = emptySet()) {
+        if (notebookIds.isEmpty() && documentIds.isEmpty()) return
         viewModelScope.launch {
             notebookIds.forEach { repo.deletePermanently(it, keepCloudTombstone = true) }
-            _statusMessage.value = "Deleted ${notebookIds.size} note(s) permanently"
+            documentIds.forEach {
+                container.tabsManager.closeTab(it)
+                runCatching { documentStore.deleteDocumentPermanently(it) }
+            }
+            val total = notebookIds.size + documentIds.size
+            _statusMessage.value = "Deleted $total item(s) permanently"
+        }
+    }
+
+    // --- Unified Document Actions ---
+
+    fun createDocument(
+        title: String = "Untitled document",
+        folderId: String? = _selectedFolderId.value,
+        onCreated: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            runCatching { documentStore.createDocument(folderId = folderId, title = title) }
+                .onSuccess { onCreated(it.id) }
+                .onFailure { _statusMessage.value = "Could not create document" }
+        }
+    }
+
+    fun importMarkdown(uri: Uri, onImported: (String) -> Unit) {
+        viewModelScope.launch {
+            _statusMessage.value = "Importing Markdown…"
+            val titleToId = documentStore.summaries.value
+                .filterNot { it.deleted }
+                .associate { it.title.trim().lowercase() to it.id }
+            val imported = container.documentMarkdownImporter.importFromUri(
+                uri = uri,
+                folderId = _selectedFolderId.value,
+                titleToDocId = titleToId,
+                attachmentExists = { name ->
+                    runCatching { documentStore.attachment(name).let { it.isFile && it.length() > 0L } }.getOrDefault(false)
+                }
+            )
+            if (imported == null) {
+                _statusMessage.value = "Could not import Markdown file"
+                return@launch
+            }
+            runCatching { documentStore.save(imported) }
+                .onSuccess {
+                    _statusMessage.value = "Imported \"${imported.title}\""
+                    onImported(imported.id)
+                }
+                .onFailure { _statusMessage.value = "Could not save imported document" }
+        }
+    }
+
+    fun toggleDocumentFavorite(docId: String) {
+        viewModelScope.launch {
+            runCatching { documentStore.toggleFavorite(docId) }
+                .onFailure { _statusMessage.value = "Could not update favorite" }
+        }
+    }
+
+    fun updateDocumentAppearance(docId: String, title: String, coverColor: String) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isEmpty()) return
+        viewModelScope.launch {
+            documentStore.updateDocument(docId) { existing ->
+                existing.copy(
+                    title = cleanTitle,
+                    coverColor = coverColor,
+                    revision = UUID.randomUUID().toString(),
+                    updatedAt = System.currentTimeMillis()
+                )
+            }
+        }
+    }
+
+    fun moveDocument(docId: String, folderId: String?) {
+        viewModelScope.launch {
+            runCatching { documentStore.moveDocument(docId, folderId) }
+                .onSuccess { _statusMessage.value = "Document moved" }
+                .onFailure { _statusMessage.value = "Could not move document" }
+        }
+    }
+
+    fun duplicateDocument(docId: String) {
+        viewModelScope.launch {
+            runCatching { documentStore.duplicateDocument(docId) }
+                .onSuccess { _statusMessage.value = "Document duplicated" }
+                .onFailure { _statusMessage.value = "Could not duplicate document" }
+        }
+    }
+
+    fun moveDocumentToTrash(docId: String) {
+        viewModelScope.launch {
+            container.tabsManager.closeTab(docId)
+            runCatching { documentStore.deleteDocument(docId) }
+                .onSuccess { _statusMessage.value = "Moved to Trash" }
+                .onFailure { _statusMessage.value = "Could not move document to Trash" }
+        }
+    }
+
+    fun restoreDocumentFromTrash(docId: String) {
+        viewModelScope.launch {
+            val validFolderIds = uiState.value.folders.mapTo(HashSet()) { it.id }
+            runCatching { documentStore.restoreDocument(docId, validFolderIds) }
+                .onSuccess { _statusMessage.value = "Restored from Trash" }
+                .onFailure { _statusMessage.value = "Could not restore document" }
+        }
+    }
+
+    fun deleteDocumentPermanently(docId: String) {
+        viewModelScope.launch {
+            container.tabsManager.closeTab(docId)
+            runCatching { documentStore.deleteDocumentPermanently(docId) }
+                .onSuccess { _statusMessage.value = "Deleted permanently" }
+                .onFailure { _statusMessage.value = "Could not delete document" }
+        }
+    }
+
+    fun exportDocumentPdfToCache(docId: String, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            val doc = runCatching { documentStore.load(docId) }.getOrNull()
+            val file = doc?.let { container.documentPdfExporter.exportToCacheFile(it) }
+            if (file != null) onReady(file) else _statusMessage.value = "PDF export failed"
+        }
+    }
+
+    fun saveDocumentPdfToUri(docId: String, uri: Uri) {
+        viewModelScope.launch {
+            _statusMessage.value = "Saving PDF…"
+            val doc = runCatching { documentStore.load(docId) }.getOrNull()
+            val ok = doc != null && container.documentPdfExporter.exportToUri(doc, uri)
+            _statusMessage.value = if (ok) "Saved as PDF" else "Could not save PDF"
+        }
+    }
+
+    fun exportDocumentMarkdownToCache(docId: String, onReady: (File) -> Unit) {
+        viewModelScope.launch {
+            val doc = runCatching { documentStore.load(docId) }.getOrNull()
+            val file = doc?.let { container.documentMarkdownExporter.exportToCacheFile(it) }
+            if (file != null) onReady(file) else _statusMessage.value = "Markdown export failed"
+        }
+    }
+
+    fun saveDocumentMarkdownToUri(docId: String, uri: Uri) {
+        viewModelScope.launch {
+            _statusMessage.value = "Saving Markdown…"
+            val doc = runCatching { documentStore.load(docId) }.getOrNull()
+            val ok = doc != null && container.documentMarkdownExporter.exportToUri(doc, uri)
+            _statusMessage.value = if (ok) "Saved as Markdown" else "Could not save Markdown"
         }
     }
 
@@ -550,6 +843,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     fun emptyTrash() {
         viewModelScope.launch {
             repo.emptyTrash()
+            runCatching { documentStore.emptyTrash() }
             _statusMessage.value = "Trash emptied"
         }
     }
@@ -582,36 +876,48 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun downloadNotebooksPdfToDownloads(notebookIds: List<String>) {
-        startBatchPdfExport(notebookIds, BatchExportDestination.DOWNLOADS, treeUri = null)
+        startBatchPdfExport(notebookIds, emptyList(), BatchExportDestination.DOWNLOADS, treeUri = null)
     }
 
     fun downloadNotebooksPdfToTree(notebookIds: List<String>, treeUri: Uri) {
-        startBatchPdfExport(notebookIds, BatchExportDestination.FOLDER, treeUri = treeUri)
+        startBatchPdfExport(notebookIds, emptyList(), BatchExportDestination.FOLDER, treeUri = treeUri)
+    }
+
+    fun downloadSelectedPdfToDownloads(notebookIds: List<String>, documentIds: List<String>) {
+        startBatchPdfExport(notebookIds, documentIds, BatchExportDestination.DOWNLOADS, treeUri = null)
+    }
+
+    fun downloadSelectedPdfToTree(notebookIds: List<String>, documentIds: List<String>, treeUri: Uri) {
+        startBatchPdfExport(notebookIds, documentIds, BatchExportDestination.FOLDER, treeUri = treeUri)
     }
 
     private fun startBatchPdfExport(
         notebookIds: List<String>,
+        documentIds: List<String>,
         destination: BatchExportDestination,
         treeUri: Uri?
     ) {
-        if (notebookIds.isEmpty()) return
+        val orderedNbIds = notebookIds.distinct()
+        val orderedDocIds = documentIds.distinct()
+        val totalCount = orderedNbIds.size + orderedDocIds.size
+        if (totalCount == 0) return
         if (batchExportJob?.isActive == true) {
             _statusMessage.value = "PDF download already in progress"
             return
         }
-        val orderedIds = notebookIds.distinct()
         batchExportJob = viewModelScope.launch {
             val usedNames = HashSet<String>()
+            var completed = 0
             var succeeded = 0
             var cancelled = false
             try {
-                for ((index, id) in orderedIds.withIndex()) {
+                for (id in orderedNbIds) {
                     ensureActive()
                     val nb = repo.getNotebookById(id) ?: continue
                     val displayTitle = nb.title.ifBlank { "Untitled" }
                     _batchExportProgress.value = BatchExportProgress(
-                        completed = index,
-                        total = orderedIds.size,
+                        completed = completed,
+                        total = totalCount,
                         currentTitle = displayTitle,
                         formatLabel = "PDF"
                     )
@@ -640,6 +946,43 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                         }
                     }
                     if (ok) succeeded++
+                    completed++
+                }
+                for (docId in orderedDocIds) {
+                    ensureActive()
+                    val doc = runCatching { documentStore.load(docId) }.getOrNull() ?: continue
+                    val displayTitle = doc.title.ifBlank { "Untitled document" }
+                    _batchExportProgress.value = BatchExportProgress(
+                        completed = completed,
+                        total = totalCount,
+                        currentTitle = displayTitle,
+                        formatLabel = "PDF"
+                    )
+                    val suggested = PdfExportManager.suggestedPdfFileName(doc.title, fallback = "document")
+                    val fileName = BatchExportNaming.uniqueFileName(suggested, usedNames)
+                    val ok = when (destination) {
+                        BatchExportDestination.DOWNLOADS ->
+                            BatchFileExporter.writeToDownloadsSubfolder(
+                                context = container.appContext,
+                                fileName = fileName,
+                                mimeType = "application/pdf"
+                            ) { out ->
+                                container.documentPdfExporter.exportToStream(doc, out)
+                            }
+                        BatchExportDestination.FOLDER -> {
+                            val targetTree = treeUri ?: continue
+                            BatchFileExporter.writeToTreeUri(
+                                context = container.appContext,
+                                treeUri = targetTree,
+                                fileName = fileName,
+                                mimeType = "application/pdf"
+                            ) { out ->
+                                container.documentPdfExporter.exportToStream(doc, out)
+                            }
+                        }
+                    }
+                    if (ok) succeeded++
+                    completed++
                 }
             } catch (_: CancellationException) {
                 cancelled = true
@@ -647,7 +990,7 @@ class LibraryViewModel(private val container: AppContainer) : ViewModel() {
                 _batchExportProgress.value = null
                 _statusMessage.value = BatchExportNaming.formatSummary(
                     succeeded = succeeded,
-                    total = orderedIds.size,
+                    total = totalCount,
                     formatLabel = "PDF",
                     destination = destination,
                     cancelled = cancelled

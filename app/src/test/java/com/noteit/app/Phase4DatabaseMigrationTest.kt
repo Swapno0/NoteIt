@@ -342,6 +342,9 @@ class Phase4DatabaseMigrationTest {
         try {
             NoteItDatabase.seedIfNeeded(db)
             assertEquals(5, db.penPresetDao().count())
+            assertTrue(
+                db.penPresetDao().getAll().all { it.toolType == "BALLPOINT" || it.toolType == "HIGHLIGHTER" }
+            )
             assertEquals(1, db.folderDao().getAllIncludingDeleted().size)
             assertEquals("folder-getting-started", db.folderDao().getAllIncludingDeleted().single().id)
             assertEquals("notebook-welcome", db.notebookDao().getAllIncludingDeleted().single().id)
@@ -353,6 +356,9 @@ class Phase4DatabaseMigrationTest {
             // Re-running must be idempotent.
             NoteItDatabase.seedIfNeeded(db)
             assertEquals(5, db.penPresetDao().count())
+            assertTrue(
+                db.penPresetDao().getAll().all { it.toolType == "BALLPOINT" || it.toolType == "HIGHLIGHTER" }
+            )
             assertEquals(1, db.folderDao().getAllIncludingDeleted().size)
             assertEquals(1, db.notebookDao().getAllIncludingDeleted().size)
             assertEquals(2, db.pageDao().getPages("notebook-welcome").size)

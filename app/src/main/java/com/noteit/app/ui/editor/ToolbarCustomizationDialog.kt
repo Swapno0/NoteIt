@@ -73,7 +73,7 @@ fun ToolbarCustomizationDialog(
     toolbarDock: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
     title: String = "Customize Toolbar",
     showDockPosition: Boolean = true,
-    allowedItems: Set<ToolbarItem>? = null,
+    allowedItems: Set<ToolbarItem>? = ToolbarConfig.PRIMARY_ALLOWED_ITEMS,
     showQuickColorsOption: Boolean = true,
     showQuickThicknessesOption: Boolean = true,
     presets: List<PenPresetEntity> = emptyList(),
@@ -232,11 +232,6 @@ fun ToolbarCustomizationDialog(
                         "Toolbar Sections",
                         style = MaterialTheme.typography.labelLarge,
                         fontWeight = FontWeight.SemiBold
-                    )
-                    ToggleRow(
-                        title = "Color palette",
-                        checked = toolbarConfig.showColorPalette,
-                        onCheckedChange = { onUpdateConfig(toolbarConfig.copy(showColorPalette = it)) }
                     )
                     ToggleRow(
                         title = "Align handwriting",

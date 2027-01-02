@@ -80,6 +80,7 @@ fun EditorTabBar(
     onOpenTabPicker: () -> Unit,
     onReorderTab: (fromIndex: Int, toIndex: Int) -> Unit = { _, _ -> },
     documentsById: Map<String, DocumentSummary> = emptyMap(),
+    secondaryOpenId: String? = null,
     modifier: Modifier = Modifier
 ) {
     val listState = rememberLazyListState()
@@ -246,6 +247,7 @@ fun EditorTabBar(
                     val nb = if (!isDoc) notebooksById[tab.notebookId] else null
                     val doc = if (isDoc) documentsById[tab.notebookId] else null
                     val isActive = tab.notebookId == activeNotebookId
+                    val isSecondaryOpen = !isActive && tab.notebookId == secondaryOpenId
                     val isDragging = tab.notebookId == draggingNotebookId
                     val isPdf = !isDoc && nb?.pdfFileName != null
                     val title = when {
@@ -298,6 +300,14 @@ fun EditorTabBar(
                                         .height(2.5.dp)
                                         .background(MaterialTheme.colorScheme.primary)
                                 )
+                            } else if (isSecondaryOpen) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopCenter)
+                                        .fillMaxWidth()
+                                        .height(2.dp)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
+                                )
                             }
                             Row(
                                 verticalAlignment = Alignment.CenterVertically,
@@ -309,7 +319,7 @@ fun EditorTabBar(
                                 Icon(
                                     imageVector = tabIcon,
                                     contentDescription = null,
-                                    tint = if (isActive || isDragging) {
+                                    tint = if (isActive || isDragging || isSecondaryOpen) {
                                         activeIconTint
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant

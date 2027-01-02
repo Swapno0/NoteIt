@@ -560,6 +560,7 @@ fun SettingsScreen(
 
     if (showCustomizeToolbar) {
         ToolbarCustomizationDialog(
+            allowedItems = com.noteit.app.model.ToolbarConfig.PRIMARY_ALLOWED_ITEMS,
             toolbarConfig = prefs.toolbarConfig,
             toolbarDock = prefs.toolbarDockPosition,
             onUpdateConfig = viewModel::setToolbarConfig,

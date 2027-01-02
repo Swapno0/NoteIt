@@ -738,6 +738,15 @@ class DriveSyncManager(
         checkpoint()
         val docSync = com.noteit.app.documents.DocumentSync(documentStore, apiClient, documentFolderStore, syncMeta)
         syncedCount += docSync.sync(token, appDataItems, ::canApply, loadedArchive.payload.purgedDocumentIds)
+        if (canApply()) {
+            runCatching {
+                com.noteit.app.data.repository.UnifiedFolderMigrator.migrateIfNeeded(
+                    repository,
+                    prefsRepo,
+                    documentFolderStore
+                )
+            }
+        }
         checkpoint()
         compactHistoryArchiveIfNeeded(token, appDataItems, loadedArchive)
         if (canApply()) {

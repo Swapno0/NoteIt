@@ -9,11 +9,8 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
-import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
@@ -21,16 +18,14 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.noteit.app.data.preferences.UserPreferences
-import com.noteit.app.documents.DocumentsWorkspaceScreen
-import com.noteit.app.documents.DocumentsWorkspaceViewModel
 import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.ThemeMode
 import com.noteit.app.ui.calendar.CalendarScreen
 import com.noteit.app.ui.calendar.CalendarViewModel
 import com.noteit.app.ui.databases.DatabaseScreen
 import com.noteit.app.ui.databases.DatabaseViewModel
-import com.noteit.app.ui.editor.EditorScreen
-import com.noteit.app.ui.editor.EditorViewModel
+import com.noteit.app.ui.editor.UnifiedWorkspaceScreen
+import com.noteit.app.ui.editor.UnifiedWorkspaceViewModel
 import com.noteit.app.ui.library.LibraryScreen
 import com.noteit.app.ui.library.LibraryViewModel
 import com.noteit.app.ui.settings.SettingsScreen
@@ -68,10 +63,13 @@ class MainActivity : ComponentActivity() {
                 val navController = rememberNavController()
                 val tabsState by container.tabsManager.state.collectAsState()
 
-                fun openNotebookInWorkspace(id: String) {
-                    container.tabsManager.openTab(id, EditorTabKind.NOTEBOOK)
-                    navController.navigate("editor/$id") { launchSingleTop = true }
+                fun openItemInWorkspace(id: String, kind: EditorTabKind) {
+                    container.tabsManager.openTab(id, kind)
+                    navController.navigate("editor/$id?kind=${kind.name}") { launchSingleTop = true }
                 }
+
+                fun openNotebookInWorkspace(id: String) = openItemInWorkspace(id, EditorTabKind.NOTEBOOK)
+                fun openDocumentInWorkspace(id: String) = openItemInWorkspace(id, EditorTabKind.DOCUMENT)
 
                 NavHost(navController = navController, startDestination = "library") {
                     composable("library") {
@@ -83,12 +81,14 @@ class MainActivity : ComponentActivity() {
                             openTabCount = tabsState.tabs.size,
                             onResumeTabs = {
                                 container.tabsManager.resumeTab()?.let { tab ->
-                                    navController.navigate("editor/${tab.notebookId}") { launchSingleTop = true }
+                                    navController.navigate("editor/${tab.notebookId}?kind=${tab.kind.name}") {
+                                        launchSingleTop = true
+                                    }
                                 }
                             },
                             onOpenNotebook = ::openNotebookInWorkspace,
+                            onOpenDocument = ::openDocumentInWorkspace,
                             onOpenSettings = { navController.navigate("settings") { launchSingleTop = true } },
-                            onOpenDocuments = { navController.navigate("documents") { launchSingleTop = true } },
                             databaseContent = { dbId, isWide ->
                                 val dbVm: DatabaseViewModel = viewModel(
                                     key = "database-main",
@@ -114,7 +114,7 @@ class MainActivity : ComponentActivity() {
                                         if (pageIdx != null) {
                                             container.tabsManager.updatePageIndex(nbId, pageIdx)
                                         }
-                                        navController.navigate("editor/$nbId") { launchSingleTop = true }
+                                        navController.navigate("editor/$nbId?kind=NOTEBOOK") { launchSingleTop = true }
                                     },
                                     onOpenDatabase = onOpenDatabase
                                 )
@@ -123,51 +123,39 @@ class MainActivity : ComponentActivity() {
                     }
 
                     composable(
-                        route = "editor/{tabId}",
+                        route = "editor/{tabId}?kind={kind}",
                         arguments = listOf(
-                            navArgument("tabId") { type = NavType.StringType }
+                            navArgument("tabId") { type = NavType.StringType },
+                            navArgument("kind") {
+                                type = NavType.StringType
+                                defaultValue = EditorTabKind.NOTEBOOK.name
+                            }
                         )
                     ) { backStackEntry ->
                         val tabId = backStackEntry.arguments?.getString("tabId") ?: return@composable
-                        val workspace: EditorWorkspace = viewModel(
+                        val rawKind = backStackEntry.arguments?.getString("kind")
+                        val routeKind = runCatching { EditorTabKind.valueOf(rawKind.orEmpty()) }
+                            .getOrDefault(container.tabsManager.tabKindFor(tabId))
+                        val workspace: UnifiedWorkspaceViewModel = viewModel(
                             factory = simpleFactory {
                                 val savedId = backStackEntry.savedStateHandle["activeId"] ?: tabId
-                                EditorWorkspace(container, savedId)
+                                val savedKindRaw = backStackEntry.savedStateHandle.get<String>("activeKind")
+                                val savedKind = runCatching { EditorTabKind.valueOf(savedKindRaw.orEmpty()) }
+                                    .getOrDefault(routeKind)
+                                UnifiedWorkspaceViewModel(applicationContext, container, savedId, savedKind)
                             }
                         )
 
-                        fun switchActive(id: String) {
+                        fun switchActive(id: String, kind: EditorTabKind) {
                             backStackEntry.savedStateHandle["activeId"] = id
-                            workspace.switchTo(id)
+                            backStackEntry.savedStateHandle["activeKind"] = kind.name
+                            workspace.switchTo(id, kind)
                         }
 
-                        fun closeTab(closedId: String) {
-                            val nextId = container.tabsManager.closeTab(closedId)
-                            if (closedId == workspace.activeId) {
-                                if (nextId == null) navController.popBackStack()
-                                else switchActive(nextId)
-                            }
-                        }
-
-                        val primary = workspace.primary
-                        if (primary != null) {
-                            EditorScreen(
-                                container = container,
-                                viewModel = primary,
-                                onBack = { navController.popBackStack() },
-                                onSwitchTab = { id, _ -> switchActive(id) },
-                                onCloseTab = ::closeTab
-                            )
-                        }
-                    }
-
-                    composable("documents") {
-                        val ws: DocumentsWorkspaceViewModel = viewModel(
-                            factory = simpleFactory { DocumentsWorkspaceViewModel(applicationContext, container) }
-                        )
-                        DocumentsWorkspaceScreen(
-                            ws = ws,
-                            onBackToLibrary = { navController.popBackStack() }
+                        UnifiedWorkspaceScreen(
+                            ws = workspace,
+                            onBack = { navController.popBackStack() },
+                            onSwitchTab = ::switchActive
                         )
                     }
 
@@ -203,47 +191,5 @@ private fun <T : ViewModel> simpleFactory(creator: () -> T): ViewModelProvider.F
     return object : ViewModelProvider.Factory {
         @Suppress("UNCHECKED_CAST")
         override fun <VM : ViewModel> create(modelClass: Class<VM>): VM = creator() as VM
-    }
-}
-
-// Notebook-only editor workspace; typed Documents live in their own isolated DocumentsWorkspaceViewModel.
-private class EditorWorkspace(
-    private val container: AppContainer,
-    initialId: String
-) : ViewModel() {
-    private val store = ViewModelStore()
-
-    var activeId by mutableStateOf(initialId)
-        private set
-    var primary by mutableStateOf<EditorViewModel?>(null)
-        private set
-
-    init {
-        primary = createPrimary(initialId)
-    }
-
-    private fun createPrimary(id: String, previous: EditorViewModel? = null): EditorViewModel {
-        val initial = previous?.state?.value?.forPrimaryTab(container.tabsManager.pageIndexFor(id))
-        return ViewModelProvider(store, simpleFactory {
-            EditorViewModel(container, id, initial)
-        })[EditorViewModel::class.java]
-    }
-
-    fun switchTo(id: String) {
-        if (id == activeId) return
-        val previousPrimary = primary
-        if (previousPrimary != null) {
-            previousPrimary.prepareTabSwitch()
-            store.clear()
-            primary = null
-        }
-        activeId = id
-        container.tabsManager.openTab(id, EditorTabKind.NOTEBOOK)
-        primary = createPrimary(id, previousPrimary)
-    }
-
-    override fun onCleared() {
-        // EditorViewModel.onCleared() releases the sync gate when not switching tabs.
-        store.clear()
     }
 }

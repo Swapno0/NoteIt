@@ -3,6 +3,7 @@ package com.noteit.app
 import com.noteit.app.model.EditorTabKind
 import com.noteit.app.model.EditorTabsState
 import com.noteit.app.model.PageContentSerializer
+import com.noteit.app.model.TabSplitConfig
 import kotlinx.serialization.encodeToString
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -143,5 +144,52 @@ class EditorTabsStateTest {
         val stripped = decoded.notebooksOnly()
         assertEquals(listOf("n1"), stripped.tabs.map { it.notebookId })
         assertEquals("n1", stripped.activeNotebookId)
+    }
+
+    @Test
+    fun perTabSplitConfigsPersistRoundTripAndPruneSafely() {
+        val splitDoc = TabSplitConfig(secondaryId = "d1", secondaryKind = EditorTabKind.DOCUMENT, splitRatio = 0.6f, swapped = true)
+        val splitNb = TabSplitConfig(secondaryId = "n2", secondaryKind = EditorTabKind.NOTEBOOK, splitRatio = 0.45f, swapped = false)
+
+        val state = EditorTabsState()
+            .openTab("n1", EditorTabKind.NOTEBOOK)
+            .openTab("d2", EditorTabKind.DOCUMENT)
+            .updateSplit("n1", splitDoc)
+            .updateSplit("d2", splitNb)
+
+        assertEquals(splitDoc, state.splitFor("n1"))
+        assertEquals(splitNb, state.splitFor("d2"))
+
+        // Round-trip JSON with splits preserved
+        val encoded = PageContentSerializer.json.encodeToString(state)
+        val decoded = PageContentSerializer.json.decodeFromString<EditorTabsState>(encoded)
+        assertEquals(state, decoded)
+
+        // Legacy JSON without "split" field decodes safely with split == null
+        val legacyJson = """{"tabs":[{"notebookId":"legacy-1","lastPageIndex":2,"kind":"NOTEBOOK"}],"activeNotebookId":"legacy-1"}"""
+        val legacyDecoded = PageContentSerializer.json.decodeFromString<EditorTabsState>(legacyJson)
+        assertNull(legacyDecoded.splitFor("legacy-1"))
+        assertEquals(2, legacyDecoded.pageIndexFor("legacy-1"))
+
+        // When document IDs haven't loaded yet (null), document splits stay intact
+        val beforeDocsLoaded = state.pruneMissing(validNotebookIds = setOf("n1", "n2"), validDocumentIds = null)
+        assertEquals(splitDoc, beforeDocsLoaded.splitFor("n1"))
+        assertEquals(splitNb, beforeDocsLoaded.splitFor("d2"))
+
+        // Deleting secondary document clears n1's split without removing n1's tab
+        val afterDocDeleted = state.pruneMissing(validNotebookIds = setOf("n1", "n2"), validDocumentIds = setOf("d2"))
+        assertNull(afterDocDeleted.splitFor("n1"))
+        assertEquals(listOf("n1", "d2"), afterDocDeleted.tabs.map { it.notebookId })
+        assertEquals(splitNb, afterDocDeleted.splitFor("d2"))
+
+        // Deleting secondary notebook clears d2's split without removing d2's tab
+        val afterNbDeleted = afterDocDeleted.pruneMissing(validNotebookIds = setOf("n1"), validDocumentIds = setOf("d2"))
+        assertNull(afterNbDeleted.splitFor("d2"))
+        assertEquals(listOf("n1", "d2"), afterNbDeleted.tabs.map { it.notebookId })
+
+        // Clearing split explicitly
+        val cleared = state.updateSplit("n1", null)
+        assertNull(cleared.splitFor("n1"))
+        assertEquals(splitNb, cleared.splitFor("d2"))
     }
 }

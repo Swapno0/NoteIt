@@ -8,29 +8,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorkspaceFeaturesTest {
-    @Test fun splitAndPopupSurviveRepeatedTabSwitchesWithoutCarryingPrimaryPages() {
-        for ((split, minimized) in listOf(true to false, false to false, false to true)) {
-            var state = EditorUiState(
-                pages = listOf(PageEntity("old-page", "old-book", 0)),
-                currentContent = PageContent(blocks = listOf(NotionTemplates.createSingleBlock(BlockType.QUOTE))),
-                canUndo = true, selectedBlockId = "old-block",
-                secondaryNotebookId = "reference", secondaryCurrentPageIndex = 41,
-                secondaryJumpToken = 3, secondaryTargetPageIndex = 7,
-                isSecondarySplitMode = split, isSecondaryMinimized = minimized
+    @Test fun tabSwitchRestoresOnlyPerTabSplitWithoutCarryingPrimaryPages() {
+        var state = EditorUiState(
+            pages = listOf(PageEntity("old-page", "old-book", 0)),
+            currentContent = PageContent(blocks = listOf(NotionTemplates.createSingleBlock(BlockType.QUOTE))),
+            canUndo = true, selectedBlockId = "old-block",
+            secondaryNotebookId = "old-split", secondaryCurrentPageIndex = 41,
+            secondaryJumpToken = 3, secondaryTargetPageIndex = 7,
+            isSecondarySplitMode = true, isSecondaryMinimized = true
+        )
+        // Switching to a tab with no remembered split clears the old tab's split and popup flags.
+        val unsplit = state.forPrimaryTab(pageIndex = 4)
+        assertEquals(4, unsplit.currentPageIndex)
+        assertTrue(unsplit.pages.isEmpty())
+        assertTrue(unsplit.currentContent.isEmpty)
+        assertNull(unsplit.selectedBlockId)
+        assertFalse(unsplit.canUndo)
+        assertNull(unsplit.secondaryNotebookId)
+        assertFalse(unsplit.isSecondarySplitMode)
+        assertFalse(unsplit.isSecondaryMinimized)
+
+        // Switching to a tab with a remembered split restores ONLY that tab's split in split mode (never popup).
+        repeat(50) { index ->
+            state = state.forPrimaryTab(
+                pageIndex = index,
+                initialSecondaryNotebookId = "tab-split-$index",
+                initialSecondaryPageIndex = index + 2
             )
-            repeat(50) { index ->
-                state = state.forPrimaryTab(index)
-                assertEquals(index, state.currentPageIndex)
-                assertTrue(state.pages.isEmpty())
-                assertTrue(state.currentContent.isEmpty)
-                assertNull(state.selectedBlockId)
-                assertFalse(state.canUndo)
-                assertEquals("reference", state.secondaryNotebookId)
-                assertEquals(41, state.secondaryCurrentPageIndex)
-                assertEquals(3, state.secondaryJumpToken)
-                assertEquals(split, state.isSecondarySplitMode)
-                assertEquals(minimized, state.isSecondaryMinimized)
-            }
+            assertEquals(index, state.currentPageIndex)
+            assertTrue(state.pages.isEmpty())
+            assertTrue(state.currentContent.isEmpty)
+            assertNull(state.selectedBlockId)
+            assertFalse(state.canUndo)
+            assertEquals("tab-split-$index", state.secondaryNotebookId)
+            assertEquals(index + 2, state.secondaryCurrentPageIndex)
+            assertEquals(0, state.secondaryJumpToken)
+            assertTrue(state.isSecondarySplitMode)
+            assertFalse(state.isSecondaryMinimized)
         }
     }
 

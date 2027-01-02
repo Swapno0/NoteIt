@@ -52,10 +52,10 @@ class InkColorPaletteTest {
     }
 
     @Test
-    fun oldToolbarsGainPaletteAndCanHideItIndependently() {
+    fun oldToolbarsDefaultToolbarPaletteToHiddenAndRoundTrip() {
         val json = PageContentSerializer.json
         val old = json.decodeFromString<ToolbarConfig>("""{"showQuickColors":false}""")
-        assertTrue(old.showColorPalette)
+        assertFalse(old.showColorPalette)
         assertFalse(old.showQuickColors)
         val hidden = old.copy(showColorPalette = false)
         assertEquals(hidden, json.decodeFromString<ToolbarConfig>(json.encodeToString(hidden)))

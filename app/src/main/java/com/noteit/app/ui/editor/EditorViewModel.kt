@@ -63,58 +63,8 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
-
-internal fun computeContentFingerprint(raw: String): String =
-    SharedEditorResources.computeContentFingerprint(raw)
-
-data class EditorUiState(
-    val notebook: NotebookEntity? = null,
-    val pages: List<PageEntity> = emptyList(),
-    val currentPageIndex: Int = 0,
-    val currentContent: PageContent = PageContent(),
-    val pageRead: PageRead = PageRead.LOADING,
-    val contentVersion: Long = 0L,
-    val discardPendingStrokesToken: Long = 0L,
-    val toolConfig: CanvasToolConfig = CanvasToolConfig(),
-    val activeSelection: SelectionSet = SelectionSet(),
-    val selectedBlockId: String? = null,
-    val selectedImageId: String? = null,
-    val canUndo: Boolean = false,
-    val canRedo: Boolean = false,
-    val hasClipboard: Boolean = false,
-    val zoomPercent: Int = 100,
-    val resetZoomTrigger: Int = 0,
-    val pageJumpToken: Int = 0,
-    val isFullscreen: Boolean = false,
-    val toolbarDock: ToolbarDockPosition = ToolbarDockPosition.FLOATING,
-    val toolbarConfig: ToolbarConfig = ToolbarConfig(),
-    val openPopoverTool: ToolType? = null,
-    val secondaryNotebookId: String? = null,
-    val secondaryCurrentPageIndex: Int = 0,
-    val secondaryTargetPageIndex: Int? = null,
-    val secondaryJumpToken: Int = 0,
-    val isSecondarySplitMode: Boolean = false,
-    val isSecondaryMinimized: Boolean = false,
-    val statusMessage: String? = null
-) {
-    // Carry only workspace settings. The primary page, ink and selection belong to the old tab.
-    fun forPrimaryTab(pageIndex: Int) = EditorUiState(
-        currentPageIndex = pageIndex,
-        toolbarDock = toolbarDock,
-        toolbarConfig = toolbarConfig,
-        isFullscreen = isFullscreen,
-        toolConfig = CanvasToolConfig(pageScrollDirection = toolConfig.pageScrollDirection),
-        secondaryNotebookId = secondaryNotebookId,
-        secondaryCurrentPageIndex = secondaryCurrentPageIndex,
-        secondaryTargetPageIndex = secondaryTargetPageIndex,
-        secondaryJumpToken = secondaryJumpToken,
-        isSecondarySplitMode = isSecondarySplitMode,
-        isSecondaryMinimized = isSecondaryMinimized
-    )
-}
-
 class EditorViewModel(
-    private val container: AppContainer,
+    internal val container: AppContainer,
     val notebookId: String,
     initialState: EditorUiState? = null,
     initialPaneRole: EditorPaneRole = EditorPaneRole.PRIMARY
@@ -124,13 +74,13 @@ class EditorViewModel(
         private const val TAB_PAGE_INDEX_DEBOUNCE_MS = 250L
     }
 
-    private val repo = container.noteRepository
+    internal val repo = container.noteRepository
     private val prefsRepo = container.preferencesRepository
-    private val shared = container.sharedEditorResources
+    internal val shared = container.sharedEditorResources
 
-    private val paneId = "${initialPaneRole.name}-${UUID.randomUUID()}"
+    internal val paneId = "${initialPaneRole.name}-${UUID.randomUUID()}"
     @Volatile private var currentPaneRole: EditorPaneRole = initialPaneRole
-    private val isPrimary: Boolean get() = currentPaneRole == EditorPaneRole.PRIMARY
+    internal val isPrimary: Boolean get() = currentPaneRole == EditorPaneRole.PRIMARY
     @Volatile private var prefetchPriority: PanePrefetchPriority =
         if (initialPaneRole == EditorPaneRole.PRIMARY) PanePrefetchPriority.ACTIVE
         else PanePrefetchPriority.RESTING
@@ -168,11 +118,16 @@ class EditorViewModel(
     private var tabIndexDebounceJob: Job? = null
     private var zoomPersistJob: Job? = null
     private var versionCounter = 1L
+    internal fun nextVersionCounter(): Long = ++versionCounter
 
-    private val _state = MutableStateFlow(run {
+    internal val _state = MutableStateFlow(run {
         val saved = container.notebookSessionStore.get(notebookId)
-        val allowedTools: Set<ToolType>? = if (isPrimary) null else ToolbarConfig.SECONDARY_ALLOWED_TOOLS
-        val fallbackTool = if (isPrimary) null else SecondaryTools.pen
+        val allowedTools: Set<ToolType> = if (isPrimary) {
+            ToolbarConfig.PRIMARY_ALLOWED_TOOLS
+        } else {
+            ToolbarConfig.SECONDARY_ALLOWED_TOOLS
+        }
+        val fallbackTool = ToolType.BALLPOINT
         val base = initialState ?: EditorUiState(
             currentPageIndex = if (isPrimary) {
                 container.tabsManager.pageIndexFor(notebookId)
@@ -619,7 +574,7 @@ class EditorViewModel(
         }
     }
 
-    private fun undoManager(pageId: String): UndoRedoManager {
+    internal fun undoManager(pageId: String): UndoRedoManager {
         return undoManagers.get(pageId) ?: UndoRedoManager(
             maxHistory = undoMaxSteps,
             maxBudgetBytes = undoBudgetBytesPerPage
@@ -628,7 +583,7 @@ class EditorViewModel(
         }
     }
 
-    private fun currentPage(): PageEntity? = _state.value.pages.getOrNull(_state.value.currentPageIndex)
+    internal fun currentPage(): PageEntity? = _state.value.pages.getOrNull(_state.value.currentPageIndex)
 
     private fun rasterKeyFor(page: PageEntity, contentJsonOverride: String = page.contentJson): PageRasterKey {
         val syncHash = latestSyncedBlocksHash
@@ -978,7 +933,7 @@ class EditorViewModel(
         schedulePageDecode(page)
     }
 
-    private suspend fun loadForEdit(page: PageEntity): PageContent? {
+    internal suspend fun loadForEdit(page: PageEntity): PageContent? {
         val cached = shared.getCleanIfStampMatches(page.id, page.contentJson)
         if (cached != null) return SyncedBlockMerger.mergeIntoPage(cached, latestSyncedBlocks)
         val decoded = withContext(shared.decodeDispatcher) { PageContentSerializer.decodeFast(page.id, page.contentJson) }
@@ -1074,7 +1029,7 @@ class EditorViewModel(
         prefetchNeighbors(pages, index)
     }
 
-    private suspend fun openInsertedPage(page: PageEntity, content: PageContent) {
+    internal suspend fun openInsertedPage(page: PageEntity, content: PageContent) {
         // Room may publish the new list before or after the insert call returns.
         val updated = state.first { value -> value.pages.any { it.id == page.id } }
         shared.putClean(page.id, page.contentJson, content)
@@ -1317,6 +1272,12 @@ class EditorViewModel(
 
     // Tool configuration helpers
     fun selectTool(tool: ToolType) {
+        val allowedTools = if (isPrimary) {
+            ToolbarConfig.PRIMARY_ALLOWED_TOOLS
+        } else {
+            ToolbarConfig.SECONDARY_ALLOWED_TOOLS
+        }
+        if (tool !in allowedTools) return
         val current = _state.value.toolConfig
         val adjusted = when {
             tool == ToolType.CHANGE_STYLE -> current.copy(
@@ -1353,361 +1314,60 @@ class EditorViewModel(
         )
     }
 
-    fun insertBlock(type: BlockType, color: NotionColor, columnCount: Int = 2, prefix: String? = null) {
-        val prev = _state.value.currentContent
-        val yOffset = (90f + prev.blocks.size * 52f).coerceAtMost(1120f)
-        val created = NotionTemplates.createSingleBlock(type, color, x = 80f, y = yOffset, columnCount = columnCount, prefix = prefix)
-        _state.value = _state.value.copy(
-            selectedBlockId = created.id,
-            toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK)
-        )
-        onContentMutated(prev, prev.copy(blocks = prev.blocks + created))
-    }
+    fun insertBlock(type: BlockType, color: NotionColor, columnCount: Int = 2, prefix: String? = null) =
+        insertBlockImpl(type, color, columnCount, prefix)
 
-    private fun propagateIfSynced(block: CanvasBlock) {
-        val groupId = block.syncGroupId ?: return
-        val payload = SyncedBlockMerger.extractPayload(block)
-        viewModelScope.launch {
-            repo.upsertSyncedBlock(groupId, payload)
-        }
-    }
+    fun updateBlock(updatedBlock: CanvasBlock) = updateBlockImpl(updatedBlock)
 
-    fun updateBlock(updatedBlock: CanvasBlock) {
-        val prev = _state.value.currentContent
-        val nextBlocks = prev.blocks.map { if (it.id == updatedBlock.id) updatedBlock else it }
-        onContentMutated(prev, prev.copy(blocks = nextBlocks))
-        propagateIfSynced(updatedBlock)
-    }
+    fun recolorBlock(blockId: String, color: NotionColor) = recolorBlockImpl(blockId, color)
 
-    fun recolorBlock(blockId: String, color: NotionColor) {
-        val prev = _state.value.currentContent
-        var changedBlock: CanvasBlock? = null
-        val nextBlocks = prev.blocks.map {
-            if (it.id == blockId) it.copy(color = color).also { b -> changedBlock = b } else it
-        }
-        onContentMutated(prev, prev.copy(blocks = nextBlocks))
-        changedBlock?.let { propagateIfSynced(it) }
-    }
+    fun duplicateBlock(blockId: String) = duplicateBlockImpl(blockId)
 
-    fun duplicateBlock(blockId: String) {
-        val prev = _state.value.currentContent
-        val src = prev.blocks.firstOrNull { it.id == blockId } ?: return
-        val copy = src.copy(
-            id = UUID.randomUUID().toString(),
-            x = (src.x + 28f).coerceAtMost(800f),
-            y = (src.y + 36f).coerceAtMost(1400f)
-        )
-        _state.value = _state.value.copy(selectedBlockId = copy.id)
-        onContentMutated(prev, prev.copy(blocks = prev.blocks + copy))
-    }
+    fun deleteBlock(blockId: String) = deleteBlockImpl(blockId)
 
-    fun deleteBlock(blockId: String) {
-        val prev = _state.value.currentContent
-        val nextBlocks = prev.blocks.filterNot { it.id == blockId }
-        if (_state.value.selectedBlockId == blockId) {
-            _state.value = _state.value.copy(selectedBlockId = null)
-        }
-        onContentMutated(prev, prev.copy(blocks = nextBlocks))
-    }
+    fun switchBlockTab(blockId: String, tabIndex: Int) = switchBlockTabImpl(blockId, tabIndex)
 
-    fun switchBlockTab(blockId: String, tabIndex: Int) {
-        val prev = _state.value.currentContent
-        var changedBlock: CanvasBlock? = null
-        val nextBlocks = prev.blocks.map { b ->
-            if (b.id == blockId && b.tabs.isNotEmpty()) {
-                b.copy(activeTabIndex = tabIndex.coerceIn(0, b.tabs.lastIndex)).also { changedBlock = it }
-            } else b
-        }
-        onContentMutated(prev, prev.copy(blocks = nextBlocks))
-        changedBlock?.let { propagateIfSynced(it) }
-    }
+    fun toggleBlockExpanded(blockId: String) = toggleBlockExpandedImpl(blockId)
 
-    fun toggleBlockExpanded(blockId: String) {
-        val prev = _state.value.currentContent
-        var changedBlock: CanvasBlock? = null
-        val nextBlocks = prev.blocks.map { b ->
-            if (b.id == blockId) b.copy(isExpanded = !b.isExpanded).also { changedBlock = it } else b
-        }
-        onContentMutated(prev, prev.copy(blocks = nextBlocks))
-        changedBlock?.let { propagateIfSynced(it) }
-    }
+    fun appendExternalBlock(block: CanvasBlock, select: Boolean = false) =
+        appendExternalBlockImpl(block, select)
 
-    /**
-     * Flexcil + Notion cross-file Live Synced Block:
-     * Promotes [blockId] into a shared synced block and inserts a linked mirror into the open secondary file.
-     */
-    fun appendExternalBlock(block: CanvasBlock, select: Boolean = false) {
-        val page = currentPage() ?: return
-        viewModelScope.launch {
-            val base = if (_state.value.pageRead == PageRead.READY) {
-                _state.value.currentContent
-            } else {
-                loadForEdit(page) ?: return@launch
-            }
-            val updated = base.copy(blocks = base.blocks + block)
-            if (select) {
-                _state.value = _state.value.copy(selectedBlockId = block.id, selectedImageId = null)
-            }
-            val um = undoManager(page.id)
-            um.recordTransition(base, updated)
-            shared.putLiveEdit(notebookId, page.id, updated, paneId, previousContentJson = page.contentJson)
-            _state.value = _state.value.copy(
-                pageRead = PageRead.READY,
-                currentContent = updated,
-                contentVersion = ++versionCounter,
-                canUndo = um.canUndo,
-                canRedo = um.canRedo
-            )
-            container.driveSyncManager.markEditedInEditor()
-            scheduleDebouncedSave()
-        }
-    }
-
-    fun attachSyncGroupToBlockOnCurrentPage(blockId: String, syncGroupId: String): Boolean {
-        val cur = _state.value
-        if (cur.pageRead != PageRead.READY) return false
-        val prev = cur.currentContent
-        val existing = prev.blocks.firstOrNull { it.id == blockId } ?: return false
-        if (existing.syncGroupId == syncGroupId) return true
-        val updatedBlocks = prev.blocks.map { b ->
-            if (b.id == blockId) b.copy(syncGroupId = syncGroupId) else b
-        }
-        onContentMutated(prev, prev.copy(blocks = updatedBlocks))
-        return true
-    }
-
-    private suspend fun mutateExternalPage(
-        targetNotebookId: String,
-        targetPageIndex: Int,
-        transform: (PageContent) -> PageContent?
-    ): Boolean {
-        val targetPages = repo.getPages(targetNotebookId)
-        if (targetPages.isEmpty()) return false
-        val targetPage = targetPages.getOrNull(targetPageIndex.coerceIn(0, targetPages.lastIndex)) ?: return false
-        val base = shared.getCached(targetPage.id)
-            ?: withContext(shared.decodeDispatcher) {
-                PageContentSerializer.decodeFast(targetPage.id, targetPage.contentJson)
-            }
-            ?: return false
-        val updated = transform(base) ?: return false
-        val rev = shared.putExternalContent(
-            notebookId = targetNotebookId,
-            pageId = targetPage.id,
-            content = updated,
-            sourcePaneId = paneId,
-            previousContentJson = targetPage.contentJson
-        )
-        if (shared.beginSave(targetPage.id, rev)) {
-            try {
-                val stored = repo.savePageContent(targetNotebookId, targetPage.id, updated, revision = rev)
-                if (stored != null) {
-                    shared.markSaved(
-                        pageId = targetPage.id,
-                        storedJson = stored,
-                        savedContent = updated,
-                        savedRevision = rev,
-                        fingerprint = computeContentFingerprint(stored)
-                    )
-                }
-            } finally {
-                shared.endSave(targetPage.id, rev)
-            }
-        }
-        return true
-    }
+    fun attachSyncGroupToBlockOnCurrentPage(blockId: String, syncGroupId: String): Boolean =
+        attachSyncGroupToBlockOnCurrentPageImpl(blockId, syncGroupId)
 
     fun mirrorBlockToSecondary(
         blockId: String,
         onDeliverToSecondary: ((CanvasBlock) -> Unit)? = null
-    ) {
-        val secId = _state.value.secondaryNotebookId ?: run {
-            _state.value = _state.value.copy(statusMessage = "Open a second note first to mirror a block")
-            return
-        }
-        val primaryNb = _state.value.notebook ?: return
-        val prev = _state.value.currentContent
-        val src = prev.blocks.firstOrNull { it.id == blockId } ?: return
-        val groupId = src.syncGroupId ?: UUID.randomUUID().toString()
-        val updatedPrimaryBlock = src.copy(syncGroupId = groupId)
-        val updatedPrimaryContent = prev.copy(
-            blocks = prev.blocks.map { if (it.id == blockId) updatedPrimaryBlock else it }
-        )
-        onContentMutated(prev, updatedPrimaryContent)
+    ) = mirrorBlockToSecondaryImpl(blockId, onDeliverToSecondary)
 
-        val mirroredCopy = updatedPrimaryBlock.copy(
-            id = UUID.randomUUID().toString(),
-            syncGroupId = groupId,
-            sourceNotebookId = notebookId,
-            sourceNotebookTitle = primaryNb.title,
-            sourcePageIndex = _state.value.currentPageIndex
-        )
-        val targetSecPage = _state.value.secondaryCurrentPageIndex
-
-        viewModelScope.launch {
-            repo.upsertSyncedBlock(groupId, SyncedBlockMerger.extractPayload(updatedPrimaryBlock))
-            if (onDeliverToSecondary != null) {
-                onDeliverToSecondary(mirroredCopy)
-                _state.value = _state.value.copy(statusMessage = "Mirrored live synced block to the other pane!")
-            } else {
-                val ok = mutateExternalPage(secId, targetSecPage) { current ->
-                    val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
-                    val placed = mirroredCopy.copy(
-                        id = UUID.randomUUID().toString(),
-                        x = 70f,
-                        y = yOffset
-                    )
-                    current.copy(blocks = current.blocks + placed)
-                }
-                _state.value = _state.value.copy(
-                    statusMessage = if (ok) "Mirrored live synced block to the other pane!" else "Could not mirror block"
-                )
-            }
-        }
-    }
-
-    fun createPageReferenceBlock(): CanvasBlock? {
-        val nb = _state.value.notebook ?: return null
-        val pageIdx = _state.value.currentPageIndex
-        return CanvasBlock(
-            id = UUID.randomUUID().toString(),
-            blockType = BlockType.CALLOUT,
-            x = 70f,
-            y = 120f,
-            width = 1040f,
-            height = 148f,
-            title = "Reference from ${nb.title}",
-            body = "Tap the ↗ badge in the top-right corner anytime to jump straight back to page ${pageIdx + 1}.",
-            icon = "🔗",
-            color = NotionColor.BLUE,
-            sourceNotebookId = notebookId,
-            sourceNotebookTitle = nb.title,
-            sourcePageIndex = pageIdx
-        )
-    }
+    fun createPageReferenceBlock(): CanvasBlock? = createPageReferenceBlockImpl()
 
     fun showStatusMessage(message: String) {
         _state.value = _state.value.copy(statusMessage = message)
     }
 
-    /**
-     * Flexcil-style Study Link: drops a clickable jump-back reference callout into the secondary pane
-     * pointing directly back to this notebook and page.
-     */
     fun sendPageReferenceToSecondary(
         onDeliverToSecondary: ((CanvasBlock) -> Unit)? = null
-    ) {
-        val secId = _state.value.secondaryNotebookId ?: run {
-            _state.value = _state.value.copy(statusMessage = "Open a second note first to send a link")
-            return
-        }
-        val refBlock = createPageReferenceBlock() ?: return
-        val pageIdx = refBlock.sourcePageIndex ?: _state.value.currentPageIndex
-        val targetSecPage = _state.value.secondaryCurrentPageIndex
-        if (onDeliverToSecondary != null) {
-            onDeliverToSecondary(refBlock)
-            _state.value = _state.value.copy(statusMessage = "Sent reference link to p.${pageIdx + 1}")
-        } else {
-            viewModelScope.launch {
-                val ok = mutateExternalPage(secId, targetSecPage) { current ->
-                    val yOffset = (90f + current.blocks.size * 52f).coerceAtMost(1120f)
-                    val placed = refBlock.copy(
-                        id = UUID.randomUUID().toString(),
-                        x = 70f,
-                        y = yOffset
-                    )
-                    current.copy(blocks = current.blocks + placed)
-                }
-                _state.value = _state.value.copy(
-                    statusMessage = if (ok) "Sent reference link to p.${pageIdx + 1}" else "Could not send reference"
-                )
-            }
-        }
-    }
+    ) = sendPageReferenceToSecondaryImpl(onDeliverToSecondary)
 
     fun mirrorBlockFromSecondaryToPrimary(
         block: CanvasBlock,
         onAttachSyncGroupInSecondary: ((blockId: String, syncGroupId: String) -> Boolean)? = null
-    ) {
-        val secId = _state.value.secondaryNotebookId ?: return
-        val secPageIdx = _state.value.secondaryCurrentPageIndex
-        val groupId = block.syncGroupId ?: UUID.randomUUID().toString()
-        viewModelScope.launch {
-            repo.upsertSyncedBlock(groupId, SyncedBlockMerger.extractPayload(block))
-            if (block.syncGroupId == null) {
-                val attachedLive = onAttachSyncGroupInSecondary?.invoke(block.id, groupId) == true
-                if (!attachedLive) {
-                    mutateExternalPage(secId, secPageIdx) { current ->
-                        var changed = false
-                        val updatedBlocks = current.blocks.map { b ->
-                            if (b.id == block.id && b.syncGroupId != groupId) {
-                                changed = true
-                                b.copy(syncGroupId = groupId)
-                            } else b
-                        }
-                        if (changed) current.copy(blocks = updatedBlocks) else null
-                    }
-                }
-            }
-            val latestPrev = _state.value.currentContent
-            val mirroredCopy = block.copy(
-                id = UUID.randomUUID().toString(),
-                x = 70f,
-                y = (90f + latestPrev.blocks.size * 52f).coerceAtMost(1120f),
-                syncGroupId = groupId,
-                sourceNotebookId = secId,
-                sourceNotebookTitle = "Linked Note",
-                sourcePageIndex = secPageIdx
-            )
-            onContentMutated(latestPrev, latestPrev.copy(blocks = latestPrev.blocks + mirroredCopy))
-            _state.value = _state.value.copy(statusMessage = "Synced block added to primary note!")
-        }
-    }
+    ) = mirrorBlockFromSecondaryToPrimaryImpl(block, onAttachSyncGroupInSecondary)
 
-    fun applyNotionTemplateToCurrentPage(template: NotionPageTemplate) {
-        val page = currentPage() ?: return
-        val templateContent = NotionTemplates.createTemplateContent(template)
-        val prev = _state.value.currentContent
-        // Keep any existing ink/images and place structured template blocks underneath cleanly
-        val merged = prev.copy(blocks = templateContent.blocks)
-        onContentMutated(prev, merged)
-        viewModelScope.launch {
-            val paperTpl = runCatching { PaperTemplate.valueOf(page.template) }.getOrDefault(PaperTemplate.BLANK)
-            repo.updatePageStyle(notebookId, page.id, if (paperTpl == PaperTemplate.RULED) PaperTemplate.BLANK else paperTpl, template.paperColorHex)
-        }
-        _state.value = _state.value.copy(
-            selectedBlockId = null,
-            toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK),
-            statusMessage = "Applied ${template.displayName} template"
-        )
-    }
+    fun applyNotionTemplateToCurrentPage(template: NotionPageTemplate) =
+        applyNotionTemplateToCurrentPageImpl(template)
 
-    fun addPageFromNotionTemplate(template: NotionPageTemplate) {
-        viewModelScope.launch {
-            flushSaveSuspending()
-            val curIdx = _state.value.currentPageIndex
-            val created = repo.addPage(
-                notebookId = notebookId,
-                afterIndex = curIdx,
-                template = PaperTemplate.BLANK,
-                paperColorHex = template.paperColorHex
-            )
-            val content = NotionTemplates.createTemplateContent(template)
-            repo.savePageContent(notebookId, created.id, content)
-            container.driveSyncManager.markEditedInEditor()
-            openInsertedPage(created, content)
-            _state.value = _state.value.copy(
-                toolConfig = _state.value.toolConfig.copy(toolType = ToolType.BLOCK),
-                statusMessage = "Created ${template.displayName} page"
-            )
-        }
-    }
+    fun addPageFromNotionTemplate(template: NotionPageTemplate) =
+        addPageFromNotionTemplateImpl(template)
+
 
     fun dismissPopover() {
         _state.value = _state.value.copy(openPopoverTool = null)
     }
 
     fun applyPreset(preset: PenPresetEntity) {
-        val tool = runCatching { ToolType.valueOf(preset.toolType) }.getOrDefault(ToolType.FOUNTAIN)
+        val tool = EditorTools.presetTool(preset.toolType) ?: return
         val current = _state.value.toolConfig
         val styling = current.toolType == ToolType.CHANGE_STYLE && tool.isInkPen
         val nextConfig = current.copy(
@@ -1728,7 +1388,7 @@ class EditorViewModel(
 
     fun saveCurrentAsPreset() {
         val cfg = _state.value.toolConfig
-        if (!cfg.toolType.isDrawingTool) return
+        if (cfg.toolType !in EditorTools.allowedPresetTools) return
         viewModelScope.launch {
             repo.savePenPreset(
                 label = cfg.toolType.displayName,
@@ -1907,70 +1567,9 @@ class EditorViewModel(
         _state.value = _state.value.copy(hasClipboard = true, statusMessage = "Copied ${sel.totalCount} item(s) — paste in any notebook")
     }
 
-    fun copyCapturedRegion(region: CapturedRegion) {
-        viewModelScope.launch {
-            val fileName = repo.saveBitmapAsImage(region.bitmap)
-            if (fileName == null) {
-                _state.value = _state.value.copy(statusMessage = "Could not copy captured image")
-                return@launch
-            }
-            container.clipboard.value = AppClipboardItem.CapturedImage(
-                fileName = fileName,
-                widthPt = region.widthPt,
-                heightPt = region.heightPt
-            )
-            _state.value = _state.value.copy(
-                hasClipboard = true,
-                statusMessage = "Copied image — paste in any notebook"
-            )
-        }
-    }
+    fun copyCapturedRegion(region: CapturedRegion) = copyCapturedRegionImpl(region)
 
-    fun pasteClipboard() {
-        when (val clip = container.clipboard.value ?: return) {
-            is AppClipboardItem.Selection -> {
-                val prev = _state.value.currentContent
-                val (updated, newSel) = LassoGeometry.pasteClipboard(prev, clip.content)
-                _state.value = _state.value.copy(
-                    activeSelection = newSel,
-                    toolConfig = _state.value.toolConfig.copy(toolType = ToolType.LASSO)
-                )
-                onContentMutated(prev, updated)
-            }
-            is AppClipboardItem.CapturedImage -> {
-                val page = currentPage() ?: return
-                viewModelScope.launch {
-                    val clonedName = repo.cloneImageFile(clip.fileName)
-                    if (clonedName == null) {
-                        _state.value = _state.value.copy(statusMessage = "Could not paste image")
-                        return@launch
-                    }
-                    val bounds = LassoGeometry.fitCapturedImageBounds(
-                        srcWidthPt = clip.widthPt,
-                        srcHeightPt = clip.heightPt,
-                        pageWidthPt = page.widthPt,
-                        pageHeightPt = page.heightPt
-                    )
-                    val img = CanvasImage(
-                        id = UUID.randomUUID().toString(),
-                        fileName = clonedName,
-                        x = bounds.left,
-                        y = bounds.top,
-                        width = bounds.width,
-                        height = bounds.height
-                    )
-                    val prev = _state.value.currentContent
-                    _state.value = _state.value.copy(
-                        selectedImageId = img.id,
-                        selectedBlockId = null,
-                        activeSelection = SelectionSet(),
-                        statusMessage = "Pasted captured image"
-                    )
-                    onContentMutated(prev, prev.copy(images = prev.images + img))
-                }
-            }
-        }
-    }
+    fun pasteClipboard() = pasteClipboardImpl()
 
     fun insertCapturedImageOnPrimary(
         region: CapturedRegion,
@@ -1984,317 +1583,37 @@ class EditorViewModel(
         centerNormX: Float = 0.5f,
         centerNormY: Float = 0.42f,
         statusLabel: String = "Inserted captured image"
-    ) {
-        val page = currentPage() ?: return
-        viewModelScope.launch {
-            val fileName = repo.saveBitmapAsImage(region.bitmap)
-            if (fileName == null) {
-                _state.value = _state.value.copy(statusMessage = "Could not insert captured image")
-                return@launch
-            }
-            val bounds = LassoGeometry.fitCapturedImageBounds(
-                srcWidthPt = region.widthPt,
-                srcHeightPt = region.heightPt,
-                pageWidthPt = page.widthPt,
-                pageHeightPt = page.heightPt,
-                centerNormX = centerNormX,
-                centerNormY = centerNormY
-            )
-            val img = CanvasImage(
-                id = UUID.randomUUID().toString(),
-                fileName = fileName,
-                x = bounds.left,
-                y = bounds.top,
-                width = bounds.width,
-                height = bounds.height
-            )
-            val prev = _state.value.currentContent
-            _state.value = _state.value.copy(
-                selectedImageId = img.id,
-                selectedBlockId = null,
-                activeSelection = SelectionSet(),
-                statusMessage = statusLabel
-            )
-            onContentMutated(prev, prev.copy(images = prev.images + img))
-        }
-    }
+    ) = insertCapturedImageImpl(region, centerNormX, centerNormY, statusLabel)
 
     fun sendCapturedImageToSecondary(
         region: CapturedRegion,
         centerNormX: Float = 0.5f,
         centerNormY: Float = 0.42f
-    ) {
-        val secId = _state.value.secondaryNotebookId ?: return
-        viewModelScope.launch {
-            val fileName = repo.saveBitmapAsImage(region.bitmap)
-            if (fileName == null) {
-                _state.value = _state.value.copy(statusMessage = "Could not send captured image")
-                return@launch
-            }
-            val secPages = repo.getPages(secId)
-            if (secPages.isEmpty()) return@launch
-            val targetIdx = _state.value.secondaryCurrentPageIndex.coerceIn(0, secPages.lastIndex)
-            val targetPage = secPages[targetIdx]
-            val bounds = LassoGeometry.fitCapturedImageBounds(
-                srcWidthPt = region.widthPt,
-                srcHeightPt = region.heightPt,
-                pageWidthPt = targetPage.widthPt,
-                pageHeightPt = targetPage.heightPt,
-                centerNormX = centerNormX,
-                centerNormY = centerNormY
-            )
-            val img = CanvasImage(
-                id = UUID.randomUUID().toString(),
-                fileName = fileName,
-                x = bounds.left,
-                y = bounds.top,
-                width = bounds.width,
-                height = bounds.height
-            )
-            val ok = mutateExternalPage(secId, targetIdx) { current ->
-                current.copy(images = current.images + img)
-            }
-            if (ok) {
-                container.driveSyncManager.markEditedInEditor()
-                _state.value = _state.value.copy(statusMessage = "Dropped captured image onto second pane")
-            }
-        }
-    }
+    ) = sendCapturedImageToSecondaryImpl(region, centerNormX, centerNormY)
 
-    /**
-     * Moves the lassoed items from [sourceIndex] directly onto [targetIndex] at page offset ([dx], [dy]),
-     * updating undo stacks and persisting both pages off the main thread.
-     */
     fun moveSelectionToPage(
         sourceIndex: Int,
         targetIndex: Int,
         selection: SelectionSet,
         dx: Float,
         dy: Float
-    ) {
-        if (selection.isEmpty || sourceIndex == targetIndex) return
-        val pages = _state.value.pages
-        val sourcePage = pages.getOrNull(sourceIndex) ?: return
-        val targetPage = pages.getOrNull(targetIndex) ?: return
+    ) = moveSelectionToPageImpl(sourceIndex, targetIndex, selection, dx, dy)
 
-        viewModelScope.launch {
-            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
-            val extracted = LassoGeometry.extractClipboard(sourceBefore, selection)
-            if (extracted.isEmpty) return@launch
-
-            val sourceAfter = LassoGeometry.deleteSelection(sourceBefore, selection)
-            val targetBefore = loadForEdit(targetPage) ?: return@launch
-            val (targetAfter, newSel) = LassoGeometry.pasteClipboard(targetBefore, extracted, offsetX = dx, offsetY = dy)
-
-            undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
-            undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
-
-            if (shared.beginSave(sourcePage.id, sourceRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = sourcePage.id,
-                    content = sourceAfter,
-                    revision = sourceRev,
-                    onStored = { stored ->
-                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
-                )
-            }
-            if (shared.beginSave(targetPage.id, targetRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = targetPage.id,
-                    content = targetAfter,
-                    revision = targetRev,
-                    onStored = { stored ->
-                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(targetPage.id, targetRev) }
-                )
-            }
-            container.driveSyncManager.markEditedInEditor()
-
-            val targetUm = undoManager(targetPage.id)
-            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
-            if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
-            shared.registry.setActivePage(paneId, targetPage.id)
-            val curState = _state.value
-            _state.value = curState.copy(
-                currentPageIndex = targetIndex,
-                pageJumpToken = curState.pageJumpToken + 1,
-                pageRead = PageRead.READY,
-                currentContent = targetAfter,
-                contentVersion = ++versionCounter,
-                activeSelection = newSel,
-                selectedBlockId = null,
-                selectedImageId = null,
-                canUndo = targetUm.canUndo,
-                canRedo = targetUm.canRedo,
-                statusMessage = "Moved ${selection.totalCount} item(s) to page ${targetIndex + 1}"
-            )
-        }
-    }
-
-    /**
-     * Moves a Notion block from [sourceIndex] onto [targetIndex] at ([targetX], [targetY]),
-     * updating undo stacks, cache, tab page index, and persisting both pages off the main thread.
-     */
     fun moveBlockToPage(
         sourceIndex: Int,
         targetIndex: Int,
         blockId: String,
         targetX: Float,
         targetY: Float
-    ) {
-        if (sourceIndex == targetIndex) return
-        val pages = _state.value.pages
-        val sourcePage = pages.getOrNull(sourceIndex) ?: return
-        val targetPage = pages.getOrNull(targetIndex) ?: return
+    ) = moveBlockToPageImpl(sourceIndex, targetIndex, blockId, targetX, targetY)
 
-        viewModelScope.launch {
-            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
-            val block = sourceBefore.blocks.firstOrNull { it.id == blockId } ?: return@launch
-            val sourceAfter = sourceBefore.copy(blocks = sourceBefore.blocks.filterNot { it.id == blockId })
-
-            val targetBefore = loadForEdit(targetPage) ?: return@launch
-            val movedBlock = block.copy(x = targetX, y = targetY)
-            val targetAfter = targetBefore.copy(
-                blocks = targetBefore.blocks.filterNot { it.id == blockId } + movedBlock
-            )
-
-            undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
-            undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
-
-            if (shared.beginSave(sourcePage.id, sourceRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = sourcePage.id,
-                    content = sourceAfter,
-                    revision = sourceRev,
-                    onStored = { stored ->
-                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
-                )
-            }
-            if (shared.beginSave(targetPage.id, targetRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = targetPage.id,
-                    content = targetAfter,
-                    revision = targetRev,
-                    onStored = { stored ->
-                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(targetPage.id, targetRev) }
-                )
-            }
-            container.driveSyncManager.markEditedInEditor()
-            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
-            if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
-            shared.registry.setActivePage(paneId, targetPage.id)
-
-            val targetUm = undoManager(targetPage.id)
-            val curState = _state.value
-            _state.value = curState.copy(
-                currentPageIndex = targetIndex,
-                pageJumpToken = curState.pageJumpToken + 1,
-                pageRead = PageRead.READY,
-                currentContent = targetAfter,
-                contentVersion = ++versionCounter,
-                activeSelection = SelectionSet(),
-                selectedBlockId = movedBlock.id,
-                selectedImageId = null,
-                canUndo = targetUm.canUndo,
-                canRedo = targetUm.canRedo,
-                statusMessage = "Moved block to page ${targetIndex + 1}"
-            )
-        }
-    }
-
-    /**
-     * Moves an image from [sourceIndex] onto [targetIndex] at ([targetX], [targetY]),
-     * updating undo stacks, cache, tab page index, and persisting both pages off the main thread.
-     */
     fun moveImageToPage(
         sourceIndex: Int,
         targetIndex: Int,
         imageId: String,
         targetX: Float,
         targetY: Float
-    ) {
-        if (sourceIndex == targetIndex) return
-        val pages = _state.value.pages
-        val sourcePage = pages.getOrNull(sourceIndex) ?: return
-        val targetPage = pages.getOrNull(targetIndex) ?: return
-
-        viewModelScope.launch {
-            val sourceBefore = loadForEdit(sourcePage) ?: return@launch
-            val image = sourceBefore.images.firstOrNull { it.id == imageId } ?: return@launch
-            val sourceAfter = sourceBefore.copy(images = sourceBefore.images.filterNot { it.id == imageId })
-
-            val targetBefore = loadForEdit(targetPage) ?: return@launch
-            val movedImage = image.copy(x = targetX, y = targetY)
-            val targetAfter = targetBefore.copy(
-                images = targetBefore.images.filterNot { it.id == imageId } + movedImage
-            )
-
-            undoManager(sourcePage.id).recordTransition(sourceBefore, sourceAfter)
-            undoManager(targetPage.id).recordTransition(targetBefore, targetAfter)
-            val sourceRev = shared.putExternalContent(notebookId, sourcePage.id, sourceAfter, paneId, previousContentJson = sourcePage.contentJson)
-            val targetRev = shared.putExternalContent(notebookId, targetPage.id, targetAfter, paneId, previousContentJson = targetPage.contentJson)
-
-            if (shared.beginSave(sourcePage.id, sourceRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = sourcePage.id,
-                    content = sourceAfter,
-                    revision = sourceRev,
-                    onStored = { stored ->
-                        shared.markSaved(sourcePage.id, stored, sourceAfter, sourceRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(sourcePage.id, sourceRev) }
-                )
-            }
-            if (shared.beginSave(targetPage.id, targetRev)) {
-                repo.savePageContentDetached(
-                    notebookId = notebookId,
-                    pageId = targetPage.id,
-                    content = targetAfter,
-                    revision = targetRev,
-                    onStored = { stored ->
-                        shared.markSaved(targetPage.id, stored, targetAfter, targetRev, computeContentFingerprint(stored))
-                    },
-                    onComplete = { shared.endSave(targetPage.id, targetRev) }
-                )
-            }
-            container.driveSyncManager.markEditedInEditor()
-            container.notebookSessionStore.updatePageIndex(notebookId, targetIndex)
-            if (isPrimary) container.tabsManager.updatePageIndex(notebookId, targetIndex)
-            shared.registry.setActivePage(paneId, targetPage.id)
-
-            val targetUm = undoManager(targetPage.id)
-            val curState = _state.value
-            _state.value = curState.copy(
-                currentPageIndex = targetIndex,
-                pageJumpToken = curState.pageJumpToken + 1,
-                pageRead = PageRead.READY,
-                currentContent = targetAfter,
-                contentVersion = ++versionCounter,
-                activeSelection = SelectionSet(),
-                selectedBlockId = null,
-                selectedImageId = movedImage.id,
-                canUndo = targetUm.canUndo,
-                canRedo = targetUm.canRedo,
-                statusMessage = "Moved image to page ${targetIndex + 1}"
-            )
-        }
-    }
+    ) = moveImageToPageImpl(sourceIndex, targetIndex, imageId, targetX, targetY)
 
     fun deleteSelection() {
         val sel = _state.value.activeSelection
@@ -2464,6 +1783,23 @@ class EditorViewModel(
         }
     }
 
+    fun createAndOpenSplitStudyNote(onCreated: ((String) -> Unit)? = null) {
+        viewModelScope.launch {
+            val prefs = prefsRepo.current()
+            val parentTitle = _state.value.notebook?.title ?: "Note"
+            val created = repo.createNotebook(
+                title = "$parentTitle — Study Note",
+                folderId = _state.value.notebook?.folderId,
+                coverColorHex = "#0EA5E9",
+                template = prefs.defaultTemplate,
+                paperColorHex = prefs.defaultPaperColorHex,
+                initialPageCount = 2
+            )
+            openSecondaryNote(created.id, splitMode = true)
+            onCreated?.invoke(created.id)
+        }
+    }
+
     fun createAndOpenPopupStudyNote() {
         viewModelScope.launch {
             val prefs = prefsRepo.current()
@@ -2528,7 +1864,7 @@ class EditorViewModel(
         _state.value = _state.value.copy(statusMessage = null)
     }
 
-    private fun scheduleDebouncedSave() {
+    internal fun scheduleDebouncedSave() {
         saveJob?.cancel()
         saveJob = viewModelScope.launch {
             delay(400L)
@@ -2536,7 +1872,7 @@ class EditorViewModel(
         }
     }
 
-    private suspend fun flushSaveSuspending() {
+    internal suspend fun flushSaveSuspending() {
         saveJob?.cancel()
         flushAllDirtyPagesDetached(refreshRaster = true)
         repo.awaitPendingSaves()

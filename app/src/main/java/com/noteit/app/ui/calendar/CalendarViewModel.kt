@@ -201,14 +201,9 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
             val deviceCalMap = deviceCalendars.associateBy { it.id }
             val deviceEvents = deviceSnap.events
 
-            // Decode each database schema ONCE instead of re-decoding per row.
-            val allSchemasById = allDbs.associate { db ->
-                db.id to PlannerSerializer.decodeSchema(db.schemaJson)
-            }
-            val datedDbs = allDbs.filter { db ->
-                db.showInCalendar && allSchemasById[db.id]?.properties?.any { it.type == PropertyType.DATE } == true
-            }
-            val dbMap = datedDbs.associateBy { it.id }
+            // Database layers and rows are intentionally hidden from Calendar UI.
+            val datedDbs = emptyList<UserDatabaseEntity>()
+            val dbMap = emptyMap<String, UserDatabaseEntity>()
 
             val googleCalendarLayers = deviceCalendars.map { cal ->
                 val layerId = googleCalendarLayerId(cal.id)
@@ -237,18 +232,6 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                         isVisible = EVENTS_LAYER_ID !in params.hiddenIds
                     )
                 )
-                datedDbs.forEach { db ->
-                    add(
-                        CalendarLayer(
-                            id = db.id,
-                            name = db.name,
-                            icon = db.icon,
-                            colorHex = db.colorHex,
-                            isEventsLayer = false,
-                            isVisible = db.id !in params.hiddenIds
-                        )
-                    )
-                }
                 addAll(googleCalendarLayers)
             }
 
@@ -311,55 +294,8 @@ class CalendarViewModel(private val container: AppContainer) : ViewModel() {
                 }
             }
 
-            // Database rows with dates
-            val rowsById = mutableMapOf<String, RowModel>()
-            windowBundle.datedRows.forEach { row ->
-                val db = dbMap[row.databaseId] ?: return@forEach
-                val schema = allSchemasById[db.id] ?: return@forEach
-                val props = PlannerSerializer.decodeProps(row.propsJson)
-                rowsById[row.id] = RowModel(
-                    id = row.id,
-                    databaseId = row.databaseId,
-                    title = row.title,
-                    props = props,
-                    sortOrder = row.sortOrder,
-                    createdAt = row.createdAt,
-                    updatedAt = row.updatedAt
-                )
-                if (row.databaseId in params.hiddenIds) return@forEach
-                val start = row.primaryDateEpochDay ?: return@forEach
-                val end = maxOf(start, row.primaryEndDateEpochDay ?: start)
-                val statusProp = schema.properties.firstOrNull { it.type == PropertyType.STATUS }
-                val isCompleted = if (statusProp != null) {
-                    val optId = props[statusProp.id]?.optionId
-                    statusProp.options.firstOrNull { it.id == optId }?.statusGroup == StatusGroup.COMPLETE
-                } else {
-                    val cbProp = schema.properties.firstOrNull { it.type == PropertyType.CHECKBOX }
-                    cbProp != null && props[cbProp.id]?.checkbox == true
-                }
-                val notebookProp = schema.properties.firstOrNull { it.type == PropertyType.NOTEBOOK }
-                val nbId = notebookProp?.let { props[it.id]?.notebookId }
-
-                items.add(
-                    UnifiedCalendarItem(
-                        uniqueKey = "row-${row.id}",
-                        sourceId = db.id,
-                        sourceName = db.name,
-                        sourceIcon = db.icon,
-                        title = row.title,
-                        colorHex = db.colorHex,
-                        startEpochDay = start,
-                        endEpochDay = end,
-                        startTimeMinutes = row.primaryStartTimeMinutes,
-                        endTimeMinutes = row.primaryEndTimeMinutes,
-                        isAllDay = row.primaryStartTimeMinutes == null,
-                        isCompleted = isCompleted,
-                        databaseId = db.id,
-                        rowId = row.id,
-                        linkedNotebookId = nbId
-                    )
-                )
-            }
+            // Database rows are intentionally hidden from Calendar UI.
+            val rowsById = emptyMap<String, RowModel>()
 
             // Synced Google / Device Calendar events
             deviceEvents.forEach { dev ->

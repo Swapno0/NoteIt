@@ -72,7 +72,7 @@ data class ToolbarConfig(
     val showQuickColors: Boolean = true,
     val showQuickThicknesses: Boolean = true,
     val showSavedPresets: Boolean = true,
-    val showColorPalette: Boolean = true,
+    val showColorPalette: Boolean = false,
     val showHandwritingAlignment: Boolean = true
 ) {
     fun normalizedOrder(): List<ToolType> {
@@ -143,7 +143,7 @@ data class ToolbarConfig(
         val scoped = normalizedItems(allowedItems)
         return scoped
             .filterNot { it in hidden }
-            .ifEmpty { listOf(scoped.firstOrNull() ?: ToolbarItem.FOUNTAIN) }
+            .ifEmpty { listOf(scoped.firstOrNull() ?: ToolbarItem.BALLPOINT) }
     }
 
     fun moveItem(
@@ -249,14 +249,30 @@ data class ToolbarConfig(
             listOf(ToolbarItem.UNDO, ToolbarItem.REDO, ToolbarItem.NOTION_BLOCKS) +
                 DEFAULT_TOOL_ORDER.map(ToolbarItem::fromTool)
 
-        val SECONDARY_DEFAULT_ITEM_ORDER: List<ToolbarItem> = listOf(
+        val PRIMARY_DEFAULT_ITEM_ORDER: List<ToolbarItem> = listOf(
             ToolbarItem.UNDO,
             ToolbarItem.REDO,
-            ToolbarItem.NOTION_BLOCKS,
             ToolbarItem.BALLPOINT,
             ToolbarItem.HIGHLIGHTER,
             ToolbarItem.ERASER,
-            ToolbarItem.CHANGE_STYLE,
+            ToolbarItem.LASSO,
+            ToolbarItem.CAPTURE,
+            ToolbarItem.SHAPE,
+            ToolbarItem.TEXT,
+            ToolbarItem.IMAGE,
+            ToolbarItem.LASER,
+            ToolbarItem.HAND
+        )
+        val PRIMARY_ALLOWED_ITEMS: Set<ToolbarItem> = PRIMARY_DEFAULT_ITEM_ORDER.toSet()
+        val PRIMARY_ALLOWED_TOOLS: Set<ToolType> =
+            PRIMARY_DEFAULT_ITEM_ORDER.mapNotNull { it.toolType }.toSet()
+
+        val SECONDARY_DEFAULT_ITEM_ORDER: List<ToolbarItem> = listOf(
+            ToolbarItem.UNDO,
+            ToolbarItem.REDO,
+            ToolbarItem.BALLPOINT,
+            ToolbarItem.HIGHLIGHTER,
+            ToolbarItem.ERASER,
             ToolbarItem.LASSO,
             ToolbarItem.CAPTURE,
             ToolbarItem.SHAPE,
@@ -276,11 +292,11 @@ data class ToolbarConfig(
                 toolOrder = visibleTools + DEFAULT_TOOL_ORDER.filterNot { it in visibleTools },
                 hiddenTools = hiddenToolSet,
                 itemOrder = order,
-                hiddenItems = hiddenToolSet.map(ToolbarItem::fromTool).toSet(),
+                hiddenItems = hiddenToolSet.map(ToolbarItem::fromTool).toSet() + ToolbarItem.NOTION_BLOCKS,
                 showQuickColors = false,
                 showQuickThicknesses = false,
                 showSavedPresets = true,
-                showColorPalette = true,
+                showColorPalette = false,
                 showHandwritingAlignment = true
             )
         }
@@ -565,10 +581,19 @@ data class FoldersIndexPayload(
 enum class EditorTabKind { NOTEBOOK, DOCUMENT }
 
 @Serializable
+data class TabSplitConfig(
+    val secondaryId: String,
+    val secondaryKind: EditorTabKind = EditorTabKind.NOTEBOOK,
+    val splitRatio: Float = 0.54f,
+    val swapped: Boolean = false
+)
+
+@Serializable
 data class EditorTab(
     val notebookId: String,
     val lastPageIndex: Int = 0,
-    val kind: EditorTabKind = EditorTabKind.NOTEBOOK
+    val kind: EditorTabKind = EditorTabKind.NOTEBOOK,
+    val split: TabSplitConfig? = null
 )
 
 @Serializable
@@ -576,9 +601,13 @@ data class EditorTabsState(
     val tabs: List<EditorTab> = emptyList(),
     val activeNotebookId: String? = null
 ) {
-    fun openTab(notebookId: String, kind: EditorTabKind = EditorTabKind.NOTEBOOK): EditorTabsState {
+    fun openTab(
+        notebookId: String,
+        kind: EditorTabKind = EditorTabKind.NOTEBOOK,
+        initialSplit: TabSplitConfig? = null
+    ): EditorTabsState {
         val existing = tabs.any { it.notebookId == notebookId }
-        val nextTabs = if (existing) tabs else tabs + EditorTab(notebookId = notebookId, kind = kind)
+        val nextTabs = if (existing) tabs else tabs + EditorTab(notebookId = notebookId, kind = kind, split = initialSplit)
         return EditorTabsState(tabs = nextTabs, activeNotebookId = notebookId)
     }
 
@@ -592,6 +621,22 @@ data class EditorTabsState(
 
     fun activeTab(): EditorTab? =
         activeNotebookId?.let { id -> tabs.firstOrNull { it.notebookId == id } } ?: tabs.lastOrNull()
+
+    fun splitFor(tabId: String): TabSplitConfig? =
+        tabs.firstOrNull { it.notebookId == tabId }?.split
+
+    fun updateSplit(tabId: String, split: TabSplitConfig?): EditorTabsState {
+        var changed = false
+        val nextTabs = tabs.map { tab ->
+            if (tab.notebookId == tabId && tab.split != split) {
+                changed = true
+                tab.copy(split = split)
+            } else {
+                tab
+            }
+        }
+        return if (changed) copy(tabs = nextTabs) else this
+    }
 
     fun updatePageIndex(notebookId: String, pageIndex: Int): EditorTabsState {
         val safePage = pageIndex.coerceAtLeast(0)
@@ -620,11 +665,26 @@ data class EditorTabsState(
     }
 
     fun pruneMissing(validNotebookIds: Set<String>, validDocumentIds: Set<String>? = null): EditorTabsState {
-        val remaining = tabs.filter {
-            (it.kind == EditorTabKind.NOTEBOOK && it.notebookId in validNotebookIds) ||
-                (it.kind == EditorTabKind.DOCUMENT && (validDocumentIds == null || it.notebookId in validDocumentIds))
+        var anySplitCleared = false
+        val remaining = tabs.mapNotNull { tab ->
+            val tabValid = (tab.kind == EditorTabKind.NOTEBOOK && tab.notebookId in validNotebookIds) ||
+                (tab.kind == EditorTabKind.DOCUMENT && (validDocumentIds == null || tab.notebookId in validDocumentIds))
+            if (!tabValid) return@mapNotNull null
+            val split = tab.split
+            val splitValid = split == null ||
+                (split.secondaryKind == EditorTabKind.NOTEBOOK && split.secondaryId in validNotebookIds) ||
+                (split.secondaryKind == EditorTabKind.DOCUMENT && (validDocumentIds == null || split.secondaryId in validDocumentIds))
+            if (!splitValid) {
+                anySplitCleared = true
+                tab.copy(split = null)
+            } else {
+                tab
+            }
         }
-        if (remaining.size == tabs.size && (activeNotebookId == null || remaining.any { it.notebookId == activeNotebookId })) {
+        if (!anySplitCleared &&
+            remaining.size == tabs.size &&
+            (activeNotebookId == null || remaining.any { it.notebookId == activeNotebookId })
+        ) {
             return this
         }
         val nextActive = activeNotebookId?.takeIf { id -> remaining.any { it.notebookId == id } }

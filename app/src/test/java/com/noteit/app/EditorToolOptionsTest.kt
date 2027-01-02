@@ -7,6 +7,7 @@ import com.noteit.app.model.InkStroke
 import com.noteit.app.model.StrokePoint
 import com.noteit.app.model.ToolType
 import com.noteit.app.model.ToolbarConfig
+import com.noteit.app.ui.editor.EditorTools
 import com.noteit.app.ui.editor.SecondaryTools
 import com.noteit.app.ui.editor.quickWidths
 import com.noteit.app.ui.editor.toolWidth
@@ -20,18 +21,24 @@ class EditorToolOptionsTest {
         assertEquals(listOf(ToolType.BALLPOINT), SecondaryTools.inkPens)
         assertEquals(
             listOf(
-                ToolType.BALLPOINT, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.CHANGE_STYLE, ToolType.LASSO,
+                ToolType.BALLPOINT, ToolType.HIGHLIGHTER, ToolType.ERASER, ToolType.LASSO,
                 ToolType.CAPTURE, ToolType.SHAPE, ToolType.IMAGE
             ),
             SecondaryTools.toolbar
         )
-        listOf(
+        val removedTools = listOf(
             ToolType.FOUNTAIN, ToolType.FOUNTAIN_SOFT, ToolType.PENCIL, ToolType.BRUSH,
-            ToolType.HAND, ToolType.TEXT, ToolType.BLOCK
-        ).forEach { excluded ->
+            ToolType.CHANGE_STYLE, ToolType.BLOCK
+        )
+        (removedTools + listOf(ToolType.HAND, ToolType.TEXT)).forEach { excluded ->
             assertFalse("$excluded should be excluded from secondary toolbar", excluded in SecondaryTools.toolbar)
         }
-        assertEquals(ToolType.FOUNTAIN, CanvasToolConfig().toolType)
+        removedTools.forEach { excluded ->
+            assertFalse("$excluded should be excluded from primary tools", excluded in ToolbarConfig.PRIMARY_ALLOWED_TOOLS)
+            assertFalse("$excluded should be excluded from secondary tools", excluded in ToolbarConfig.SECONDARY_ALLOWED_TOOLS)
+        }
+        assertEquals(ToolType.BALLPOINT, CanvasToolConfig().toolType)
+        assertEquals(setOf(ToolType.BALLPOINT, ToolType.HIGHLIGHTER), EditorTools.allowedPresetTools)
         assertTrue(ToolbarConfig().normalizedOrder().containsAll(ToolType.entries.filter { it.isInkPen }))
     }
 

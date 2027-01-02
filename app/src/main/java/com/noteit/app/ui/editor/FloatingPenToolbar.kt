@@ -217,7 +217,7 @@ fun FloatingPenToolbar(
         tonalElevation = 2.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
-        val visibleItems = toolbarConfig.visibleItems()
+        val visibleItems = toolbarConfig.visibleItems(ToolbarConfig.PRIMARY_ALLOWED_ITEMS)
 
         val isPresetActive: (PenPresetEntity) -> Boolean = { preset ->
             preset.toolType == toolConfig.toolType.name &&
@@ -300,9 +300,6 @@ fun FloatingPenToolbar(
             ) {
                 if (isFloating) {
                     DragHandle(onDragDelta)
-                }
-                if (toolbarConfig.showColorPalette) {
-                    InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
                 }
                 if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
                 visibleItems.forEach { item ->
@@ -411,9 +408,6 @@ fun FloatingPenToolbar(
                 }
 
                 // Core tools & reorderable actions
-                if (toolbarConfig.showColorPalette) {
-                    InkPaletteButton(toolConfig.colorArgb, onOpenPalette)
-                }
                 if (toolbarConfig.showHandwritingAlignment) AlignInkButton(onAlignHandwriting)
                 visibleItems.forEach { item ->
                     when (item) {
